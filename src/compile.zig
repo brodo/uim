@@ -17,7 +17,8 @@
 //!   start a task
 //! - `Context`, with a `?T` field for every param and payload field name
 //! - `Payload`, a union with a case for every type an action names as its
-//!   payload, and `none`
+//!   payload, and `none`; a case is named as its type without its namespace,
+//!   or with it where two payload types share that name
 //! - the unions the runtime and the host hold values in, one case per view,
 //!   operation, effect, form, notification kind, list or error name with
 //!   data; `void` for a case without a type
@@ -409,7 +410,7 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// An action's context: every param and payload field name of the
         /// machine, each with its one type. A view or an operation takes the
         /// fields it declares from it.
-        pub const Context = ContextOf(context_sources);
+        pub const Context = ContextOf(context_sources.types, context_sources.ats);
 
         /// An action's payload, as the runtime holds it: the case of the type
         /// the action names as its payload, or `none` for an action without
@@ -2367,34 +2368,63 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         const payload_cases: []const type = &[_]type{void} ++ payload_types;
 
+        /// The place of the first action that names each payload type, in the order of `payload_types`.
+        const payload_places: []const []const u8 = blk: {
+            @setEvalBranchQuota(quota);
+            var out: [payload_types.len][]const u8 = undefined;
+            var found: [payload_types.len]bool = @splat(false);
+            const lists = [_][]const def.Action{ d.global, d.app };
+            const ats = [_][]const u8{ "global", "app" };
+            for (d.views) |v| for (v.actions) |a| if (a.payload) |P| {
+                const i = std.mem.indexOfScalar(type, payload_types, P).?;
+                if (!found[i]) out[i] = "views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name) ++ ".payload";
+                found[i] = true;
+            };
+            for (lists, ats) |list, at| for (list) |a| if (a.payload) |P| {
+                const i = std.mem.indexOfScalar(type, payload_types, P).?;
+                if (!found[i]) out[i] = at ++ ".actions." ++ @tagName(a.name) ++ ".payload";
+                found[i] = true;
+            };
+            const done = out;
+            break :blk &done;
+        };
+
+        /// The name of the case of each payload type, after `none`: its name without its namespace,
+        /// or the whole name where another payload type has that name, or it is `none`.
         const payload_names: []const []const u8 = blk: {
             @setEvalBranchQuota(quota);
             var out: []const []const u8 = &.{"none"};
             for (payload_types) |P| {
-                const name = shortName(P);
-                if (indexOf(out, name) != null) @compileError(
-                    "two payload types are called " ++ name ++ ": a case of Payload is named as its type",
-                );
-                out = out ++ .{name};
+                const short = shortName(P);
+                var shared = std.mem.eql(u8, short, "none");
+                for (payload_types) |Q| shared = shared or (Q != P and std.mem.eql(u8, shortName(Q), short));
+                const name = if (shared) @typeName(P) else short;
+                // Two types of one whole name, which Zig may give, are told apart by their case's index.
+                const unique = indexOf(out, name) == null;
+                out = out ++ .{if (unique) name else name ++ std.fmt.comptimePrint("#{d}", .{out.len})};
             }
             break :blk out;
         };
 
         /// The structs whose fields a `Context` holds: the params of the
         /// kinds of windows, the views and the operations, then the payload
-        /// types.
-        const context_sources: []const type = blk: {
+        /// types; and where each is declared.
+        const context_sources: struct { types: []const type, ats: []const []const u8 } = blk: {
             var out: []const type = &.{};
+            var ats: []const []const u8 = &.{};
             for (d.windows) |k| if (k.params) |P| {
                 out = out ++ .{P};
+                ats = ats ++ .{"windows." ++ @tagName(k.name) ++ ".params"};
             };
             for (d.views) |v| if (v.params) |P| {
                 out = out ++ .{P};
+                ats = ats ++ .{"views." ++ @tagName(v.name) ++ ".params"};
             };
             for (d.operations) |o| if (o.params) |P| {
                 out = out ++ .{P};
+                ats = ats ++ .{"operations." ++ @tagName(o.name) ++ ".params"};
             };
-            break :blk out ++ payload_types;
+            break :blk .{ .types = out ++ payload_types, .ats = ats ++ payload_places };
         };
 
         const list_names: []const []const u8 = blk: {
@@ -2767,27 +2797,30 @@ pub fn UnionOf(comptime Tag: type, comptime names: []const []const u8, comptime 
 
 /// A struct with a `?T = null` field for every field name of the structs
 /// `sources`, where `T` is the field's type without `?`. Two fields of one
-/// name have one type. A source that is no struct adds nothing: the checks
+/// name have one type: the error names where each stands, the source at
+/// `ats` of its index. A source that is no struct adds nothing: the checks
 /// refuse it, naming where it stands.
-pub fn ContextOf(comptime sources: []const type) type {
+pub fn ContextOf(comptime sources: []const type, comptime ats: []const []const u8) type {
     @setEvalBranchQuota(100_000_000);
     var names: []const []const u8 = &.{};
     var types: []const type = &.{};
-    for (sources) |S| {
+    var firsts: []const []const u8 = &.{};
+    for (sources, ats) |S, at| {
         if (@typeInfo(S) != .@"struct") continue;
         const s = @typeInfo(S).@"struct";
         for (s.field_names, s.field_types) |name, F| {
             const T = ?Bare(F);
             if (indexOf(names, name)) |i| {
                 if (types[i] != T) @compileError(std.fmt.comptimePrint(
-                    "\"{s}\" is a {s} in {s}, but a {s} elsewhere; " ++
-                        "a param or payload field has one type in the whole machine",
-                    .{ name, @typeName(Bare(F)), @typeName(S), @typeName(Bare(types[i])) },
+                    "{s}.{s}: it is a {s}, but a {s} in {s}; a param or payload field has one type in the whole " ++
+                        "machine",
+                    .{ at, name, @typeName(Bare(F)), @typeName(Bare(types[i])), firsts[i] },
                 ));
                 continue;
             }
             names = names ++ .{name};
             types = types ++ .{T};
+            firsts = firsts ++ .{at ++ "." ++ name};
         }
     }
     var attrs: [names.len]std.lang.Type.Struct.FieldAttributes = undefined;
@@ -3002,7 +3035,7 @@ test "an enum, a union and a context from names and types" {
     try std.testing.expectEqualStrings("/a", u.@"Op.Sync".path);
     const none = UnionOf(EnumOf(&.{}), &.{}, &.{});
     try std.testing.expectEqual(0, @typeInfo(none).@"union".field_names.len);
-    const Context = ContextOf(&.{ Path, Pick });
+    const Context = ContextOf(&.{ Path, Pick }, &.{ "views.Home.params", "views.Home.actions.pick.payload" });
     const cx: Context = .{ .count = 3 };
     try std.testing.expectEqual(?u32, @TypeOf(cx.count));
     try std.testing.expectEqual(?[]const u8, @TypeOf(cx.label));

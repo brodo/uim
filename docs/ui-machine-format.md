@@ -1359,7 +1359,8 @@ gives one of `holds` and `holds_of`.
   union `ViewParams`; it switches on the view. Or it reads a param by name, which the views that
   don't hold it rule out.
 - A route's condition reads the payload as the union `Payload`, since a route is reached from
-  actions of different payload types; it switches on the type.
+  actions of different payload types; it switches on the type. A case is named as its type
+  without its namespace, or with it where another payload type has the same name.
 - A condition is declared once. One that `holds` (or `holds_of`) has no function for, a machine
   that gives both, a function that returns
   something else than `bool` or takes another number of parameters or a parameter of another

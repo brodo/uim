@@ -41,6 +41,7 @@ pub fn build(b: *std.Build) void {
         "test/request_contract_test.zig",       "test/sim_values_test.zig",         "test/refusals_spike_test.zig",
         "test/cancel_by_action_spike_test.zig", "test/cancel_of_test.zig",          "test/model_opens_spike_test.zig",
         "test/model_opens_test.zig",            "test/refusals_test.zig",           "test/abi_payload_test.zig",
+        "test/payload_names_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -494,6 +495,11 @@ pub fn build(b: *std.Build) void {
             .@"error" = "error: app_error_model: no operation's error stays the app's",
         },
         .{ .name = "payload_not_a_struct", .@"error" = "error: views.Home.actions.pick: a payload is a struct" },
+        .{
+            .name = "param_of_two_types",
+            .@"error" = "error: views.Home.actions.count.payload.title: it is a u32, but a []const u8 in " ++
+                "views.Edit.params.title; a param or payload field has one type in the whole machine",
+        },
         .{
             .name = "params_not_a_struct",
             .@"error" = "error: operations.Op.Run: params_not_a_struct.Which must be a struct",
