@@ -1438,6 +1438,43 @@ test "a run of `uim.host.every` with an interval of 0 ends at once with Internal
     try expectEqual(.Internal, ended.name);
 }
 
+/// An `Io` that says which clock a wait was timed by, and ends the wait as cancelled.
+const ClockOfWait = struct {
+    var clock: ?Io.Clock = null;
+
+    fn now(_: ?*anyopaque, c: Io.Clock) Io.Timestamp {
+        clock = c;
+        return .zero;
+    }
+
+    fn futexWait(_: ?*anyopaque, _: *const u32, _: u32, timeout: Io.Timeout) Io.Cancelable!void {
+        if (timeout == .duration) clock = timeout.duration.clock;
+        return error.Canceled;
+    }
+
+    const vtable: Io.VTable = v: {
+        var v = Io.failing.vtable.*;
+        v.now = now;
+        v.futexWait = futexWait;
+        break :v v;
+    };
+};
+
+test "a run sleeps by the clock that goes on while the computer sleeps, so an interval is not late after it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var run: Host.Run = .{
+        .id = 1,
+        .source = .Pulse,
+        .request = .{ .Pulse = .{ .milliseconds = 1000 } },
+        .arena = arena.allocator(),
+        .io = .{ .userdata = null, .vtable = &ClockOfWait.vtable },
+        .poster = .{ .ptr = null, .post = undefined },
+    };
+    try std.testing.expectError(error.Off, run.sleep(.fromSeconds(1)));
+    try expectEqual(Io.Clock.boot, ClockOfWait.clock.?);
+}
+
 test "an effect or a source routed twice is refused as the host is created, and named" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

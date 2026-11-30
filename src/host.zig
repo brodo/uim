@@ -450,7 +450,7 @@ pub fn Host(comptime M: type) type {
             /// `error.Canceled` is the error `Cancelled`, and the error of
             /// `job.fail` the error it was given. Routed to another effect,
             /// it fails it as `Internal`.
-            pub fn typed(comptime effect: M.Effect, impl: anytype) Executor {
+            pub fn of(comptime effect: M.Effect, impl: anytype) Executor {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 comptime requireRun(T, .one, effect);
                 return wrap(effect, T, impl, struct {
@@ -483,10 +483,10 @@ pub fn Host(comptime M: type) type {
                 const many = "run(comptime effect: M.Effect, job: *Job, request: M.RequestOf(effect)) " ++
                     "!M.ResultOf(effect)";
                 const wanted = switch (form) {
-                    .one => "Executor.typed(." ++ @tagName(effect) ++ ", impl) serves one effect: " ++
+                    .one => "Executor.of(." ++ @tagName(effect) ++ ", impl) serves one effect: " ++
                         @typeName(T) ++ " needs " ++ one ++ "; one that serves many is routed with routesOf",
                     .many => "routesOf serves many effects: " ++ @typeName(T) ++ " needs " ++ many ++
-                        "; one that serves one is routed with Executor.typed",
+                        "; one that serves one is routed with Executor.of",
                 };
                 if (!@hasDecl(T, "run")) @compileError(wanted);
                 const params = @typeInfo(@TypeOf(T.run)).@"fn".param_types;
@@ -535,7 +535,7 @@ pub fn Host(comptime M: type) type {
 
         /// A route for each effect of `effects` to `impl`, an implementation
         /// of many effects, whose `run(comptime effect, job, request)` takes
-        /// the effect; otherwise as `Executor.typed`. An effect listed twice,
+        /// the effect; otherwise as `Executor.of`. An effect listed twice,
         /// and an implementation of the form of one effect, don't compile.
         /// Its compile-time work is one pass over `effects`, with the quota
         /// of branches it needs, so a caller raises none.
@@ -622,9 +622,11 @@ pub fn Host(comptime M: type) type {
                 return run.poster.post(run.poster.ptr, run, .{ .task = task });
             }
 
-            /// Waits for `duration`, or until the run is off: then `error.Off`.
+            /// Waits for `duration`, or until the run is off: then `error.Off`. The time is that of
+            /// the clock that goes on while the computer sleeps (`Io.Clock.boot`), so a wait
+            /// that spans a sleep of the computer ends on time, not late by the sleep.
             pub fn sleep(run: *Run, duration: Io.Duration) error{Off}!void {
-                const timeout: Io.Timeout = .{ .duration = .{ .raw = duration, .clock = .awake } };
+                const timeout: Io.Timeout = .{ .duration = .{ .raw = duration, .clock = .boot } };
                 run.off.waitTimeout(run.io, timeout) catch |e| switch (e) {
                     error.Timeout => return,
                     error.Canceled => return error.Off,
@@ -1605,8 +1607,6 @@ pub fn Host(comptime M: type) type {
             }
         }
 
-        /// Refuses a shell's message about a call whose effect an executor
-        /// runs, or about a run a runner runs.
         /// Does a job of an executor run the step `step` of the call `id`? A shell's report of
         /// another step of it, one it has left or not reached, is the runtime's to judge.
         fn jobsStep(host: *const Self, id: u64, step: u32) bool {
@@ -1614,6 +1614,8 @@ pub fn Host(comptime M: type) type {
             return work.job.step == step;
         }
 
+        /// Refuses a shell's message about a call whose effect an executor
+        /// runs, or about a run a runner runs.
         fn notTheShells(host: *Self, msg: *const Message) void {
             const answers = msg.answers();
             host.deliver(.{ .rejected = .{

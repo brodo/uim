@@ -1,4 +1,4 @@
-//! Refused by the host: `Executor.typed`, which serves one effect, given an executor whose `run` serves many.
+//! Refused by the host: `Executor.of`, which serves one effect, given an executor whose `run` serves many.
 
 const uim = @import("uim");
 
@@ -23,5 +23,5 @@ const Saver = struct {
 
 test {
     var saver: Saver = .{};
-    _ = Host.Executor.typed(.Save, &saver);
+    _ = Host.Executor.of(.Save, &saver);
 }

@@ -983,7 +983,7 @@ const Project = struct {
         };
         p.core = .{ .arena = p.arena.allocator(), .forms = .init(gpa) };
         p.echo = .{};
-        p.table = .{.{ .effect = .@"Fs.Run", .executor = .typed(.@"Fs.Run", &p.echo) }};
+        p.table = .{.{ .effect = .@"Fs.Run", .executor = .of(.@"Fs.Run", &p.echo) }};
         return p;
     }
 

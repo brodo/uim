@@ -262,7 +262,7 @@ fn throughHost(sneaks: bool) !struct { same: u32, differs: u32, stale: u32 } {
     var shell: Shell = .{ .rt = rt, .core = &core };
     defer shell.arena.deinit();
     rt.recorder = .{ .ptr = &shell, .heard = Shell.heard, .led = Shell.led };
-    const routes = [_]Host.Route{.{ .effect = .Save, .executor = Host.Executor.typed(.Save, &saver) }};
+    const routes = [_]Host.Route{.{ .effect = .Save, .executor = Host.Executor.of(.Save, &saver) }};
     const host = try Host.create(gpa, io, rt, .{
         .routes = &routes,
         .ctx = &shell,

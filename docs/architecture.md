@@ -92,7 +92,7 @@ The examples are taken from a notes app that syncs with a server, as in the form
   - Generic or per project: per project (some generic: clock, files; `uim.host.every`, the
     runner of an interval)
   - Does IO?: **yes**
-  - Zig: `Executor.typed(effect, &impl)` for one effect or `Host.routesOf(effects, &impl)` for
+  - Zig: `Executor.of(effect, &impl)` for one effect or `Host.routesOf(effects, &impl)` for
     many, on the types of each effect; `Host.sourceRoute(source, &impl)` for the runs of a
     source
 - Shells
@@ -1608,12 +1608,13 @@ whichever machine it runs: one that names no windows has its one window in each.
   with a copy of the run's request and runs the runner on a thread of its own, from on to off.
   What runs it posts with what it is handed, `run.post(kind, data)` and `run.start(task)`, as a
   message of the run; reads `run.isOff()`; waits with `run.sleep(duration)`, which ends early
-  once the run is off; and ends the run with an error with `run.fail(err, cause)`. When the
-  runtime turns a run off, the host sets it off and tells the runner (`off`), which wakes what
-  it waits for; a runner that returns while its run is on has ended it by itself, and the host
-  tells the runtime with `end_run`, with the error it returned. A task a run starts that can't
-  start now doesn't, without an event, and a message of a run that is off is an ordinary race,
-  dropped without one.
+  once the run is off and counts the time by the clock that goes on while the computer sleeps
+  (`Io.Clock.boot`), so an interval that spans a sleep of the computer is not late by it; and
+  ends the run with an error with `run.fail(err, cause)`. When the runtime turns a run off, the
+  host sets it off and tells the runner (`off`), which wakes what it waits for; a runner that
+  returns while its run is on has ended it by itself, and the host tells the runtime with
+  `end_run`, with the error it returned. A task a run starts that can't start now doesn't,
+  without an event, and a message of a run that is off is an ordinary race, dropped without one.
   `run.start(task)` returns the number of its message, as `run.post` does, 0 once the run is
   off, when nothing is sent; whether the start was taken, marked a call that runs, or was
   refused is the core's, and a runner that reports each change once relies on a task that runs
@@ -2558,7 +2559,7 @@ It says what the machine does while its call runs, whatever steps the call takes
   type of an error's data. An error that carries the data of another name, or none, becomes `Internal`.
 - **Across the C ABI.** The same types are the structs a shell gets for an effect's payload and
   its call's subject and passes for its result (§6.5).
-- **Typed executors.** `Executor.typed(effect, &impl)` serves one effect: `impl.run(job,
+- **Typed executors.** `Executor.of(effect, &impl)` serves one effect: `impl.run(job,
   request)` takes the effect's request and returns its result as their types. An implementation
   whose `run(comptime effect, job, request)` takes the effect serves many, and
   `Host.routesOf(effects, &impl)` routes each of `effects` to it; an effect that isn't listed is

@@ -244,10 +244,10 @@ const Fixture = struct {
         errdefer f.rt.destroy();
         f.host = try Host.create(gpa, io, f.rt, .{
             .routes = &.{
-                .{ .effect = .@"Fs.Pick", .executor = .typed(.@"Fs.Pick", &f.picker) },
-                .{ .effect = .@"Fs.Run", .executor = .typed(.@"Fs.Run", &f.echo) },
-                .{ .effect = .@"Fs.Loose", .executor = .typed(.@"Fs.Loose", &f.grower) },
-                .{ .effect = .@"Fs.Plain", .executor = .typed(.@"Fs.Plain", &f.counter) },
+                .{ .effect = .@"Fs.Pick", .executor = .of(.@"Fs.Pick", &f.picker) },
+                .{ .effect = .@"Fs.Run", .executor = .of(.@"Fs.Run", &f.echo) },
+                .{ .effect = .@"Fs.Loose", .executor = .of(.@"Fs.Loose", &f.grower) },
+                .{ .effect = .@"Fs.Plain", .executor = .of(.@"Fs.Plain", &f.counter) },
             },
             .ctx = &f.recorder,
             .onEvent = Recorder.onEvent,
@@ -346,7 +346,7 @@ test "a typed executor routed to another effect fails it as Internal" {
     defer arena_state.deinit();
     var echo: Echo = .{};
     const job = Host.TestJob(.@"Fs.Plain").create(arena_state.allocator(), std.testing.io, {}, null);
-    try std.testing.expectError(error.OpFailed, job.run(.typed(.@"Fs.Run", &echo)));
+    try std.testing.expectError(error.OpFailed, job.run(.of(.@"Fs.Run", &echo)));
     try expectEqual(.Internal, job.job.failure.?.name);
     try expectEqualStrings("the executor of Fs.Run was routed to another effect", job.job.failure.?.cause);
 }

@@ -282,7 +282,7 @@ pub fn build(b: *std.Build) void {
         },
         .{
             .name = "executor_of_many_as_one",
-            .@"error" = "error: Executor.typed(.Save, impl) serves one effect: executor_of_many_as_one.Saver needs " ++
+            .@"error" = "error: Executor.of(.Save, impl) serves one effect: executor_of_many_as_one.Saver needs " ++
                 "run(job: *Job, request: M.RequestOf(effect)) !M.ResultOf(effect); " ++
                 "one that serves many is routed with routesOf",
         },
@@ -290,7 +290,7 @@ pub fn build(b: *std.Build) void {
             .name = "executor_of_one_as_many",
             .@"error" = "error: routesOf serves many effects: executor_of_one_as_many.Saver needs " ++
                 "run(comptime effect: M.Effect, job: *Job, request: M.RequestOf(effect)) !M.ResultOf(effect); " ++
-                "one that serves one is routed with Executor.typed",
+                "one that serves one is routed with Executor.of",
         },
         .{ .name = "effect_routed_twice", .@"error" = "error: Save is listed twice" },
         .{
