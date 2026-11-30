@@ -72,6 +72,8 @@ fn World(comptime M: type) type {
         refuse: ?R.OpError = null,
         /// The data of the last error `applyError` got, as JSON text.
         error_data: []const u8 = "",
+        /// The id of the call of the last error `applyError` got.
+        error_call: u64 = 0,
         /// Views whose view model names the view.
         named_views: []const M.View = &.{},
         /// The `n` of the rows `slice` returns.
@@ -168,6 +170,7 @@ fn World(comptime M: type) type {
         pub fn applyError(w: *Self, comptime op: M.Operation, call: R.Call(op), err: R.OpError) void {
             must(w.applied.append(w.a, must(w.a.print("{t} {t}", .{ op, err.name }))));
             w.error_data = if (err.data) |d| caseJson(w.a, d) else "";
+            w.error_call = call.id;
             w.saw("applyError", op, call);
         }
 
@@ -803,6 +806,19 @@ test "applyError hears of the error prepare failed a call with" {
     _ = try Requests.shown(s.send(.check, {}));
     try expectStrings(&.{"Op.Check Form.Invalid"}, s.world.applied.items);
     try expectStrings(&.{"applyError Op.Check null"}, s.seen.requests.items);
+}
+
+test "a call that failed in prepare keeps its id: the next call has one of its own" {
+    const s = try Requests.create();
+    defer s.destroy();
+    _ = s.rt.start();
+    s.world.prepare_fails = .{ .name = .@"Form.Invalid", .cause = "name: Required" };
+    _ = try Requests.shown(s.send(.check, {}));
+    const failed = s.world.error_call;
+    try expectEqual(1, failed);
+    s.world.prepare_fails = null;
+    const r = try s.requested(s.send(.run, {}));
+    try expectEqual(2, r.call.id);
 }
 
 test "the form of the top view comes with the event: its fields, its notes, whether it is valid and its edits" {

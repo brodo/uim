@@ -1963,6 +1963,9 @@ pub fn Runtime(comptime M: type) type {
         broken_cause: []const u8 = "",
         /// Steps the current message has taken in `resolveTarget`.
         steps: usize = 0,
+        /// Did the current message begin (`begin`)? One refused before changed nothing, and the
+        /// runs of the sources stay as they are after it.
+        begun: bool = false,
         /// How many error routes the current message is following, one inside another.
         routing: u32 = 0,
         /// The error whose route the current message follows, which a view it shows before it
@@ -3238,10 +3241,11 @@ pub fn Runtime(comptime M: type) type {
             };
         }
 
-        /// After a message: the runs of the sources follow what it left, and
-        /// its event is returned as it is.
+        /// After a message: the runs of the sources follow what it left, where
+        /// it began, and its event is returned as it is.
         fn after(rt: *Self, ev: Event) Event {
-            rt.updateSources();
+            if (rt.begun) rt.updateSources();
+            rt.begun = false;
             // Outside a running session every run is off, and no error route is followed
             // between two messages.
             if (rt.status != .running) assert(rt.runs.items.len == 0 and rt.ended_runs.items.len == 0);
@@ -3415,6 +3419,7 @@ pub fn Runtime(comptime M: type) type {
             rt.retired.clearRetainingCapacity();
             _ = rt.scratch.reset(.retain_capacity);
             rt.steps = 0;
+            rt.begun = true;
             rt.changed();
         }
 
@@ -5409,10 +5414,11 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// A box for a call of `op` in `mode`, made in `in` or in no window for null, under the
-        /// next id: with the views of `in` as they are now, and the one copy of `context`,
-        /// which the params of the call point into. Null, with nothing made, where `context`
-        /// holds no params of `op`. Its action, payload, task and form are none: the caller
-        /// sets those its call has.
+        /// next id, which it takes, so that no other call has it, whether this one is made or
+        /// fails before (`Busy`, or in `prepare`): with the views of `in` as they are now, and
+        /// the one copy of `context`, which the params of the call point into. Null, with
+        /// nothing made and no id taken, where `context` holds no params of `op`. Its action,
+        /// payload, task and form are none: the caller sets those its call has.
         fn newCall(rt: *Self, in: ?*Window, op: M.Operation, mode: m.Mode, context: M.Context) ?*Box {
             const box = rt.newBox();
             const ba = box.arena.allocator();
@@ -5433,6 +5439,9 @@ pub fn Runtime(comptime M: type) type {
                 .id = rt.next_id,
                 .window = if (in) |w| typed.clone(ba, w.ref()) else null,
             };
+            // An id is never 0 and never given twice.
+            assert(rt.next_id != 0);
+            rt.next_id += 1;
             return box;
         }
 
@@ -5450,9 +5459,9 @@ pub fn Runtime(comptime M: type) type {
         fn fillRequest(rt: *Self, box: *Box, request_of: M.OpRequest) void {
             const call = &box.request.call;
             const def = opDef(call.op);
-            // The call takes the next id, which is never 0 and never given twice, and the
-            // request is that of its operation. It has not begun, and keeps nothing yet.
-            assert(call.id == rt.next_id and call.id != 0);
+            // The call has the id `newCall` gave it, and the request is that of its operation.
+            // It has not begun, and keeps nothing yet.
+            assert(call.id < rt.next_id and call.id != 0);
             assert(std.meta.activeTag(request_of) == call.op);
             assert(box.turn == .waiting and box.kept == null and !box.stopping);
             box.request.request = request_of;
@@ -5467,7 +5476,6 @@ pub fn Runtime(comptime M: type) type {
                 break :blk typed.clone(ba, rt.app.vtable.subject(ba, rt.app.ptr, call, request_of));
             } else null;
             makeKept(box);
-            rt.next_id = call.id + 1;
             box.prepared = true;
             rt.probed(.{ .made = &box.request });
         }

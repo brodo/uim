@@ -54,6 +54,9 @@ pub const machine: uim.Machine = .{
 pub const M = uim.Compiled(machine);
 const Rt = uim.Runtime(M);
 
+/// How many times the runtime asked an app core of this file for the requests of a source.
+var sources_asked: usize = 0;
+
 /// The app core: the folders it watches while open, and what its hooks heard.
 const App = struct {
     arena: std.heap.ArenaAllocator = .init(gpa),
@@ -77,6 +80,7 @@ const App = struct {
         comptime source: M.Source,
         _: ?M.WindowRef,
     ) M.SourceRequestsOf(source) {
+        sources_asked += 1;
         return switch (source) {
             .Watch => app.folders,
             .Due => app.due,
@@ -324,6 +328,21 @@ test "a message of a source names its run, and one of a run that is off or of an
     _ = s.rt.refresh();
     try expectEqual(.run_off, try rejected(s.rt.post(watch, .{ .changed = .{ .path = "a/y" } })));
     try expectEqualStrings("changed a/x;rang;activated;fetched;", s.app.heard.items);
+}
+
+test "a message refused before it began asks the app core for no source" {
+    const s = Session.create();
+    defer s.destroy();
+    _ = s.rt.start();
+    s.app.open = true;
+    s.app.folders = &.{.{ .path = "a" }};
+    _ = s.rt.refresh();
+    const asked = sources_asked;
+    try expect(asked != 0);
+    // A call the runtime never handed out, and a message its driver could not read.
+    try expectEqual(.unknown_request, try rejected(s.rt.resolve(99, 1, .{ .result = .Fetch })));
+    try expectEqual(.unreadable, try rejected(s.rt.refuse(.{ .message = .{ .send = null }, .reason = .unreadable })));
+    try expectEqual(asked, sources_asked);
 }
 
 test "a run that ends by itself is off, and on again once its request is given anew or its condition holds anew" {
