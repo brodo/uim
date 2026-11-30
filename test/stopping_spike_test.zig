@@ -447,7 +447,7 @@ test "a host tells the effect a stopping call asks for to stop as it hands it ou
         if (record_by_executor) {
             try expectEqual(2, x.record.load(.acquire));
         } else {
-            try expectEqualStrings("es", seen.shell.seen.marks.all());
+            try expectEqualStrings("es", try seen.shell.seen.marks.all());
         }
     }
 }

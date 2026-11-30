@@ -311,7 +311,7 @@ test "a host tells every job to stop at a quit, shows each end, and finishes aft
         fn next(e: *@This(), part: []const u8) ![]const u8 {
             return e.marks.wait(part, recording.Marks.upTo) catch |err| {
                 defer e.marks.unlock();
-                std.debug.print("no {s} after {s}\n", .{ part, e.marks.lock().all() });
+                std.debug.print("no {s} after {s}\n", .{ part, e.marks.lock().kept() });
                 return err;
             };
         }

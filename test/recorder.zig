@@ -34,50 +34,90 @@ pub fn Recorder(comptime T: type) type {
 
         /// Waits until `look` finds what it looks for in what was recorded, for at most `timeout`,
         /// and returns it. `look(seen, context)` runs under the lock, returns null where it finds
-        /// nothing yet, and may move a cursor of `T`.
+        /// nothing yet, may move a cursor of `T`, and may fail, which fails the wait.
         pub fn wait(r: *Self, context: anytype, comptime look: anytype) !Found(@TypeOf(look)) {
             const deadline = timeout.toDeadline(r.io);
             r.mutex.lockUncancelable(r.io);
             defer r.mutex.unlock(r.io);
             while (true) {
-                if (look(&r.seen, context)) |found| return found;
+                const looked = look(&r.seen, context);
+                const found = if (@typeInfo(@TypeOf(looked)) == .error_union) try looked else looked;
+                if (found) |value| return value;
                 try r.changed.waitTimeout(r.io, &r.mutex, deadline);
             }
         }
     };
 }
 
-/// What a `look` of `Recorder.wait` finds: its return type, without the optional.
+/// What a `look` of `Recorder.wait` finds: its return type, without the error and the optional.
 fn Found(comptime Look: type) type {
-    return @typeInfo(@typeInfo(Look).@"fn".return_type.?).optional.child;
+    const Returned = @typeInfo(Look).@"fn".return_type.?;
+    const Optional = switch (@typeInfo(Returned)) {
+        .error_union => |e| e.payload,
+        else => Returned,
+    };
+    return @typeInfo(Optional).optional.child;
 }
 
-/// Marks of a byte each, in the order they were made, the first 32 of them, and how far a test
-/// has read them: what a recorder that marks each thing it is handed records.
+/// Marks of a byte each, in the order they were made, the first `capacity` of them, and how far
+/// a test has read them: what a recorder that marks each thing it is handed records. A test that
+/// reads past the marks kept, where one was dropped, fails (`error.TestMarksPastCapacityDropped`).
 pub const Marks = struct {
-    bytes: [32]u8 = undefined,
+    pub const capacity = 32;
+
+    bytes: [capacity]u8 = undefined,
     len: usize = 0,
     /// The marks before this one were read past by `upTo`.
     cursor: usize = 0,
+    /// How many came past `capacity`, and were not kept.
+    dropped: usize = 0,
 
     pub fn add(m: *Marks, marks: []const u8) void {
-        for (marks) |b| if (m.len < m.bytes.len) {
+        for (marks) |b| {
+            if (m.len == capacity) {
+                m.dropped += 1;
+                continue;
+            }
             m.bytes[m.len] = b;
             m.len += 1;
-        };
+        }
     }
 
-    pub fn all(m: *const Marks) []const u8 {
+    /// Every mark, which fails where one was dropped.
+    pub fn all(m: *const Marks) error{TestMarksPastCapacityDropped}![]const u8 {
+        if (m.dropped != 0) return error.TestMarksPastCapacityDropped;
+        return m.kept();
+    }
+
+    /// The marks kept, for a message that says what was seen.
+    pub fn kept(m: *const Marks) []const u8 {
         return m.bytes[0..m.len];
     }
 
-    /// The marks up to the end of the next `part` past those read, which are read past it.
-    pub fn upTo(m: *Marks, part: []const u8) ?[]const u8 {
-        const at = std.mem.indexOfPos(u8, m.all(), m.cursor, part) orelse return null;
+    /// The marks up to the end of the next `part` past those read, which are read past it; null
+    /// while it has not come, and `error.TestMarksPastCapacityDropped` where it is not among
+    /// those kept and one was dropped.
+    pub fn upTo(m: *Marks, part: []const u8) error{TestMarksPastCapacityDropped}!?[]const u8 {
+        const at = std.mem.indexOfPos(u8, m.kept(), m.cursor, part) orelse {
+            if (m.dropped != 0) return error.TestMarksPastCapacityDropped;
+            return null;
+        };
         m.cursor = at + part.len;
         return m.bytes[0..m.cursor];
     }
 };
+
+test "a read past the marks kept fails" {
+    var marks: Marks = .{};
+    for (0..Marks.capacity + 2) |_| marks.add("a");
+    marks.add("b");
+    try std.testing.expectEqual(3, marks.dropped);
+    const kept: [Marks.capacity]u8 = @splat('a');
+    try std.testing.expectEqual(Marks.capacity, (try marks.upTo(&kept)).?.len);
+    try std.testing.expectError(error.TestMarksPastCapacityDropped, marks.upTo("b"));
+    try std.testing.expectError(error.TestMarksPastCapacityDropped, marks.all());
+    try std.testing.expectEqual(Marks.capacity, marks.kept().len);
+}
 
 /// Lines of text, each owned, and how many of them a test has read: what a recorder that writes
 /// what it is handed as text records.

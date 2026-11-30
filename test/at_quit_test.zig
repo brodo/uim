@@ -487,7 +487,7 @@ test "a host tells no job to stop while the app decides, and every job once the 
             work: u64 = 0,
             save: u64 = 0,
 
-            fn upTo(s: *Seen, one: u8) ?[]const u8 {
+            fn upTo(s: *Seen, one: u8) !?[]const u8 {
                 return s.marks.upTo(&.{one});
             }
         };
@@ -526,8 +526,8 @@ test "a host tells no job to stop while the app decides, and every job once the 
             return if (op == .@"Op.Work") s.work else s.save;
         }
 
-        /// What was seen so far.
-        fn all(e: *@This()) []const u8 {
+        /// What was seen so far, which fails where a mark was dropped.
+        fn all(e: *@This()) ![]const u8 {
             defer e.seen.unlock();
             return e.seen.lock().marks.all();
         }
@@ -536,7 +536,11 @@ test "a host tells no job to stop while the app decides, and every job once the 
         /// up to it.
         fn next(e: *@This(), one: u8) ![]const u8 {
             return e.seen.wait(one, Seen.upTo) catch |err| {
-                std.debug.print("no event '{c}' after {s}\n", .{ one, e.all() });
+                const kept = kept: {
+                    defer e.seen.unlock();
+                    break :kept e.seen.lock().marks.kept();
+                };
+                std.debug.print("no event '{c}' after {s}\n", .{ one, kept });
                 return err;
             };
         }
@@ -587,7 +591,7 @@ test "a host tells no job to stop while the app decides, and every job once the 
     _ = try events.next('d');
     // Settled, with both writes held: a job told to stop would have been told by now.
     try host.waitUntil(.settled, recording.timeout);
-    try std.testing.expectEqualStrings("nssd", events.all());
+    try std.testing.expectEqualStrings("nssd", try events.all());
     // The save done, the quit waits, and then the work is told to stop and goes on to its end.
     x.letGo(events.idOf(.@"Op.Save"));
     try std.testing.expectEqualStrings("nssdwt", try events.next('t'));
