@@ -388,7 +388,9 @@ seed 2, through a host: the shelf shows 2 books, and the file holds 2
 
 The seed runs the session again on a scheduler (`S.simulateScheduled` with that seed), and the
 history replays it on one thread (`S.replayHosted(gpa, &maker, history)`), to the same violation,
-every time. A violation of an exploration names its round and the turns of its session, which
+every time; but for "every task waits", which only tasks that wait on one another reach: its
+history replays the session up to where they waited, and keeps every invariant there. A
+violation of an exploration names its round and the turns of its session, which
 `S.courseTurns` runs again. A process that ends in an assertion inside a session names the session
 and its history on the standard error as it ends (architecture.md, section 5.1).
 

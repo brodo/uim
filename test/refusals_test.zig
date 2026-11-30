@@ -240,8 +240,9 @@ test "random sessions find an app core that changes its model on a refusal, and 
         defer course.deinit();
         const problem = course.problem orelse continue;
         // A session with no refusal finds the fault where its message log is replayed, on a core
-        // whose state was read otherwise.
-        if (!std.mem.startsWith(u8, problem, said)) continue;
+        // whose state was read otherwise; any other problem is one the fault does not explain.
+        if (std.mem.startsWith(u8, problem, "replayed through its message log")) continue;
+        if (!std.mem.startsWith(u8, problem, said)) return unexpected(problem);
         found += 1;
         // Its history replays to it, on one thread.
         const replayed = (try S.replayHosted(gpa, &counting, course.history)) orelse

@@ -1648,7 +1648,7 @@ test "the report of the missed points says which stale points no call could reac
     var steps: S.Coverage.Steps = .{};
     steps.follows.set(@as(usize, @backingInt(M.Effect.First)) * effects + @backingInt(M.Effect.Last));
     steps.asked_by_asking.set(@backingInt(M.Effect.Asked));
-    const at: S.Prefix = .{ .turns = &.{}, .at = 0 };
+    const at: S.Prefix = .{ .turns = &.{}, .at = 0, .replays = 0 };
     var reached: [4]S.Coverage.Reached = undefined;
     for (&reached, [_]M.Effect{ .First, .Last, .Only, .Asked }) |*r, e| {
         r.* = .{ .point = .{ .asked = e }, .prefix = at, .seed = 1, .seeds = 1 };
@@ -2405,8 +2405,8 @@ test "the seeds of an exploration run at once, and a point any of them reaches i
     try expectEqual(2, reached.seeds);
     const seventy = alone[1].coverage.find(vault).?.prefix;
     const eighty_four = alone[2].coverage.find(vault).?.prefix;
-    try expectEqual(@as(u64, if (eighty_four.at < seventy.at) 84 else 70), reached.seed);
-    try expectEqual(@min(seventy.at, eighty_four.at), reached.prefix.at);
+    try expectEqual(@as(u64, if (eighty_four.replays < seventy.replays) 84 else 70), reached.seed);
+    try expectEqual(@min(seventy.replays, eighty_four.replays), reached.prefix.replays);
     var seen: std.EnumSet(Lottery.L.View) = .empty;
     const watching: Lottery.Make = .{ .seen = &seen };
     const course = try coursePrefix(S, &watching, reached, .{ .swarm = .off, .replay_log = false });
@@ -2437,7 +2437,7 @@ test "an exploration says how thin its coverage is: the points fewer seeds reach
     const vault = found.coverage.find(.{ .view = .Vault }).?;
     const line = try gpa.print("    .{{ .view = .Vault }}, // 2 of 3 seeds; the prefix of seed {d}, {d} messages\n", .{
         vault.seed,
-        vault.prefix.at,
+        vault.prefix.replays,
     });
     defer gpa.free(line);
     try expectContains(text, line);

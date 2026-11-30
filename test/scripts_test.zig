@@ -371,9 +371,19 @@ test "the exploration goes on from the end of a script, and reaches what is behi
             std.debug.print("not reached: {f}\n", .{p});
             return error.TestExpectedPoint;
         };
-        // What is behind the script has a prefix that names it.
+        // What is behind the script has a prefix that names it, and that replays its messages.
         try expectEqual(0, r.prefix.script.?);
+        try expectEqual(r.prefix.at + Scripted.scripts[0].messages(), r.prefix.replays);
     }
+    // The thin coverage says how many messages a prefix replays, its script's among them.
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try with.coverage.writeThin(&out.writer, 2);
+    const vault = with.coverage.find(.{ .view = .Vault }).?;
+    const line = try std.fmt.allocPrint(gpa, ".{{ .view = .Vault }}, // 1 of 1 seeds; the prefix of seed 1, " ++
+        "{d} messages after the maker's scripts[0]\n", .{vault.prefix.replays});
+    defer gpa.free(line);
+    try expect(std.mem.indexOf(u8, out.written(), line) != null);
 }
 
 test "a violation behind a script names its script, and runs again and replays to it" {

@@ -965,7 +965,9 @@ seed gives (**On a scheduler**, below):
   change from outside, what the world was asked a run posts, the calls handed, and each check.
   `replayHosted(gpa, &maker, history)` runs it on a fresh core and world on the caller's thread,
   and checks where the session checked: a violation prints its history (`HostedViolation`),
-  which replays to the same violation, every time.
+  which replays to the same violation, every time, but for "every task waits" on a scheduler
+  (below), which no replay on one thread reaches: its history replays up to where the tasks
+  waited.
 - **On a scheduler.** `sim.Scheduled` (`src/scheduled.zig`) is an `std.Io` made with a seed, for
   threading and the time and nothing else.
   The host does all of its threading through its `Io`, so it runs on this one as it is: every
@@ -1056,7 +1058,8 @@ not compile, and a test asks first and is skipped:
   there. A point is kept with the place where a session reached it first: its prefix
   (`Prefix`) is the turns before that place and the place, and the session of those turns with
   the place as its budget reaches the point before it ends. A shorter prefix that reaches it
-  later takes its place. An action point no round reached also has a prefix up to the place
+  later takes its place: one whose round replays fewer messages, a script's among them
+  (`Prefix.replays`). An action point no round reached also has a prefix up to the place
   where the action was first available in its view, and one up to where it was first available
   in any view, until the point is reached: a state where a rare action is at hand is kept though
   nothing new happened in it. And each input of a condition has a prefix per combination of its
@@ -1204,12 +1207,13 @@ not compile, and a test asks first and is skipped:
   sanitizer.
 - **Coverage.** `exploreScheduled` returns an `ExploredScheduled`: the violation, if there is
   one, and a `Coverage` of all the seeds together: the points a seed reached, each with the
-  shortest prefix among the seeds that reached it (of the first seed in the list where two are as
-  short), the seed of that prefix and how many seeds reached it; and those every seed missed, but
-  those the maker names. `explorations` says, per seed, how many rounds it ran, points it
-  reached and messages its rounds chose, and how many of those they replayed up to their last
-  turn. A violation of any seed is the exploration's: that of the first seed in the list that
-  found one, whichever ended first, so two runs say the same. A project's test holds a point
+  shortest prefix among the seeds that reached it, by the messages its round replays (of the
+  first seed in the list where two are as short), the seed of that prefix and how many seeds
+  reached it; and those every seed missed, but those the maker names. `explorations` says, per
+  seed, how many rounds it ran, points it reached and messages its rounds chose, and how many
+  of those they replayed up to their last turn. A violation of any seed is the exploration's:
+  that of the first seed in the list that found one, whichever ended first, so two runs say the
+  same. A project's test holds a point
   every seed missed as reached where its own tests reached it, as a counter counts them
   (**A counter**, above), and fails on any other missed. `writeThin(w, n)` writes the points
   fewer than `n` seeds reached, as a list of points with the count of each and the script its

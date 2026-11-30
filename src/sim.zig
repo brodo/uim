@@ -214,11 +214,12 @@ pub const Options = struct {
 /// session, and each round of an exploration after its prefix, keeps a set of features of its own
 /// and leaves the others out, each by a fair coin, drawn from the session's seed. The features
 /// are the kinds of message but sending an action (an edit, a misuse, an outcome of an effect, a
-/// failure, progress, a cancel, a task, a change from outside, a post and a late report), holding
-/// an effect in flight, and each action of the machine. A feature left out suppresses nothing
-/// another builds up: with no action that goes back, a session goes deep; with no outcome sent,
-/// the effects in flight pile up until the session settles; and a few kinds of message share a
-/// session's length that every kind would share. One session in `full` keeps every feature, so
+/// failure, progress, a cancel, a task, a change from outside, a post, a late report and an end of
+/// a run), holding an effect in flight, and each action of the machine. The action that quits is
+/// drawn apart from them. A feature left out suppresses nothing another builds up: with no action
+/// that goes back, a session goes deep; with no outcome sent, the effects of the shell's it holds
+/// pile up until its budget is sent; and a few kinds of message share a session's length that
+/// every kind would share. One session in `full` keeps every feature, so
 /// what needs many features at once is still reached. A session where no kind of message it keeps
 /// has one to send now sends one of any kind, as one that keeps every feature does, so it never
 /// stands still. A session may draw its features again as it goes (`messages`), so that a long
@@ -1436,6 +1437,9 @@ pub fn Simulation(comptime M: type) type {
             script: ?u32 = null,
             turns: []const Turn,
             at: usize,
+            /// How many messages a round from it replays before its place: those its script
+            /// sends and `at`. Of two prefixes, the one that replays fewer is the shorter.
+            replays: usize,
         };
 
         /// A script: the steps of a session named by what they are, not by seeds, which a
@@ -4285,9 +4289,6 @@ pub fn Simulation(comptime M: type) type {
                     }
                 }
 
-                const app_offered = sim.rt.availableActions(null);
-                if (!std.mem.eql(M.Action, app_offered, shown.app_actions))
-                    try problems.add("Shown.app_actions differs from availableActions(null)", .{});
                 // The app's error is of an operation whose error can stay the app's, and its model
                 // is built whenever the event carries it, and only then.
                 if (sim.rt.appError()) |e| if (M.failedInTheApp(e.op) == null)
@@ -4388,10 +4389,6 @@ pub fn Simulation(comptime M: type) type {
                     });
                 }
 
-                const available = sim.rt.availableActions(w.id);
-                if (!std.mem.eql(M.Action, available, w.actions))
-                    try problems.add("Shown.actions differs from availableActions()", .{});
-
                 if (w.closing) {
                     // It takes the action that quits alone.
                     for (w.actions) |action| if (action != M.quit_action)
@@ -4450,8 +4447,8 @@ pub fn Simulation(comptime M: type) type {
                         try problems.add("{t} is open under {t}: nothing opens over a question", .{ under.view, view });
                 };
                 try sim.modelOpensHold(shown, w, problems);
+                if (sim.rt.quitPhase() == .none) try sim.offerHolds(shown, w, problems);
                 if (sim.rt.quitPhase() == .none and !w.closing) {
-                    try sim.offerHolds(shown, w, problems);
                     // A blocking call that asks lets the actions of the view it asks with through.
                     // A dialog the model opens is left when its condition stops holding.
                     if (shown.blocking(w.id)) |request| {
@@ -4533,7 +4530,9 @@ pub fn Simulation(comptime M: type) type {
                 var matched: usize = 0;
                 for (viewOf(frame.view).accepts) |*info| {
                     const action: M.Action = @fromBackingInt(@intCast(info.def.action));
-                    const kept_out = keptOut(shown, w.id, info);
+                    // A window whose close waits takes the action that quits alone, as its
+                    // condition says, and withholds nothing.
+                    const kept_out = keptOut(shown, w.id, info) or (w.closing and action != M.quit_action);
                     const verdict = if (info.app)
                         M.conditions.appVerdict(info.place, app_cx)
                     else
@@ -4546,7 +4545,7 @@ pub fn Simulation(comptime M: type) type {
                     if (comptime !M.has_reasons) continue;
                     const want: ?M.Reason = switch (verdict) {
                         .yes => null,
-                        .no => |why| if (kept_out) null else why,
+                        .no => |why| if (kept_out or w.closing) null else why,
                     };
                     const entry = for (w.withheld) |*held| {
                         if (held.action == action) break held;
@@ -5138,7 +5137,7 @@ pub fn Simulation(comptime M: type) type {
                         r.seeds,
                         c.explorations.len,
                         r.seed,
-                        r.prefix.at,
+                        r.prefix.replays,
                     });
                     if (r.prefix.script) |i| try w.print(" after the maker's scripts[{d}]", .{i});
                     try w.writeAll("\n");
@@ -5280,9 +5279,6 @@ pub fn Simulation(comptime M: type) type {
                 turns: []const Turn = &.{},
                 /// How many messages its session chose at the place.
                 at: usize = 0,
-                /// How long it is, to keep the shorter of two: one more than `at`, as `first`
-                /// counts.
-                len: usize,
                 available: []u32,
                 /// No window shows a view at its end, and the app offers no action.
                 finished: bool,
@@ -5659,12 +5655,14 @@ pub fn Simulation(comptime M: type) type {
                     for (hits, ex.first[@backingInt(why)]) |*h, k| h.* +|= @intFromBool(k != 0);
                 }
                 var new = false;
+                // What a round from this one's place `k - 1` replays, beside its script's messages.
+                const script = ex.scriptMessages(ex.round_script);
                 for (std.enums.values(Why)) |why| {
                     const kept = ex.kept[@backingInt(why)];
                     for (ex.first[@backingInt(why)], 0..) |k, i| {
                         if (k == 0) continue;
                         if (why != .reached and why != .value and ex.settled(i)) continue;
-                        if (kept[i]) |old| if (ex.entries.items[old].len <= k) continue;
+                        if (kept[i]) |old| if (ex.entries.items[old].replays <= k - 1 + script) continue;
                         if (kept[i] == null and (why == .reached or why == .value)) new = true;
                         if (why == .reached and kept[i] == null and points[i] == .action)
                             ex.unsent[action_of[i]] -= 1;
@@ -5699,7 +5697,6 @@ pub fn Simulation(comptime M: type) type {
                 const a = ex.corpus.allocator();
                 const end: End = if (k - 1 < ex.ends.items.len) ex.ends.items[k - 1] else .{};
                 var entry: Entry = .{
-                    .len = k,
                     .available = try a.dupe(u32, end.available),
                     .finished = !end.shows,
                     .mark = mark,
@@ -5770,7 +5767,7 @@ pub fn Simulation(comptime M: type) type {
                     ];
                     try reached_.append(a, .{
                         .point = p,
-                        .prefix = .{ .script = e.script, .turns = e.turns, .at = e.at },
+                        .prefix = .{ .script = e.script, .turns = e.turns, .at = e.at, .replays = e.replays },
                         .seed = seed,
                         .seeds = 1,
                     });
@@ -5856,7 +5853,7 @@ pub fn Simulation(comptime M: type) type {
                     const r = each[k.*];
                     k.* += 1;
                     seeds += 1;
-                    if (best == null or r.prefix.at < best.?.prefix.at) best = r;
+                    if (best == null or r.prefix.replays < best.?.prefix.replays) best = r;
                 }
                 if (best) |r| try reached_.append(a, .{
                     .point = p,
