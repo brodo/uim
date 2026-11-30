@@ -134,6 +134,29 @@ that writes a value and the one that writes a list of them, a type worked out fr
 fields (`cabi.zig`), and a pass over a file with the table it fills (`docs.zig`). A machine and
 its conditions name each other too, as a condition is typed on the machine that names it.
 
+**Two words name more than one thing.** The docs and the API say which one by what stands
+beside the word:
+
+- *request*
+  - the request of a call: what `prepare` makes of the model once, the operation's `request`
+    type, `call.request` (`M.OpRequestOf(op)`)
+  - the request of an effect: what an executor runs, the effect's `request` type, which `step`
+    answers with and a job holds (`M.RequestOf(effect)`, `M.Request`)
+  - the request of a run of a source: what the `sources` hook gives, each turning a run on
+    (`M.SourceRequestOf(source)`)
+  - `Runtime(M).Request`: a call in flight as the runtime hands it to its driver, with its
+    call, the request of the call and the effect it waits for with that effect's request
+    (`takeStarted`, `request(id)`, `waiting(window)`)
+  - a request id, `request_id`: the id of a call, under which its effects are resolved, named
+    so in the runtime's functions and the C ABI's
+- *turn*
+  - the turn of a subject: the calls of one subject that write it run one after the other,
+    and a call waits for its turn, has begun or was replaced (`Runtime(M).Turn`, `turnOf(id)`)
+  - a turn of effects: one of the machine's `turns`, which an effect takes (`Effect.turn`), so
+    the effects of one turn run one at a time in the order their steps asked (`InTurn`)
+  - a turn of a simulated session on a scheduler: a place where it goes on with another seed
+    (`Simulation(M).Turn`, a list of them giving a session its course, `courseTurns`, §5.1)
+
 ## 2. The message cycle
 
 1. The shell sends a user action: `send(window, action, payload)`, to the window it acts in, or
