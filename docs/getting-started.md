@@ -194,9 +194,25 @@ written over the file's books. The machine keeps that out, and the simulator's w
 ## 2. The app core
 
 The app core is the project's pure part: the model and the hooks the runtime calls. It does no IO
-and reads no clock: what it learns of the world comes in as the outcome of an effect. Its model
-here is the books as the app last read or wrote them, and the values of the forms, which a
-`uim.FormStore(M)` holds:
+and reads no clock: what it learns of the world comes in as the outcome of an effect. Its file
+names what the blocks below use: `shelf`, the file of the machine, with its types and `M`; `Rt`,
+the runtime on that machine, whose types are those of the hooks (`Rt.Running`, `Rt.Call(op)`,
+…); `Allocator`, of what a hook allocates in; and `must`, which a hook allocates with, as it
+can't fail: it ends the process where memory runs out:
+
+<!-- shelf: core.zig imports -->
+```zig
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const uim = @import("uim");
+const shelf = @import("machine.zig");
+const M = shelf.M;
+const Rt = uim.Runtime(M);
+const must = uim.must;
+```
+
+Its model here is the books as the app last read or wrote them, and the values of the forms,
+which a `uim.FormStore(M)` holds:
 
 <!-- shelf: core.zig model -->
 ```zig

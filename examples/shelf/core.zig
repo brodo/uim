@@ -2,6 +2,7 @@
 //! app last read or wrote them and the values of the forms, and the hooks the runtime calls. It
 //! does no IO: a read and a write of the shelf are effects, which an executor runs.
 
+// doc:begin imports
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const uim = @import("uim");
@@ -9,6 +10,7 @@ const shelf = @import("machine.zig");
 const M = shelf.M;
 const Rt = uim.Runtime(M);
 const must = uim.must;
+// doc:end
 
 // doc:begin model
 pub const Core = struct {
