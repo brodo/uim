@@ -2917,19 +2917,45 @@ pub fn Runtime(comptime M: type) type {
         /// there first, then those in the background in their order.
         fn callsToCancel(rt: *const Self, a: Allocator, id: ?u64, op: M.Operation) []const u64 {
             var out: std.ArrayList(u64) = .empty;
-            const slot = if (id) |w| &rt.openWindow(w).?.slot else &rt.app_slot;
-            if (slot.pending) |p| if (rt.cancelsCall(p, id, op)) must(out.append(a, p.request.call.id));
-            for (rt.background.values()) |b| if (rt.cancelsCall(b, id, op)) must(out.append(a, b.request.call.id));
+            var to_cancel: ToCancel = .{ .rt = rt, .id = id, .op = op };
+            while (to_cancel.next()) |box| must(out.append(a, box.request.call.id));
             return out.items;
         }
 
         /// Is there a call for an action that cancels the calls of `op` sent in the window `id`, or
         /// in none for null, to cancel? It is offered only while there is.
         fn hasCallToCancel(rt: *const Self, id: ?u64, op: M.Operation) bool {
-            const slot = if (id) |w| &rt.openWindow(w).?.slot else &rt.app_slot;
-            if (slot.pending) |p| if (rt.cancelsCall(p, id, op)) return true;
-            for (rt.background.values()) |b| if (rt.cancelsCall(b, id, op)) return true;
-            return false;
+            var to_cancel: ToCancel = .{ .rt = rt, .id = id, .op = op };
+            return to_cancel.next() != null;
+        }
+
+        /// The calls an action that cancels the calls of `op` sent in the window `id`, or in
+        /// none for null, cancels (`cancelsCall`): the one that holds the slot there first, then
+        /// those in the background in their order.
+        const ToCancel = struct {
+            rt: *const Self,
+            id: ?u64,
+            op: M.Operation,
+            /// 0 for the slot, then 1 past the place in `background` of the next to look at.
+            at: usize = 0,
+
+            fn next(it: *ToCancel) ?*Box {
+                const rt = it.rt;
+                while (it.at <= rt.background.count()) {
+                    defer it.at += 1;
+                    const box = if (it.at != 0)
+                        rt.background.values()[it.at - 1]
+                    else
+                        rt.slotIn(it.id).pending orelse continue;
+                    if (rt.cancelsCall(box, it.id, it.op)) return box;
+                }
+                return null;
+            }
+        };
+
+        /// The slot of the open window `id`, or the app's for null.
+        fn slotIn(rt: *const Self, id: ?u64) *const Slot {
+            return if (id) |w| &rt.openWindow(w).?.slot else &rt.app_slot;
         }
 
         /// An action that cancels the calls of `op` (`.cancelOf`), sent in the window `id`, or in
@@ -4244,7 +4270,8 @@ pub fn Runtime(comptime M: type) type {
 
         /// Follows the error route of `err` in `in`, or in no window for null,
         /// whose error it is, with its name and cause copied there, once: the
-        /// operation's, then those of the kind of `in`, then the machine's. The
+        /// operation's, then those of the kind of `in`, then the machine's, as
+        /// `m.routeTaken` has it for the checks and the simulator too. The
         /// app core hears of it if `tell` is set: for `Busy`, which no hook of
         /// the call saw, and for the error `prepare` failed the call with,
         /// which a hook that only reads could not keep.
@@ -4267,21 +4294,18 @@ pub fn Runtime(comptime M: type) type {
             const id = indexOf(err.name);
             const kept: OpError = .{ .name = err.name, .cause = slot.err.?.cause, .data = err.data };
             const kind: ?M.WindowKind = if (in) |w| w.kind() else null;
-            const kind_errors: []const m.ErrorRoute = if (kind) |k| tables.windows[indexOf(k)].errors else &.{};
-            const next = if (errorRoute(opDef(op).errors, id)) |found| blk: {
-                rt.probed(.{ .op_error = .{ .op = op, .route = found.place, .@"error" = kept } });
-                break :blk found;
-            } else if (errorRoute(kind_errors, id)) |found| blk: {
-                rt.probed(.{ .kind_error = .{ .op = op, .kind = kind.?, .route = found.place, .@"error" = kept } });
-                break :blk found;
-            } else if (errorRoute(tables.errors, id)) |found| blk: {
-                rt.probed(.{ .machine_error = .{ .op = op, .route = found.place, .@"error" = kept } });
-                break :blk found;
-            } else return rt.fail(.no_error_route, print(
-                rt.scratch.allocator(),
-                "{t}: {t} has no error route ({s})",
-                .{ op, err.name, err.cause },
-            ));
+            const kind_index: ?usize = if (kind) |k| indexOf(k) else null;
+            // The route the checks and the simulator say a call takes.
+            const taken = m.routeTaken(&tables, indexOf(op), kind_index, id) orelse return rt.fail(
+                .no_error_route,
+                print(rt.scratch.allocator(), "{t}: {t} has no error route ({s})", .{ op, err.name, err.cause }),
+            );
+            rt.probed(switch (taken.of) {
+                .operation => .{ .op_error = .{ .op = op, .route = taken.place, .@"error" = kept } },
+                .kind => .{ .kind_error = .{ .op = op, .kind = kind.?, .route = taken.place, .@"error" = kept } },
+                .machine => .{ .machine_error = .{ .op = op, .route = taken.place, .@"error" = kept } },
+            });
+            const next = m.routeOf(&tables, indexOf(op), kind_index, taken);
             slot.err_quiet = next.quiet;
             rt.routing += 1;
             defer rt.routing -= 1;
@@ -5511,22 +5535,4 @@ pub fn Runtime(comptime M: type) type {
 /// Whether the tagged union `U` has no case, and so no value.
 fn noCase(comptime U: type) bool {
     return @typeInfo(U).@"union".field_names.len == 0;
-}
-
-/// An error route, with its place among the routes it was found in.
-const FoundRoute = struct {
-    place: m.Index,
-    target: m.Target,
-    quiet: bool,
-
-    fn of(r: m.ErrorRoute, i: usize) FoundRoute {
-        return .{ .place = @intCast(i), .target = r.target, .quiet = r.quiet };
-    }
-};
-
-/// The route of the error `id` among `routes`: the first that names it,
-/// else the first for any error (`m.routeIn`).
-fn errorRoute(routes: []const m.ErrorRoute, id: m.Index) ?FoundRoute {
-    const i = m.routeIn(routes, id) orelse return null;
-    return .of(routes[i], i);
 }
