@@ -611,7 +611,6 @@ pub fn build(b: *std.Build) void {
                         .{ .name = "machine_options", .module = machine_options_module },
                     },
                 }) },
-                .{ .name = "machine_options", .module = machine_options_module },
             },
         }),
     });
