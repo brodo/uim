@@ -449,9 +449,13 @@ window (`Runtime(M).One`).
     whose window closes; the
     calls that stop at a close and a quit: a write, a read and a step that waits for its turn
     in the window that closes, each heard with `stopping`, the effects asked for after marked;
-    a question in the progress of a detached call, kept by `onProgress` and opened as a dialog
-    by the `requires` of the view on top, whose answer asks for an effect that names the call
-    while it runs, and which the call's end closes; the operation a quit runs first, made while
+    an action that cancels the calls of an operation (`.cancelOf`), offered while one runs where
+    it is sent and is not cancelling, which marks each, a task's among them, as a `cancel` does,
+    and is busy under a blocking call; a dialog the model opens (`opens`), over a menu, which
+    closes, and over a dialog, which stays under it, one at a time in the machine's order,
+    waiting under a blocking call and a question, and in each window of its kinds; payload
+    types that share a name without their namespace, each a case of `Payload` by its whole
+    name; the operation a quit runs first, made while
     the start runs and while a blocking call of its window runs, whose question opens over that
     call and is answered or cancelled, a cancel that withdraws the quit, a question another call
     asks meanwhile, which opens after the withdrawal, a view a call took the ground of meanwhile,
@@ -461,8 +465,9 @@ window (`Runtime(M).One`).
     compiles for a machine of 1240 actions none of which quits; a task that runs once more, and
     a call of it that ends without a report of its effect; an effect that ends its call and a
     source of one run; a quiet error route, and a call that ends in `Internal` by one; the calls
-    that wait for their subject once the session failed; a call that asks the person and waits
-    for the answer, and a question asked while its call is cancelled; error routes that fall
+    that wait for their subject once the session failed; a call that asks the person with a view
+    its operation `asks` with, the one way a call asks, and waits for the answer, and a question
+    asked while its call is cancelled; error routes that fall
     back by where a call runs, a view an error opens holding the error, the app's error and the
     model the app core builds of it, and a task's call, which follows no route; the time an
     interval posts; and a machine whose conditions and what its call keeps are made of the
@@ -473,12 +478,23 @@ window (`Runtime(M).One`).
     `test/reasons_test.zig`, `test/projections_test.zig`, `test/given_test.zig`, `test/quit_test.zig`,
     `test/turns_test.zig`, `test/turns_spike_test.zig`, `test/two_payloads_spike_test.zig`,
     `test/windows_spike_test.zig`, `test/stopping_spike_test.zig`, `test/reopen_with_spike_test.zig`,
-    `test/question_spike_test.zig`, `test/at_quit_test.zig`, `test/once_more_test.zig`,
+    `test/at_quit_test.zig`, `test/once_more_test.zig`,
     `test/once_more_ends_test.zig`, `test/ends_call_test.zig`, `test/quiet_error_test.zig`,
     `test/internal_error_test.zig`, `test/waiting_after_failure_test.zig`, `test/asks_test.zig`,
     `test/asks_cancelling_test.zig`, `test/fallbacks_test.zig`, `test/view_error_test.zig`,
     `test/app_error_test.zig`, `test/task_errors_test.zig`, `test/time_test.zig`,
-    `test/late_types_test.zig`
+    `test/late_types_test.zig`, `test/cancel_of_test.zig`, `test/model_opens_test.zig`,
+    `test/payload_names_test.zig`
+- Spikes
+  - What: A way to build a feature out of what the format has beside it, tried on a small
+    machine: a question carried in the progress of a call and opened by a view's `requires`,
+    beside `asks` (`test/asks_test.zig`, `test/model_opens_test.zig`); a dialog about a call that
+    cancels it with the driver's `cancel` and an action that goes back, beside `.cancelOf`
+    (`test/cancel_of_test.zig`); a dialog the model opens done with `requires` alone, beside
+    `opens` (`test/model_opens_test.zig`); and a refused message held to the last picture by a
+    recorder the test writes, beside the simulator's own check (`test/refusals_test.zig`)
+  - Zig: `test/question_spike_test.zig`, `test/cancel_by_action_spike_test.zig`,
+    `test/model_opens_spike_test.zig`, `test/refusals_spike_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -493,13 +509,20 @@ window (`Runtime(M).One`).
     to it, and which run long and quit now and then; the same sessions on a scheduler, where a
     seed takes the same course every time and a session in which every task waits is a
     violation; the points such a session reaches, which the replay of its history counts too,
-    and the effects it answers as the shell
+    and the effects it answers as the shell; a message the runtime refuses held to the last
+    picture shown, and an app core that changes its model on one named at that message; each
+    family of the generic invariants catching a fault planted in an app core or a world, where
+    the same history without it keeps them all; a request that changed between `prepare` and
+    the call's end, and a subject the runtime copies; the values the simulator makes for a
+    payload, and a candidate of the world's that its field can't hold
   - Uses: The simulator + fakes, driven by a seed; `zig build test -Dsanitize-thread` runs the
     sessions on the host's threads under the thread sanitizer
   - Zig: `src/sim.zig` (the simulator), `src/scheduled.zig` (the scheduler, `sim.Scheduled`),
     `src/sessions.zig` (the sessions that run, named as the process ends, `sim.sessions`),
     `test/ends_in_session.zig` (a program the build runs, whose sessions end at an assertion),
-    `test/sim_test.zig`, `test/hosted_test.zig`, `test/scheduled_test.zig`,
+    `test/ends_in_session_panic.zig` (the same with the simulator's panic handler in its root),
+    `test/refusals_test.zig`, `test/invariant_faults_test.zig`, `test/request_contract_test.zig`,
+    `test/sim_values_test.zig`, `test/sim_test.zig`, `test/hosted_test.zig`, `test/scheduled_test.zig`,
     `test/hosted_points_test.zig` (the points of sessions through a host beside an
     exploration's, the same in the replay of each history, an effect answered as the shell and
     a report that is late),
@@ -553,17 +576,19 @@ window (`Runtime(M).One`).
 - C header
   - What: The C struct of every kind of field; the header declares every struct with the layout,
     and every id with the number, the core uses; a session through the header's typed functions;
-    an event that outlives the core
-  - Uses: `uim-gen` on a small machine; the header as a C compiler reads it (`translate-c`), and a
-    shell in C and one in C++ compiled on it with every warning an error (`test/header/`); the
-    header of a machine that imports a module of the build's options; on a machine of two kinds
-    of windows, a session through its header: a start in no window, windows that wait before
-    their first view, an app's action sent with no window, a blocking call in one window while
+    an event that outlives the core; a payload without fields, which a shell passes as `NULL`
+  - Uses: `uim-gen` on a small machine (`test/typed_machine.zig`); the header as a C compiler
+    reads it (`translate-c`), and a shell in C and one in C++ compiled on it with every warning
+    an error (`test/header/`), and on the header of a machine that holds what the first doesn't
+    (`test/header_machine.zig`); the header of a machine that imports a module of the build's
+    options (`test/options_machine.zig`); on a machine of two kinds of windows
+    (`test/windows_machine.zig`), a session through its header: a start in no window, windows
+    that wait before their first view, an app's action sent with no window, a blocking call in one window while
     another takes actions, a close that waits, the params of a window, which came to the front
     last, and messages to a window that closed, with a shell in C and one in C++ on that header;
     the names Zig gives types, by which `uim-gen` finds their doc comments
   - Zig: `test/typed_test.zig`, `test/options_test.zig`, `test/windows_abi_test.zig`,
-    `test/type_names_spike_test.zig`
+    `test/abi_payload_test.zig`, `test/type_names_spike_test.zig`
 - Typed executors
   - What: The Zig types of a machine's executors; typed executors through a host, one effect
     after the other
