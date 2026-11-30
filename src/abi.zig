@@ -1006,15 +1006,15 @@ pub fn Abi(comptime Project: type) type {
         }
 
         /// The payload of `action`, read from the C struct of its type; none
-        /// for an action without a payload type.
+        /// for an action without a payload type, and nothing read for a
+        /// payload type without fields, which a shell passes as NULL.
         fn readPayload(a: Allocator, why: *[]const u8, action: M.Action, ptr: Shaped) cabi.ReadError!M.Payload {
             switch (action) {
                 inline else => |known| {
                     const T = M.PayloadOf(known);
                     if (T == void) return .none;
-                    const p = ptr orelse return cabi.invalid("the payload is NULL", why);
-                    const from: *const cabi.Held(T) = @ptrCast(@alignCast(p));
-                    return M.payloadOf(known, try cabi.read(T, a, from, why));
+                    if (ptr == null and comptime !cabi.isBare(T)) return cabi.invalid("the payload is NULL", why);
+                    return M.payloadOf(known, try cabi.readValue(T, a, ptr, why));
                 },
             }
         }

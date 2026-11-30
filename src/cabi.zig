@@ -578,7 +578,7 @@ fn numbered(comptime T: type) bool {
 }
 
 /// Is `T` a struct without fields? Nothing is passed for one.
-fn isBare(comptime T: type) bool {
+pub fn isBare(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".field_names.len == 0;
 }
 
