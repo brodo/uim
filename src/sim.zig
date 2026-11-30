@@ -3731,7 +3731,7 @@ pub fn Simulation(comptime M: type) type {
                         // that changed behind it.
                         sim.reach(.changed);
                         try s.logLine("change");
-                        try s.checkNow();
+                        try s.checkNow(sim.rt.calls(a));
                         return true;
                     },
                     .notified => |notification| {
@@ -3998,10 +3998,12 @@ pub fn Simulation(comptime M: type) type {
                 return sim.session.?.last;
             }
 
-            fn check(sim: *Simulator, shown: ?*const Shown) Err!void {
+            /// Checks the invariants on `shown`, with `calls`, the calls the runtime holds now
+            /// (`Runtime.calls`).
+            fn check(sim: *Simulator, shown: ?*const Shown, calls: []const Rt.InTurn) Err!void {
                 const s = shown orelse return sim.reachedNamed();
                 var problems: Problems = .{ .arena = sim.scratch.allocator() };
-                try sim.generic(s, &problems);
+                try sim.generic(s, calls, &problems);
                 sim.world.vtable.check(sim.world.ptr, sim, s, &problems) catch |e| return sim.hookFailed("check", e);
                 if (problems.list.items.len != 0) return sim.violate("{s}", .{problems.list.items[0]});
                 try sim.reachedNamed();
@@ -4019,7 +4021,7 @@ pub fn Simulation(comptime M: type) type {
             /// the actions of its window only, and a closing window, which takes none but the one
             /// that quits and closes when its calls end. No two windows of a kind have equal params, and no call
             /// outlives its window, and none asks while it is being cancelled.
-            fn generic(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
+            fn generic(sim: *Simulator, shown: *const Shown, calls: []const Rt.InTurn, problems: *Problems) Err!void {
                 const a = problems.arena;
                 if (sim.internal) |e| {
                     try problems.add("an operation ended in Internal: {s}", .{e.cause});
@@ -4059,7 +4061,7 @@ pub fn Simulation(comptime M: type) type {
                             w.kind,
                         });
                     var own: Problems = .{ .arena = a };
-                    try sim.windowHolds(shown, w, &own);
+                    try sim.windowHolds(shown, w, calls, &own);
                     for (own.list.items) |problem| {
                         if (comptime M.names_windows)
                             try problems.add("in the window {t} #{d}: {s}", .{ w.kind, w.id, problem })
@@ -4088,7 +4090,7 @@ pub fn Simulation(comptime M: type) type {
                 };
                 switch (sim.rt.quitPhase()) {
                     .none => sim.deciding_stacks = null,
-                    .deciding => try sim.decidingHolds(shown, problems),
+                    .deciding => try sim.decidingHolds(shown, calls, problems),
                     .waiting => {
                         sim.deciding_stacks = null;
                         try sim.quittingHolds(shown, problems);
@@ -4097,7 +4099,7 @@ pub fn Simulation(comptime M: type) type {
 
                 // No call outlives its window: a call in flight, or one a newer one replaced, is of
                 // a window that is open, or of none.
-                for (sim.rt.calls(a)) |c| if (c.request.call.window) |ref| if (shown.window(ref.id) == null)
+                for (calls) |c| if (c.request.call.window) |ref| if (shown.window(ref.id) == null)
                     try problems.add("{t} #{d} is of the window #{d}, which is not open", .{
                         c.request.call.op,
                         c.request.call.id,
@@ -4108,7 +4110,7 @@ pub fn Simulation(comptime M: type) type {
                 // A question asked while its call is being cancelled is cancelled at once.
                 for (shown.running) |r| if (r.asking) |view| if (r.cancelling)
                     try problems.add("{t} #{d} asks with {t} while it is being cancelled", .{ r.op, r.id, view });
-                if (has_operations) try sim.turns(problems);
+                if (has_operations) try turns(calls, problems);
             }
 
             /// The invariants of the open window `w` of `shown`: its stack is one main view with
@@ -4121,7 +4123,13 @@ pub fn Simulation(comptime M: type) type {
             /// left; the form is the top view's; and a close that waits takes no action but the one
             /// that quits, and has calls of its window to wait for but while a quit waits, which
             /// leaves the windows as they are.
-            fn windowHolds(sim: *Simulator, shown: *const Shown, w: *const OpenWindow, problems: *Problems) Err!void {
+            fn windowHolds(
+                sim: *Simulator,
+                shown: *const Shown,
+                w: *const OpenWindow,
+                calls: []const Rt.InTurn,
+                problems: *Problems,
+            ) Err!void {
                 const depth = sim.rt.depth(w.id);
                 var entries = w.stack.len == depth;
                 if (entries) for (w.stack, 0..) |*open, i| {
@@ -4159,7 +4167,7 @@ pub fn Simulation(comptime M: type) type {
                     if (w.withheld.len != 0) try problems.add("actions are withheld while a close waits", .{});
                     // While a quit waits, the windows stay as the quit left them: one whose close
                     // waited stays, closing, once its last call ended, until the session finishes.
-                    if (sim.rt.quitPhase() != .waiting and !sim.windowHasCalls(w.id))
+                    if (sim.rt.quitPhase() != .waiting and !windowHasCalls(calls, w.id))
                         try problems.add("a close waits, and no call of the window runs", .{});
                 }
 
@@ -4254,9 +4262,10 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
-            /// Does a call of the window `id` run, or wait for an effect a newer call replaced?
-            fn windowHasCalls(sim: *Simulator, id: u64) bool {
-                for (sim.rt.calls(sim.scratch.allocator())) |c| {
+            /// Does a call of the window `id` among `calls` run, or wait for an effect a newer call
+            /// replaced?
+            fn windowHasCalls(calls: []const Rt.InTurn, id: u64) bool {
+                for (calls) |c| {
                     if (c.request.call.window) |ref| if (ref.id == id) return true;
                 }
                 return false;
@@ -4362,7 +4371,12 @@ pub fn Simulation(comptime M: type) type {
             /// close waits. No call that ends follows a target: no window opens, and the views of
             /// each are those the first event of the decision showed, but the question of that
             /// call over them, which may have closed transient views as a dialog does.
-            fn decidingHolds(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
+            fn decidingHolds(
+                sim: *Simulator,
+                shown: *const Shown,
+                held: []const Rt.InTurn,
+                problems: *Problems,
+            ) Err!void {
                 const a = problems.arena;
                 const op = M.at_quit orelse return problems.add("the app decides to quit, and no " ++
                     "operation runs first at a quit", .{});
@@ -4375,7 +4389,7 @@ pub fn Simulation(comptime M: type) type {
                     } else if (r.cancellable) try problems.add("{t} can be cancelled " ++ decides, .{r.op});
                 }
                 if (calls != 1) try problems.add("the app decides to quit, and {d} calls of {t} run", .{ calls, op });
-                for (sim.rt.calls(a)) |c| if (c.request.stopping and !sim.rt.isClosing(c.request.call.id))
+                for (held) |c| if (c.request.stopping and !sim.rt.isClosing(c.request.call.id))
                     try problems.add("{t} #{d} is told to stop " ++ decides, .{
                         c.request.call.op,
                         c.request.call.id,
@@ -4466,8 +4480,7 @@ pub fn Simulation(comptime M: type) type {
             /// subject, and a writer waits only behind one of its subject
             /// that holds the turn or was made before it. A call that only
             /// reads its subject never waits, and is no call another waits for.
-            fn turns(sim: *Simulator, problems: *Problems) Err!void {
-                const calls = sim.rt.calls(sim.scratch.allocator());
+            fn turns(calls: []const Rt.InTurn, problems: *Problems) Err!void {
                 for (calls, 0..) |c, i| {
                     const call = &c.request.call;
                     if (reads(call.op)) {
@@ -6189,8 +6202,10 @@ pub fn Simulation(comptime M: type) type {
                 if (event == .failed)
                     return sim.violate("the machine failed: {t} — {s}", .{ event.failed.reason, event.failed.cause });
                 if (event == .finished) {
-                    const left = sim.rt.calls(sim.scratch.allocator()).len;
-                    if (left != 0) return sim.violate("the session finished, and the runtime holds {d} calls", .{left});
+                    if (sim.rt.hasCalls()) {
+                        const left = sim.rt.calls(sim.scratch.allocator()).len;
+                        return sim.violate("the session finished, and the runtime holds {d} calls", .{left});
+                    }
                     // What the quit reached that the maker names, after the last check.
                     try sim.reachedNamed();
                     return s.finish();
@@ -6198,10 +6213,13 @@ pub fn Simulation(comptime M: type) type {
                 // The event is that of the last message the runtime handled, unless the host
                 // refused one of the shell's, which the runtime never saw and which shows nothing.
                 try sim.shownHosted(event);
-                try s.handCalls();
-                try s.holdPending();
-                try s.checkNow();
-                try s.choose();
+                // The runtime handles no message while the session reacts on the core thread, so
+                // one list of the calls it holds serves the whole reaction.
+                const calls = sim.rt.calls(sim.scratch.allocator());
+                try s.handCalls(calls);
+                try s.holdPending(calls);
+                try s.checkNow(calls);
+                try s.choose(calls);
             }
 
             /// Holds the answer to the session's own message `number`: those before it were
@@ -6245,20 +6263,20 @@ pub fn Simulation(comptime M: type) type {
                 if (!form.valid) s.sim.invalid_edits[@backingInt(top.view)] +|= 1;
             }
 
-            fn handCalls(s: *Session) Err!void {
+            /// Hands the world `calls`, those the runtime holds, where it takes them.
+            fn handCalls(s: *Session, calls: []const Rt.InTurn) Err!void {
                 const sim = s.sim;
                 if (!sim.world.takes_calls) return;
                 try s.record(.calls);
-                sim.world.vtable.calls(sim.world.ptr, sim.rt.calls(sim.scratch.allocator())) catch |e|
-                    return sim.hookFailed("calls", e);
+                sim.world.vtable.calls(sim.world.ptr, calls) catch |e| return sim.hookFailed("calls", e);
             }
 
             /// Holds a copy of each effect in flight that no executor ran and the session
             /// decided nothing for: those it may fail, or give up for a cancel. Those it plays
             /// the shell for, and has not answered, are among them (`Held.shell`). They are held
-            /// in the order the runtime holds their calls; one held already, by its call and its
-            /// step, keeps its copy, and one no longer awaited is let go.
-            fn holdPending(s: *Session) Err!void {
+            /// in the order the runtime holds their calls, `calls`; one held already, by its call
+            /// and its step, keeps its copy, and one no longer awaited is let go.
+            fn holdPending(s: *Session, calls: []const Rt.InTurn) Err!void {
                 if (comptime !has_operations) return;
                 const sim = s.sim;
                 const a = sim.scratch.allocator();
@@ -6266,7 +6284,7 @@ pub fn Simulation(comptime M: type) type {
                 for (before, sim.held.items) |*b, h| b.* = h;
                 sim.held.clearRetainingCapacity();
                 defer for (before) |left| if (left) |h| sim.freeHeld(h);
-                for (sim.rt.calls(a)) |c| {
+                for (calls) |c| {
                     const r = c.request;
                     if (r.effect == null or !sim.rt.awaits(r.call.id)) continue;
                     const key: Key = .{ .id = r.call.id, .step = r.step };
@@ -6289,25 +6307,27 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
-            fn checkNow(s: *Session) Err!void {
+            /// Checks the invariants, with `calls`, those the runtime holds now.
+            fn checkNow(s: *Session, calls: []const Rt.InTurn) Err!void {
                 defer s.sim.not_run = null;
                 try s.record(.{ .check = .{ .settled = s.sim.settled() } });
-                try s.sim.check(s.last);
+                try s.sim.check(s.last, calls);
             }
 
             /// Chooses messages (`Simulator.pickOne`) until one leads to an event for sure, the
-            /// budget is sent or there is nothing to send now.
-            fn choose(s: *Session) Err!void {
+            /// budget is sent or there is nothing to send now. `calls` are those the runtime
+            /// holds, which no message the session sends changes before it reacts again.
+            fn choose(s: *Session, calls: []const Rt.InTurn) Err!void {
                 const sim = s.sim;
                 // A script's steps come first, each once the last was answered.
                 if (s.scripting()) {
-                    try s.takeSteps();
+                    try s.takeSteps(calls);
                     if (s.scripting() or s.over) return;
                 }
                 // In an exploration, the outcome an executor brings of an effect in flight comes
                 // first now and then, as likely as an effect does not stay in flight, as an
                 // effect the session holds as the shell does: the session chooses at its event.
-                if (!s.awaiting and sim.exploring() and s.executorAnswers() and
+                if (!s.awaiting and sim.exploring() and s.executorAnswers(calls) and
                     sim.random().float(f64) >= sim.options.hold_chance) return;
                 while (!s.awaiting and !s.over) {
                     try s.arrive();
@@ -6341,7 +6361,7 @@ pub fn Simulation(comptime M: type) type {
             /// Takes the steps of the script, each once every message of the session's was
             /// answered. A step that can't be taken waits while an executor's outcome is to come,
             /// and fails the session otherwise. Once the last is answered, the script is done.
-            fn takeSteps(s: *Session) Err!void {
+            fn takeSteps(s: *Session, calls: []const Rt.InTurn) Err!void {
                 const script = s.script.?;
                 while (!s.over) {
                     if (s.own.items.len != 0) return;
@@ -6349,7 +6369,7 @@ pub fn Simulation(comptime M: type) type {
                         s.scripted = true;
                         return;
                     }
-                    const coming = s.executorAnswers();
+                    const coming = s.executorAnswers(calls);
                     const step = script.steps[s.step];
                     const missing: ?[]const u8 = switch (step) {
                         .settle => if (coming) return else null,
@@ -6560,10 +6580,10 @@ pub fn Simulation(comptime M: type) type {
 
             /// Does a call wait for an effect an executor of the host's runs, or ran, or returns
             /// the failure the session decided for: its outcome leads to an event for sure.
-            fn executorAnswers(s: *Session) bool {
+            fn executorAnswers(s: *Session, calls: []const Rt.InTurn) bool {
                 if (comptime !has_effects) return false;
                 const sim = s.sim;
-                for (sim.rt.calls(sim.scratch.allocator())) |c| {
+                for (calls) |c| {
                     const r = c.request;
                     const effect = r.waitsFor() orelse continue;
                     if (sim.rt.awaits(r.call.id) and !s.shells[@backingInt(effect)]) return true;
@@ -6639,7 +6659,7 @@ pub fn Simulation(comptime M: type) type {
                 }
                 if (s.quitAction()) |action| return s.sendQuit(action);
                 if (s.dismissal()) |cancel| return s.dismiss(cancel);
-                if (sim.rt.calls(sim.scratch.allocator()).len == 0) s.finish();
+                if (!sim.rt.hasCalls()) s.finish();
             }
 
             /// There is nothing to send now. While a call runs, its end leads to the next event;
@@ -6650,7 +6670,7 @@ pub fn Simulation(comptime M: type) type {
                 const sim = s.sim;
                 if (try s.answerHeld()) return;
                 if (sim.rt.quitPhase() != .waiting) if (s.dismissal()) |cancel| return s.dismiss(cancel);
-                if (sim.rt.quitPhase() != .none or sim.rt.calls(sim.scratch.allocator()).len != 0) return;
+                if (sim.rt.quitPhase() != .none or sim.rt.hasCalls()) return;
                 if (!s.quit_sent) if (s.quitAction()) |action| return s.sendQuit(action);
                 s.finish();
             }
@@ -7800,9 +7820,10 @@ pub fn Simulation(comptime M: type) type {
                             return sim.violate("the machine failed: {t} — {s}", .{ failed.reason, failed.cause });
                         }
                         if (ev == .finished) {
-                            const left = rt.calls(a).len;
-                            if (left != 0)
+                            if (rt.hasCalls()) {
+                                const left = rt.calls(a).len;
                                 return sim.violate("the session finished, and the runtime holds {d} calls", .{left});
+                            }
                             try sim.reachedNamed();
                         }
                         try sim.shownHosted(ev);
@@ -7864,7 +7885,7 @@ pub fn Simulation(comptime M: type) type {
                     .check => |c| {
                         defer sim.not_run = null;
                         sim.waits = !c.settled;
-                        try sim.check(r.last);
+                        try sim.check(r.last, rt.calls(a));
                     },
                 }
             }
