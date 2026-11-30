@@ -190,7 +190,9 @@ The API of each part is described at the top of its file and on its declarations
   invariant is replayed through its message log on a fresh core of its maker, and the first
   message whose check differs is a violation, so an app core that decides by more of a value
   than a log keeps of it, as by a secret's letters, is found: every session by default, and
-  each n-th round of an exploration where its budget says so (`replay_every`)
+  each n-th round of an exploration where its budget says so (`replay_every`). What a caller
+  passes wrong, turns out of order, a script of another seed, no seed or a count of 0, is
+  refused with an error (`InputError`) before a session starts
 - `src/sessions.zig`: `sim.sessions`, the sessions of the simulator that run now, which a
   process that ends in one writes to its standard error, by a handler of the signal of an abort
   or by the panic handler of a program (`sim.panic`)

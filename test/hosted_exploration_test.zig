@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const uim = @import("uim");
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
+const expectError = std.testing.expectError;
 const expectEqualStrings = std.testing.expectEqualStrings;
 const gpa = std.testing.allocator;
 const io = std.testing.io;
@@ -296,6 +297,42 @@ fn countKinds(reached: *const S.PointSet) [kinds.len]usize {
     var out: [kinds.len]usize = @splat(0);
     for (S.points, reached.at) |p, yes| out[@backingInt(std.meta.activeTag(p))] += @intFromBool(yes);
     return out;
+}
+
+// ---- what a caller passes wrong ----
+
+test "turns no session can take are refused before a session starts" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    try expectError(error.NoTurns, S.courseTurns(gpa, &fine, &.{}, 10, .{}));
+    try expectError(error.FirstTurnNotAtZero, S.courseTurns(gpa, &fine, &.{.{ .at = 1, .seed = 1 }}, 10, .{}));
+    // The second turn may be at 0 too; a third no later than the second is out of order.
+    const second_at_zero = [_]Turn{ .{ .at = 0, .seed = 1 }, .{ .at = 0, .seed = 2 } };
+    const course = try S.courseTurns(gpa, &fine, &second_at_zero, 10, .{});
+    course.deinit();
+    const unordered = [_]Turn{ .{ .at = 0, .seed = 1 }, .{ .at = 5, .seed = 2 }, .{ .at = 5, .seed = 3 } };
+    try expectError(error.TurnsOutOfOrder, S.courseTurns(gpa, &fine, &unordered, 10, .{}));
+}
+
+test "a script whose seed is not its first turn's is refused" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    const script: S.Script = .{ .name = "of seed 7", .seed = 7, .steps = &.{} };
+    const turns = [_]Turn{.{ .at = 0, .seed = 8 }};
+    try expectError(error.ScriptSeedDiffers, S.courseScriptTurns(gpa, &fine, &script, &turns, 10, .{}));
+}
+
+test "a swarm that draws its features again after no message is refused" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    const options: uim.sim.Options = .{ .swarm = .{ .messages = 0 } };
+    try expectError(error.SwarmMessagesZero, S.courseScheduledWith(gpa, &fine, 1, 10, options));
+    const every_zero: S.Budget = .{ .rounds = 1, .messages = 1, .swarm = .{ .messages = 0 } };
+    try expectError(error.SwarmMessagesZero, S.exploreScheduled(gpa, io, &fine, &.{1}, every_zero));
+}
+
+test "an exploration of no seed, or that replays every 0th round, is refused" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    try expectError(error.NoSeeds, S.exploreScheduled(gpa, io, &fine, &.{}, budget));
+    const replay_zero: S.Budget = .{ .rounds = 1, .messages = 1, .replay_every = 0 };
+    try expectError(error.ReplayEveryZero, S.exploreScheduled(gpa, io, &fine, &.{1}, replay_zero));
 }
 
 // ---- turns ----

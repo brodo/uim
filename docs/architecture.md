@@ -122,7 +122,10 @@ opens over what its kind opens over and within the stack's bound, that the mailb
 core thread its messages in the order of their numbers. A build with safety checks
 (`Debug`, `ReleaseSafe`) ends the process where one fails. What comes from outside is not
 asserted: a message of a shell, an outcome of an executor and what a runner posts are refused
-with `rejected` or dropped as a race (§6.4), and a machine that is wrong does not compile.
+with `rejected` or dropped as a race (§6.4), and a machine that is wrong does not compile. What a
+test passes the simulator's public functions is not asserted either: turns out of order, a
+script of another seed than its first turn, no seed, and a count of 0 where one divides are
+refused with an `sim.InputError` before a session starts (§5.1).
 
 **The files of `src/` depend on each other one way:** no two need each other, in a map of what
 depends on what. Within a file, what names each other is accepted where it is the shape of the
@@ -734,7 +737,8 @@ notebook, or a menu-bar action used while a context menu is open.
   session as a process ends in it says its features. `Options.swarm` sets the share of
   sessions that keep every feature, and `Swarm.off` makes every one keep them. A session keeps
   one set for all its messages, or, with `Swarm.messages`, draws the next set after each that
-  many, from its seed and the number of the set, so that a long session tries several sets;
+  many, at least 1 (`error.SwarmMessagesZero` refuses 0), from its seed and the number of the
+  set, so that a long session tries several sets;
   the first set is the one it keeps otherwise, so a session takes the course of one set up to
   where it draws the next, and the same seed the same course. In a session of turns the count
   starts again at each turn, from whose seed its sets are drawn. A replay sends what the history
@@ -966,7 +970,10 @@ seed gives (**On a scheduler**, below):
   place later than the one before, or the second at 0 too. A turn of an exploration holds what
   its round knew (`Turn.known`), and the effects it aims a late report at, which the session
   answers as the shell from its start. A turn at a place the session never comes to, as at its
-  end once its budget is sent, names nothing else.
+  end once its budget is sent, names nothing else. Turns that break this order are refused:
+  none (`error.NoTurns`), a first not at 0 (`error.FirstTurnNotAtZero`), and one no later than
+  the turn before it (`error.TurnsOutOfOrder`); so is a script whose seed is not the first
+  turn's (`error.ScriptSeedDiffers`).
   `courseTurns(gpa, &maker, turns, budget, options)` runs one: the same turns take the same
   course, and up to a turn's place the course of the turns before it
   (`test/hosted_exploration_test.zig`).
@@ -1141,7 +1148,8 @@ not compile, and a test asks first and is skipped:
   shows or asks for by more of a value than its `logged` keeps, as by the letters of a
   `uim.Secret`, is found, and so is a value that doesn't read back as it was written.
   `Options.replay_log`, true by default, says whether a session is replayed so; an exploration
-  replays each round whose number `budget.replay_every` divides, 1 by default, null for none, and
+  replays each round whose number `budget.replay_every` divides, 1 by default, null for none
+  (`error.ReplayEveryZero` refuses 0), and
   the options of a violation's round say whether it was, so `courseTurns` replays it again.
   `replayHosted` records the messages of the history it replays and replays them through the
   log once the history kept every invariant, so a violation found so replays to it. A replay
@@ -1149,7 +1157,8 @@ not compile, and a test asks first and is skipped:
   alone.
 - **Seeds.** Each seed runs an exploration of its own, with the budget, on a thread of `io` of
   its own, with schedulers, cores and worlds of its own, which `maker.make(a)` makes on its
-  thread with the allocator `a` it is handed; a list of one runs on the caller's thread.
+  thread with the allocator `a` it is handed; a list of one runs on the caller's thread, and an
+  empty one is refused (`error.NoSeeds`).
   `maker` is a `*const`, or the exploration doesn't compile. Every seed allocates from `gpa`,
   which `exploreScheduled` hands to the threads behind a lock of its own, so `gpa` needn't serve
   threads. The tasks of a scheduler run on the thread that made it, and the host names its core

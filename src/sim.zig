@@ -127,8 +127,29 @@ pub const sessions = @import("sessions.zig");
 pub const panic = sessions.panic;
 
 /// Errors of the simulator's public functions: it ran out of memory for its
-/// own record. A violation is not an error; it is returned.
+/// own record. A violation is not an error; it is returned. What a caller passed wrong is an
+/// `InputError`.
 pub const Error = Allocator.Error;
+
+/// What a caller passed that the simulator's public functions refuse, before a session or an
+/// exploration starts: each names what is wrong with the input.
+pub const InputError = error{
+    /// A session was given no turn: its first turn holds its seed (`Turn`, `courseTurns`).
+    NoTurns,
+    /// The first turn is at a place other than 0.
+    FirstTurnNotAtZero,
+    /// A turn after the second is at a place no later than the one before it.
+    TurnsOutOfOrder,
+    /// The script's seed is not that of the first turn (`courseScriptTurns`).
+    ScriptSeedDiffers,
+    /// `Swarm.messages` is 0: a session draws its features again after at least 1 message.
+    SwarmMessagesZero,
+    /// `Budget.replay_every` is 0: it divides the number of a round.
+    ReplayEveryZero,
+    /// An exploration was given no seed (`exploreScheduled`).
+    NoSeeds,
+};
+
 const Err = Error || error{Violation};
 const GenError = Err || error{NoValue};
 
@@ -209,8 +230,8 @@ pub const Swarm = struct {
     /// How many messages a session chooses with one set of features: after each this many, while
     /// its budget is not sent, it draws the next set, from its seed and how many sets it drew,
     /// as it drew the first, one in `full` keeping every feature. In a session of turns the
-    /// count starts again at each turn, whose seed the sets are drawn from. At least 1; null
-    /// keeps one set for the whole session.
+    /// count starts again at each turn, whose seed the sets are drawn from. At least 1: 0 is
+    /// refused (`InputError.SwarmMessagesZero`); null keeps one set for the whole session.
     messages: ?usize = null,
 
     /// Every session keeps every feature.
@@ -4745,7 +4766,8 @@ pub fn Simulation(comptime M: type) type {
             swarm: Swarm = .{},
             /// Each round whose number this divides is replayed through its message log
             /// (`Options.replay_log`): 1 replays every round, n the n-th, the 2n-th and so on;
-            /// null none. A replay costs the round's messages again, on the app core alone.
+            /// null none, and 0 is refused (`InputError.ReplayEveryZero`). A replay costs the
+            /// round's messages again, on the app core alone.
             replay_every: ?usize = 1,
         };
 
@@ -5915,8 +5937,8 @@ pub fn Simulation(comptime M: type) type {
                 edits: ?u64 = null,
             };
 
+            /// `sim.options.swarm` is one `refuseSwarm` lets through.
             fn init(sim: *Simulator, io: std.Io, budget: usize) Session {
-                if (sim.options.swarm.messages) |every| std.debug.assert(every != 0);
                 return .{
                     .sim = sim,
                     .io = io,
@@ -7015,7 +7037,8 @@ pub fn Simulation(comptime M: type) type {
         }
 
         /// `courseScheduled`, with the simulator's options: how likely an effect stays in
-        /// flight, and the features the session leaves out.
+        /// flight, and the features the session leaves out. A `Swarm.messages` of 0 is refused
+        /// with `error.SwarmMessagesZero`.
         pub fn courseScheduledWith(gpa: Allocator, maker: anytype, seed: u64, budget: usize, options: Options) !Course {
             const turns: []const Turn = &.{.{ .at = 0, .seed = seed }};
             return courseOn(gpa, maker, .{ .turns = turns, .budget = budget, .options = options });
@@ -7027,7 +7050,8 @@ pub fn Simulation(comptime M: type) type {
         /// choose with as many messages chosen as a turn names, the session takes the course of
         /// the session of the turns before it, and the same turns take the same course. A round
         /// of `exploreScheduled` is such a session, and its violation names the call that runs it
-        /// again.
+        /// again. Turns that break these rules, and a `Swarm.messages` of 0, are refused with an
+        /// `InputError` before the session starts.
         pub fn courseTurns(
             gpa: Allocator,
             maker: anytype,
@@ -7056,7 +7080,8 @@ pub fn Simulation(comptime M: type) type {
         /// `courseScript` of the session of `turns` (`courseTurns`) after the script, whose first
         /// turn holds the script's seed: the places of the turns are counted from the script's end,
         /// as a round of an exploration that goes on from it counts them, and its violation names
-        /// the call that runs it again.
+        /// the call that runs it again. A first turn of another seed than the script's is refused
+        /// with `error.ScriptSeedDiffers`, and the turns as `courseTurns` refuses them.
         pub fn courseScriptTurns(
             gpa: Allocator,
             maker: anytype,
@@ -7107,15 +7132,29 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
-        /// The session `asked` names on a scheduler made of its seed.
-        fn courseOn(gpa: Allocator, maker: anytype, asked: Asked) !Course {
-            // The first turn holds the seed the session starts with; the second may be at 0, where
-            // the session comes to choose its first message, and each other is later than the one
-            // before.
-            std.debug.assert(asked.turns.len != 0 and asked.turns[0].at == 0);
+        /// Refuses what no session can be asked: the first turn holds the seed the session
+        /// starts with and is at 0; the second may be at 0 too, where the session comes to choose
+        /// its first message, and each other is later than the one before; a script's seed is
+        /// that of the first turn; and the swarm is one `refuseSwarm` lets through.
+        fn refuseAsked(asked: *const Asked) InputError!void {
+            if (asked.turns.len == 0) return error.NoTurns;
+            if (asked.turns[0].at != 0) return error.FirstTurnNotAtZero;
             for (asked.turns[1..], asked.turns[0 .. asked.turns.len - 1], 1..) |t, before, i| {
-                std.debug.assert(t.at > before.at or i == 1);
+                if (t.at <= before.at and i != 1) return error.TurnsOutOfOrder;
             }
+            if (asked.script) |script| if (script.seed != asked.seed()) return error.ScriptSeedDiffers;
+            try refuseSwarm(asked.options.swarm);
+        }
+
+        /// Refuses a swarm whose features are drawn again after no message.
+        fn refuseSwarm(swarm: Swarm) InputError!void {
+            if (swarm.messages == 0) return error.SwarmMessagesZero;
+        }
+
+        /// The session `asked` names on a scheduler made of its seed, once `refuseAsked` let it
+        /// through.
+        fn courseOn(gpa: Allocator, maker: anytype, asked: Asked) !Course {
+            try refuseAsked(&asked);
             const seed = asked.seed();
             // The scheduler draws from a generator of its own, seeded apart from the simulator's.
             var seeds: std.Random.SplitMix64 = .init(seed);
@@ -7245,7 +7284,8 @@ pub fn Simulation(comptime M: type) type {
         /// history, which `replayHosted` replays to it. A seed of `seeds` runs on a thread of
         /// `io` of its own, each with its own schedulers, cores and worlds, and a list of one on
         /// the caller's thread. Where `Scheduled.supported` is false
-        /// it does not compile.
+        /// it does not compile. An empty `seeds`, a `budget.swarm.messages` of 0 and a
+        /// `budget.replay_every` of 0 are refused with an `InputError` before any round runs.
         pub fn exploreScheduled(
             gpa: Allocator,
             io: std.Io,
@@ -7259,7 +7299,9 @@ pub fn Simulation(comptime M: type) type {
                     "maker as a *const, which each seed's thread makes its cores of, not a " ++
                     @typeName(@TypeOf(maker)));
             }
-            std.debug.assert(seeds.len != 0);
+            if (seeds.len == 0) return error.NoSeeds;
+            try refuseSwarm(budget.swarm);
+            if (budget.replay_every == 0) return error.ReplayEveryZero;
             if (seeds.len == 1) return exploreScheduledSeed(gpa, maker, seeds[0], budget);
 
             var locked: Locked = .{ .parent = gpa, .io = io };
@@ -7460,7 +7502,6 @@ pub fn Simulation(comptime M: type) type {
             };
             // A script's session plays the shell for each effect a step of it ends or holds.
             if (asked.script) |script| {
-                std.debug.assert(script.seed == seed);
                 session.script = script;
                 session.script_index = asked.script_index;
                 if (comptime has_effects) for (script.steps) |step| switch (step) {
