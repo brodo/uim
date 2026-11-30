@@ -257,6 +257,63 @@ fn show(a: Allocator, x: anytype) Allocator.Error![]const u8 {
     return out.toOwnedSlice();
 }
 
+/// Is `x` other than `y`, as `typed.eql` compares them? Where it is, the place of the first part
+/// that differs is written to `w`, such as `.windows[0].stack[1].view_model.Home.count`.
+fn whereDiffers(w: *std.Io.Writer, x: anytype, y: @TypeOf(x)) std.Io.Writer.Error!bool {
+    const T = @TypeOf(x);
+    switch (@typeInfo(T)) {
+        .void => return false,
+        .bool, .int, .float, .@"enum" => return x != y,
+        .optional => {
+            if (x == null or y == null) return (x == null) != (y == null);
+            return whereDiffers(w, x.?, y.?);
+        },
+        .pointer => |p| switch (p.size) {
+            .slice => {
+                if (p.child == u8) return !std.mem.eql(u8, x, y);
+                if (x.len != y.len) {
+                    try w.writeAll(".len");
+                    return true;
+                }
+                if (comptime typed.impossible(p.child)) return false;
+                for (x, y, 0..) |a, b, i| if (!typed.eql(a, b)) {
+                    try w.print("[{d}]", .{i});
+                    return whereDiffers(w, a, b);
+                };
+                return false;
+            },
+            .one => return whereDiffers(w, x.*, y.*),
+            else => @compileError("no comparison of a " ++ @typeName(T)),
+        },
+        .@"struct" => |s| {
+            inline for (s.field_names) |name| if (!typed.eql(@field(x, name), @field(y, name))) {
+                try w.print(".{s}", .{name});
+                return whereDiffers(w, @field(x, name), @field(y, name));
+            };
+            return false;
+        },
+        .array => {
+            for (x, y, 0..) |a, b, i| if (!typed.eql(a, b)) {
+                try w.print("[{d}]", .{i});
+                return whereDiffers(w, a, b);
+            };
+            return false;
+        },
+        .@"union" => {
+            if (std.meta.activeTag(x) != std.meta.activeTag(y)) return true;
+            switch (x) {
+                inline else => |case, tag| {
+                    const other = @field(y, @tagName(tag));
+                    if (typed.eql(case, other)) return false;
+                    try w.print(".{s}", .{@tagName(tag)});
+                    return whereDiffers(w, case, other);
+                },
+            }
+        },
+        else => @compileError("no comparison of a " ++ @typeName(T)),
+    }
+}
+
 /// Does a case of the type `Case` hold no union or struct, so a value of it
 /// can't hold its union again?
 fn leafCase(comptime Case: type) bool {
@@ -1511,12 +1568,11 @@ pub fn Simulation(comptime M: type) type {
             /// with it (`endIndex`).
             ended: std.bit_set.Static(source_count * (error_count + 1)) = .empty,
             /// Where the round aims at one, an effect no report was late for yet, drawn as the
-            /// round began among those a call was seen to go on from, and the effects a call was
-            /// seen to ask for right after it, but those a call of the prefix's session asked for
-            /// before the turn's place (`Explorer.knownNow`): what the turn aims a late report at.
-            /// A session plays the shell for those of each of its turns from its start
-            /// (`Session.shells`), as a report is late through a host only for a step the shell
-            /// ran while its call waits at a later effect of the shell's.
+            /// round began among those a call was seen to go on from, but those a call of the
+            /// prefix's session asked for before the turn's place (`Explorer.knownNow`): what the
+            /// turn aims a late report at. A session plays the shell for those of each of its turns
+            /// from its start (`Session.shells`), as a report is late only for a step the shell
+            /// ran.
             shells: std.bit_set.Static(effect_count) = .empty,
             /// For each operation, of a task's call or another, and case of the world's `Aim`,
             /// whether an effect of such a call ended as it (`aimIndex`).
@@ -2314,6 +2370,12 @@ pub fn Simulation(comptime M: type) type {
             reached: PointSet = .{},
             /// In a session, or its replay: the steps the runtime took an outcome of.
             resolved: std.AutoHashMapUnmanaged(Key, void) = .empty,
+            /// In a session, or its replay: holds the picture the runtime holds at a refusal,
+            /// read to hold it to the last one shown (`heldToLast`).
+            picture_arena: ArenaAllocator,
+            /// In a session, or its replay: the edits the runtime refused since the last shown
+            /// event, which count in their forms' `edits` (`heldToLast`).
+            refused_edits: u64 = 0,
             /// In a session of an exploration: what the exploration had reached as the round of
             /// the turn the session is in began (`Turn.known`). The session prefers what neither
             /// it nor the exploration reached, and reads nothing else of the exploration, so the
@@ -2345,6 +2407,7 @@ pub fn Simulation(comptime M: type) type {
                     .record = .init(gpa),
                     .scratch = .init(gpa),
                     .internal_arena = .init(gpa),
+                    .picture_arena = .init(gpa),
                 };
             }
 
@@ -2359,6 +2422,7 @@ pub fn Simulation(comptime M: type) type {
                 sim.record.deinit();
                 sim.scratch.deinit();
                 sim.internal_arena.deinit();
+                sim.picture_arena.deinit();
                 if (has_operations) {
                     var copies = sim.requests.valueIterator();
                     while (copies.next()) |copy| sim.freeCopied(copy.*);
@@ -2952,16 +3016,14 @@ pub fn Simulation(comptime M: type) type {
             /// Does a report for the passed step `p` reach the runtime now as one for a step its
             /// call has left? Always where the simulator hands it over itself. Through a host,
             /// where the call's outcome of that step was handled and the call waits at a later
-            /// one that no executor runs, an effect of the shell's or one that waits for its
-            /// turn: the host refuses a shell's report for a call whose effect an executor runs,
-            /// and drops one for a call that ended.
+            /// one, whoever runs it: an executor, the shell, or nobody yet, as the call waits for
+            /// its turn or asks the person. The host refuses a shell's report only of the step an
+            /// executor runs, and drops one for a call that ended.
             fn lateFits(sim: *const Simulator, p: *const Passed) bool {
                 if (comptime !has_effects) return false;
-                const s = sim.session orelse return true;
+                if (sim.session == null) return true;
                 const now = sim.rt.request(p.id) orelse return false;
-                if (now.step <= p.step) return false;
-                const effect = now.waitsFor() orelse return false;
-                return !sim.rt.awaits(p.id) or s.shells[@backingInt(effect)];
+                return now.step > p.step and now.waitsFor() != null;
             }
 
             /// The place in `passed` of the first step a report can be late for now (`lateFits`).
@@ -3674,13 +3736,14 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// In a session, or its replay: the message the tally heard last led to `ev`, and
-            /// `started` are the calls that asked for an effect in it. It reads no runtime. What
-            /// the message reached is counted by the tally (`Tally.led`). A host hands the shell no
-            /// event of a report refused as stale, nor of a task that can't start now, so what
-            /// holds for them is held here: a start of a task that runs once more is never
-            /// refused as `already_running`, and the runtime takes one outcome of a step and no
-            /// second.
-            fn ledHosted(sim: *Simulator, ev: Event, started: []const *const Request) Err!void {
+            /// `started` are the calls that asked for an effect in it; `last` is what the last
+            /// shown event showed. What the message reached is counted by the tally
+            /// (`Tally.led`). A host hands the shell no event of a report refused as stale, nor of
+            /// a task that can't start now, so what holds for them is held here: a start of a task
+            /// that runs once more is never refused as `already_running`, and the runtime takes
+            /// one outcome of a step and no second. Every refusal is held to what is shown
+            /// (`heldToLast`), the one reading of the runtime here.
+            fn ledHosted(sim: *Simulator, ev: Event, started: []const *const Request, last: ?*const Shown) Err!void {
                 if (comptime has_effects) if (sim.explorer) |ex| for (started) |asks| {
                     const effect = asks.waitsFor().?;
                     ex.asks(effect);
@@ -3692,6 +3755,11 @@ pub fn Simulation(comptime M: type) type {
                     };
                 };
                 try sim.tally.led(sim.gpa, ev, started, FromMessages{ .sim = sim });
+                switch (ev) {
+                    .rejected => |refused| try sim.heldToLast(refused, last),
+                    .shown => sim.refused_edits = 0,
+                    .finished, .failed => {},
+                }
                 const taken = ev != .rejected;
                 switch (sim.tally.message) {
                     .start => |t| {
@@ -3713,6 +3781,47 @@ pub fn Simulation(comptime M: type) type {
                     .end => |e| if (taken) if (e.source) |source| sim.endedRun(source, e.@"error"),
                     else => {},
                 }
+            }
+
+            /// A message the runtime refused, as `refused` says, changed nothing shown: the
+            /// picture the runtime holds now is `last`, what the last shown event showed, value for
+            /// value, as a refusal makes no picture. A refused edit is the one exception, a message
+            /// the core could not read among them: each counts once in the `edits` of its form, so
+            /// the forms shown count up to as many more edits as were refused since `last`. Held
+            /// while a session runs, from its first shown event to its end.
+            fn heldToLast(sim: *Simulator, refused: Rt.Rejected, last: ?*const Shown) Err!void {
+                if (refused.message == .edit) sim.refused_edits += 1;
+                const before = last orelse return;
+                switch (sim.rt.status) {
+                    .running, .deciding, .quitting => {},
+                    .new, .finished, .failed => return,
+                }
+                _ = sim.picture_arena.reset(.retain_capacity);
+                const a = sim.picture_arena.allocator();
+                var now = sim.rt.picture(a).*;
+                if (sim.refused_edits != 0 and now.windows.len == before.windows.len) {
+                    var left = sim.refused_edits;
+                    const windows = try a.dupe(OpenWindow, now.windows);
+                    for (windows, before.windows) |*w, b| {
+                        const counted = if (w.form) |*f| f else continue;
+                        const was = b.form orelse continue;
+                        if (counted.form() != was.form() or counted.edits < was.edits) continue;
+                        if (counted.edits - was.edits > left) continue;
+                        left -= counted.edits - was.edits;
+                        counted.edits = was.edits;
+                    }
+                    now.windows = windows;
+                }
+                var where: std.Io.Writer.Allocating = .init(a);
+                const differs = whereDiffers(&where.writer, now, before.*) catch return error.OutOfMemory;
+                if (!differs) return;
+                return sim.violate("a message the runtime refused changed what is shown: {t}, refused as {t} ({s}), " ++
+                    "differs first at {s}", .{
+                    std.meta.activeTag(refused.message),
+                    refused.reason,
+                    refused.detail,
+                    if (where.written().len == 0) "the whole" else where.written(),
+                });
             }
 
             /// What the tally tells the session: every point but an effect asked for and how it
@@ -5188,11 +5297,10 @@ pub fn Simulation(comptime M: type) type {
 
             /// What the exploration reached and tried before the round that begins now, kept
             /// for good: what a session of the round prefers what is not in (`Turn.known`), and
-            /// the effects its last turn aims a late report at (`Known.shells`): one no report
-            /// was late for yet, of those a call was seen to go on from, and those a call was
-            /// seen to ask for right after it, but those a call of the session of `from`, the
-            /// prefix the round goes on from, asked for before its place, whose course another
-            /// route would change. Where a call asked for such an effect after the place, in the
+            /// the effect its last turn aims a late report at (`Known.shells`): one no report
+            /// was late for yet, of those a call was seen to go on from, but those a call of the
+            /// session of `from`, the prefix the round goes on from, asked for before its place,
+            /// whose course another route would change. Where a call asked for such an effect after the place, in the
             /// round that kept the prefix or, at the end of a script, in a round that went on from
             /// it (`learnAfter`), the round will likely come to it: it aims at one of those three
             /// times in four. Otherwise one round in two aims at one of all.
@@ -5222,9 +5330,6 @@ pub fn Simulation(comptime M: type) type {
                     nth -= 1;
                 } else unreachable;
                 known.shells.set(aim);
-                for (0..effect_count) |next| {
-                    if (ex.follows.isSet(aim * effect_count + next) and !before.isSet(next)) known.shells.set(next);
-                }
                 return known;
             }
 
@@ -6897,7 +7002,8 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// The runtime's recorder: what the message led to, a refusal the host drops among
-            /// it. The session counts what the message reached (`Simulator.ledHosted`).
+            /// it. The session counts what the message reached, and holds a refusal to what it was
+            /// last shown (`Simulator.ledHosted`).
             fn led(ptr: *anyopaque, what: Rt.Led) void {
                 const s: *Session = @ptrCast(@alignCast(ptr));
                 if (s.outer) |outer| outer.led(outer.ptr, what);
@@ -6905,7 +7011,7 @@ pub fn Simulation(comptime M: type) type {
                 if (!holding) s.lock();
                 defer if (!holding) s.unlock();
                 if (s.over) return;
-                s.sim.ledHosted(what.event, what.started) catch |e| switch (e) {
+                s.sim.ledHosted(what.event, what.started, s.last) catch |e| switch (e) {
                     error.Violation => s.stop(s.sim.problem),
                     error.OutOfMemory => s.stop("the simulator ran out of memory"),
                 };
@@ -7355,9 +7461,9 @@ pub fn Simulation(comptime M: type) type {
         /// form, until a few edits left it invalid, an error an effect never ended with, which it
         /// fails an effect no executor ran yet with, or one of the shell's it holds, and a
         /// report late for a step whose effect none was late for, as the shell, for which it
-        /// holds the effect its call asks for next; the last turn of a round may aim at an
-        /// effect none was late for and the effects a call was seen to ask for right after it,
-        /// which its session plays the shell for (`Known.shells`). At an event where a call
+        /// holds the effect its call asks for next where it is the shell's; the last turn of a
+        /// round may aim at an effect none was late for, which its session plays the shell for
+        /// (`Known.shells`). At an event where a call
         /// waits for an effect an executor runs, it
         /// chooses nothing as likely as an effect of the shell's is answered at once, and chooses
         /// at the event of its outcome. It keeps the round's features
@@ -7587,10 +7693,10 @@ pub fn Simulation(comptime M: type) type {
             var whose: std.Random.DefaultPrng = .init(seed ^ 0x5348_454c_4c00_0000);
             for (&session.shells) |*shell| shell.* = whose.random().float(f64) < options.shell_chance;
             // In an exploration, a turn may aim at a report late for an effect none was late for
-            // yet: the session plays the shell for that effect and for what follows it, from its
-            // start, as a host's routes are made once. A call of the session asks for none of them
-            // before the turn's place (`Explorer.knownNow`), so up to there the session takes the
-            // course of the turns before.
+            // yet: the session plays the shell for that effect from its start, as a host's routes
+            // are made once. A call of the session asks for none of them before the turn's place
+            // (`Explorer.knownNow`), so up to there the session takes the course of the turns
+            // before.
             for (asked.turns) |turn| if (turn.known) |known| {
                 for (&session.shells, 0..) |*shell, e| shell.* = shell.* or known.shells.isSet(e);
             };
@@ -7941,7 +8047,7 @@ pub fn Simulation(comptime M: type) type {
                     .message => |message| {
                         sim.hear(message.input, r.last);
                         const ev = message.input.to(rt);
-                        try sim.ledHosted(ev, rt.takeStarted());
+                        try sim.ledHosted(ev, rt.takeStarted(), r.last);
                         _ = rt.takeSources();
                         if (ev == .shown) {
                             _ = r.last_arena.reset(.retain_capacity);

@@ -1876,7 +1876,8 @@ pub fn Runtime(comptime M: type) type {
         /// once it is handled; a log records them (`message_log.zig`). The
         /// data of `input` is the driver's and valid until `led` returns,
         /// and what `led` is handed until it returns. Neither copies what it
-        /// keeps or calls the runtime.
+        /// keeps or calls the runtime, but that `led` may read the picture
+        /// the runtime holds (`picture`).
         pub const Recorder = struct {
             ptr: *anyopaque,
             heard: *const fn (ptr: *anyopaque, input: Input) void,
@@ -4875,7 +4876,16 @@ pub fn Runtime(comptime M: type) type {
                 if (try rt.openWhatTheModelSays(w)) try rt.leaveViewsThatLostTheirGround(w);
             };
             _ = rt.shown_arena.reset(.retain_capacity);
-            const a = rt.shown_arena.allocator();
+            return rt.picture(rt.shown_arena.allocator());
+        }
+
+        /// The picture as the runtime holds it now, in `a`: what a shown event made now would show,
+        /// but that a view whose `requires` no longer holds stays, and no dialog the model opens
+        /// opens. It changes nothing the runtime shows, and asks the app core's reading hooks
+        /// alone: it may be read between messages, and where the runtime tells its recorder what
+        /// a message led to. Right after a message the runtime refused, it is the last picture
+        /// a shown event showed, value for value, but the count of a refused edit in its form.
+        pub fn picture(rt: *Self, a: Allocator) *const Shown {
             const in_flight = rt.running(a);
             const windows_shown = must(a.alloc(OpenWindow, rt.opened.items.len));
             for (windows_shown, rt.opened.items) |*out, w| {

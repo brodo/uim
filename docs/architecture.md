@@ -602,7 +602,8 @@ notebook, or a menu-bar action used while a context menu is open.
   what a correct shell wouldn't (an unavailable action, a stale revision, a bad payload) and
   checks that those are rejected. Now and then it reports, as the shell, for a step a call has
   left, while the call is at a later one: the outcome the effect ended with again, a failure, or
-  progress of it (**Late reports**, below). The runtime must refuse it as `stale`.
+  progress of it (**Late reports**, below). The runtime must refuse it as `stale`. A message the
+  runtime refuses changes nothing shown (**Refusals**, below).
 - **Windows.** The simulator sends to any window.
   It chooses a window among those of the last event, or the app, and an action offered there,
   the action that closes a window as any other, and sends an app action to no window; an edit
@@ -854,11 +855,26 @@ seed gives (**On a scheduler**, below):
   to send, it answers every one it holds, as nothing else ends their calls.
 - **Late reports.** A step the session answered as the shell is one it reports for again, as
   `Late` says, once its call has left it: the runtime refuses the report as `stale`. It reports
-  so only while the call waits at a later effect of the shell's, or for the turn of one: a host
-  refuses a shell's report for a call whose effect an executor runs, and drops one for a call
-  that ended, so neither reaches the runtime. The host hands the shell no event of a report
-  refused as stale: the session holds, where the runtime tells its recorder what the message
-  led to, that the runtime takes one outcome of a step and no second.
+  so while the call waits at a later step, whoever runs it: an executor, the shell, or nobody
+  yet, as the call waits for its turn or asks the person. A host refuses a shell's report only
+  of the step an executor runs, and drops one for a call that ended, which reaches nothing. The
+  host hands the shell no event of a report refused as stale: the session holds, where the
+  runtime tells its recorder what the message led to, that the runtime takes one outcome of a
+  step and no second, and holds it as every refusal (**Refusals**).
+- **Refusals.** Where the runtime tells its recorder that it refused a message, on the core
+  thread, the session reads the picture the runtime holds (`Runtime.picture`, §5.2) and holds it
+  to the last one an event showed, value for value: a refusal makes no picture, so that is the
+  runtime's newest. It holds so of every refusal, of a message of the session's, a late report,
+  one of an executor or a runner, whatever came between, and whether the host hands the shell
+  the refusal or drops it. A refused edit is the one exception the runtime makes on purpose, a
+  message the core could not read among them: each counts in its form's `edits`, so the forms
+  shown may count as many more edits as were refused since the last shown event. A difference is
+  the violation "a message the runtime refused changed what is shown", with the message, its
+  reason and the first part of the picture that differs: an app core whose hook changes its
+  model as the runtime refuses a message, or a runtime that lets a refused message change the
+  app, is named at that message, not at a later event. The picture asks the app core's reading
+  hooks, as a shown event does, on the core thread; it draws nothing from the seed, so it changes
+  no course. A replay holds the same at each refused message of the history.
 - **Choosing.** The session chooses on the core thread, in the event callback, where it may read
   the runtime and the app core: among the actions of the last shown event, with payloads and
   edits, misuses, cancels, tasks, changes from outside, posts and ends of runs, which it sends
@@ -930,8 +946,8 @@ seed gives (**On a scheduler**, below):
   It counts nothing once it ended, so its points are those of its history, and
   `replayHostedCounting(gpa, &maker, history, &reached)` counts the same, each where its entry
   is replayed. What a session of a seed alone reaches less often than an exploration: a report
-  that is late, which needs the step it is for and the one its call waits at to be the shell's
-  at once; and an action few sessions come to, as it starts from nothing each time and prefers
+  that is late for an effect, which needs the effect to be the shell's and the call to wait at a
+  later step as the session chooses; and an action few sessions come to, as it starts from nothing each time and prefers
   nothing it never did. An exploration through a host (below) goes on from where a session
   reached something new and prefers what was never done.
 - **The history.** Every change of the world happens under the lock, and every message of the
@@ -1108,12 +1124,11 @@ not compile, and a test asks first and is skipped:
   end of a run is likelier while a run is on of a source no run of which ended yet, and takes
   first an error, or none, that no run of its source ended with; and a
   report late for a step whose effect none was late for comes first among the late reports, for
-  which the session holds, as the shell, the effect the call asks for next, so that the report
-  reaches the runtime. As a report is late through a host only for a step the shell ran while its
-  call waits at a later effect of the shell's, the last turn of a round may aim at an effect no
-  report was late for yet, drawn as its round began among those a call was seen to go on from:
-  the session plays the shell beside for it and for the effects a call was seen to ask for right
-  after it (`Known.shells`). The host's routes are made once, so the session plays the shell for
+  which the session holds, as the shell where it is the shell's, the effect the call asks for
+  next, so that the report reaches the runtime. As a report is late through a host only for a
+  step the shell ran, the last turn of a round may aim at an effect no report was late for yet,
+  drawn as its round began among those a call was seen to go on from: the session plays the
+  shell beside for it (`Known.shells`). The host's routes are made once, so the session plays the shell for
   the aims of all its turns from its start; a turn aims at no effect a call of the session of its
   prefix asked for before its place, so up to there the session takes the course of the turns
   before it. Where a call asked for such an effect after the place, in the round that kept the
@@ -1325,7 +1340,12 @@ on, so a replay refuses a log of another machine and says where it takes another
   from the call that ended. What a run of a source posted is recorded with its run's id. The
   time an app core read is in the log as what was posted: the data of the notification of an
   interval. Queries (`slice`, `state`, the available actions) are not messages: they call only
-  the reading hooks. What a driver drops before the runtime, such as a host's outcome for a call
+  the reading hooks. Nor is `picture(arena)`, the picture as the runtime holds it, built in
+  `arena`: what a shown event made now would show, but that no view whose `requires` no longer
+  holds is left and no dialog the model opens opens, so it changes nothing; right after a
+  refusal it is the last picture shown, but a refused edit's count in its form. A recorder may
+  read it in `led`, the one call of the runtime it makes, as a session holds a refusal to it
+  (§5.1). What a driver drops before the runtime, such as a host's outcome for a call
   nobody waits for, is not recorded. A host sets no recorder; a driver that records sets one
   before `start`. A runtime without one costs what it does without a log.
 - **The log.** `uim.MessageLog(M).init(writer, settings)` writes to the `std.Io.Writer` it is

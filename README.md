@@ -166,7 +166,8 @@ The API of each part is described at the top of its file and on its declarations
   source that is not an interval by itself now and then, with an error a runner could end it
   with or none, the data of one that carries data from the world, and counts that as a point of
   the source. It reports now and
-  then for a step a call has left, which must be refused as stale. It holds the actions a shown
+  then for a step a call has left, which must be refused as stale, and holds every message the
+  runtime refuses to the last picture shown, which it must leave as it was. It holds the actions a shown
   event withholds to their conditions, and counts each reason a view can give as a point. It
   reads the answer of a projection for the top view's param, or for the one an action of it is
   given, as an input of the conditions. It

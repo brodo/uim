@@ -29,15 +29,20 @@ makes a fresh core and world, starts a `Host` on them, and plays the person and 
   the action's type or picked among what the world says a person could pick; edits of each open
   form; cancels of a call that can be cancelled; tasks; what a run of a source posts; changes
   from outside. Now and then it sends what a correct shell would not, an action that is not
-  offered, a stale revision, a payload of another type, and holds that the runtime refuses it.
+  offered, a stale revision, a payload of another type, and holds that the runtime refuses it
+  and that what it shows stays as it was.
 - **How effects end.** The world's `execute` is the executor of every effect: the host runs it on
   its threads, or the session runs it as the shell, by a coin of its seed per effect, at once or
   later. The session fails an effect now and then, with any error of the machine an effect can
-  end with, and reports for a step a call has left, which the runtime must refuse as stale.
+  end with, and reports again for a step it ran as the shell once the call waits at a later one,
+  whoever runs that: the report comes late, and the runtime must refuse it as stale.
 - **What it holds.** After every event: the generic invariants, which hold for every machine (an
   action offered is taken, none is both offered and withheld, the machine never fails, no call
   ends in `Internal`, no call's request changes while the call runs, the views of an event are
-  the open views, …), and the world's `check`.
+  the open views, …), and the world's `check`. At every message the runtime refuses, whoever sent
+  it and whether the shell hears of the refusal or not: the picture the runtime holds is the last
+  one shown, value for value, but that a refused edit counts in its form's `edits`. An app core
+  whose hook changes its model as the runtime refuses a message is named at that message.
 - **How it ends.** At the `finished` that follows a quit, its own once its budget of messages is
   sent. A session that kept every invariant is replayed through its message log on a fresh core,
   and a message whose check differs is a violation too: an app core that decides by more than a
