@@ -459,7 +459,17 @@ pub const Store = struct {
 };
 ```
 
-Any other error it returns ends the effect with `Internal`. An effect no executor is routed to is
+`error.Canceled` ends the effect with `Cancelled`, and any other error it returns with `Internal`.
+
+An executor is told to stop when its call is cancelled or replaced, its window closes, the app
+quits or the host is destroyed: `job.isCancelled()` turns true, and a `cancel(job: *Job) void`
+the executor declares is called once, from another thread while `run` runs, to wake what it
+waits on. What stopping means is the executor's: the store writes one small file, so it reads
+neither and goes on to the end. At `destroy` the host also cancels the tasks of its `Io` that
+run the executors, so one blocked in an `Io` call returns `error.Canceled`, and waits for them
+([architecture.md](architecture.md), section 6.4).
+
+An effect no executor is routed to is
 the shell's: the host hands it to the shell, which runs it and reports how it ended, as a
 clipboard or a file picker is run ([architecture.md](architecture.md), section 3).
 
@@ -796,8 +806,11 @@ comptime {
 ```
 
 The C ABI builds the runtime and the host itself, on an `Io` of its own; the project gives the
-app core and the executors. The core reads nothing of the process it runs in: what it needs of the
-shell's world, here the folder, is a field of the machine's `settings`, which the shell fills.
+app core and the executors. What a project type must and may declare is in
+[architecture.md](architecture.md), section 6.5: the shelf runs both effects in the core, so it
+has `routes` and no `sourceRoutes`, and its allocator is the default. The core reads nothing of
+the process it runs in: what it needs of the shell's world, here the folder, is a field of the
+machine's `settings`, which the shell fills.
 
 A project's build writes the header of its machine with `addMachineHeader` (README.md, "Use in a
 project"); the example's build does the same with the library's own `headerOf`, and compiles

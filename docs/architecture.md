@@ -1613,14 +1613,26 @@ whichever machine it runs: one that names no windows has its one window in each.
   executor on a thread of the `Io`. The executor returns the outcome, and reports progress
   through the job's `Reporter`, which the host implements. A job carries the id of its call and
   its step, and what its executor returns and reports is handed to the runtime under them, so an
-  executor names no number. The effect of a call that is
-  cancelled, or that a newer one replaced, has its job marked as cancelled, and the executor is
-  told; an effect asked for in a call marked as cancelling starts cancelled. A job holds no host:
+  executor names no number. An executor fails its effect with `job.fail(err, cause)`, where
+  `err` is an `M.Error` or a case of `M.Failure`; `OpError.of(err, cause)` builds the failure,
+  for the job of a host and that of the simulator alike. A job holds no host:
   `Host(M).TestJob(effect)` is a job of the effect `effect` for a test that runs an executor of
-  it itself, and records the progress it reports. An executor fails its effect with
-  `job.fail(err, cause)`, where `err` is an `M.Error` or a case of `M.Failure`;
-  `OpError.of(err, cause)` builds the failure, for the job of a host and that of the simulator
-  alike.
+  it itself, records the progress it reports, and is cancelled with `cancel(executor)` as a
+  host cancels a job.
+- **An executor told to stop.** The job of a call that is cancelled, that a newer one
+  replaced, that ended by a failure or that stops, its window closing or a quit waiting, is
+  marked as cancelled, and its executor told, once; an effect asked for in a call marked as
+  cancelling or stopping starts cancelled. `job.isCancelled()` turns true then, and stays: an
+  executor that works in pieces reads it between them. An implementation may declare
+  `cancel(job: *Job) void`, which the host calls once per job, from another thread while `run`
+  runs, to wake what `run` waits on; it must not block. Either way what stopping means is the
+  executor's: it returns at once, or goes on to the end of what it does. What `run` returns
+  ends the effect all the same, as the outcome of its step: `error.Canceled`, which an `Io`
+  call returns where its task is cancelled, is the error `Cancelled`, the error of `job.fail`
+  the error it was given, and any other error `Internal`. At `destroy` the host marks every
+  job that runs as cancelled and calls each `cancel`, then cancels the tasks of its `Io` that
+  run the executors, so an executor blocked in an `Io` call returns `error.Canceled`, and
+  waits for each to return; what they return reaches no one.
 - **Shell effects.** An effect without a route goes to the effect callback, with its step. The
   shell reports its outcome with `resolve`, and its progress with `progress`, under the id of the
   call and that step. A
@@ -1763,7 +1775,27 @@ whichever machine it runs: one that names no windows has its one window in each.
 
 The functions are `abi.Abi(Project)` (`src/abi.zig`), generic over the project's app core, the
 routes of its effects (`routes(p)`) and those of its sources (`sourceRoutes(p)`).
-`abi.exportAll(Project, "app")` exports them under a prefix, here `app`. The machine
+`abi.exportAll(Project, "app")` exports them under a prefix, here `app`. `Project` is a type of
+the project's, which declares, with `M` its compiled machine:
+
+- `pub const machine = M`
+- `pub fn create(gpa: Allocator, io: std.Io, settings: M.Settings) !*Project`: the project of a
+  core, made when the shell calls `app_create`, on the core's allocator and `Io`, with the
+  settings the shell passed, valid during the call. `error.OutOfMemory` is the failure
+  `_MEMORY`, and any other error `_PROJECT` with its name
+- `pub fn destroy(p: *Project) void`, called at `app_destroy` once the host and the runtime are destroyed, and
+  where `app_create` fails after `create`
+- `pub fn app(p: *Project) uim.Runtime(M).App`: its app core, `App.of(&core)`, asked once
+- and, where it has them, `pub fn routes(p: *Project) []const uim.Host(M).Route`, the executors
+  of the effects, and `pub fn sourceRoutes(p: *Project) []const uim.Host(M).SourceRoute`, the
+  runners of the sources, each asked once and living as long as `p`: an effect or a source
+  without a route is the shell's, so a project without either has the shell run every effect or
+  every run
+- and, where it has one, `pub fn allocator() Allocator`, which takes no project: the allocator
+  of the core, of everything the C ABI allocates and of `create`'s `gpa`;
+  `std.heap.smp_allocator` without it
+
+The machine
 is compiled into the core, so the shell doesn't pass it. The shell passes the settings the
 machine names (`Machine.settings`) to `app_create`, and the callbacks to `app_start`, so their
 context can be the object that owns the core. The core reads nothing of the process it runs in

@@ -30,9 +30,10 @@ with the same steps ([getting-started.md](getting-started.md), section 4).
 
 ## 1. Build and link
 
-- [ ] Build the core as a library of the project's, with `exportAll`, for the platform's target,
-  and link it: a static library for a C or Swift shell, a dynamic one where the platform's
-  language loads one.
+- [ ] Build the core as a library of the project's, with `exportAll` on a type of the project's
+  that says how a core is made of the settings (architecture.md, section 6.5, lists what it
+  declares), for the platform's target, and link it: a static library for a C or Swift shell,
+  a dynamic one where the platform's language loads one.
 - [ ] Write the header with `addMachineHeader` in the project's build (README.md, "Use in a
   project"), and import it: C and C++ include it, Swift through a module map, C# and others
   through a binding generated from it. The header is written again whenever the machine changes,
