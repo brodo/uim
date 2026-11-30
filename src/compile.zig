@@ -2089,6 +2089,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                         in_window.view = null;
                         return walk(o.target.*, in_window, path);
                     },
+                    .cancel_of => |c| return walk(c.target.*, from, path),
                     .route => |ri| {
                         if (std.mem.indexOfScalar(usize, path, ri) != null) return everyWay(to, &.{});
                         const route: Route = @fromBackingInt(ri);
@@ -2112,6 +2113,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 switch (to) {
                     .replace => |inner| return everyWay(inner.*, seen),
                     .open_at => |o| return everyWay(o.target.*, seen),
+                    .cancel_of => |c| return everyWay(c.target.*, seen),
                     .route => |ri| {
                         if (std.mem.indexOfScalar(usize, seen, ri) != null) return &.{};
                         const route: Route = @fromBackingInt(ri);
@@ -2673,6 +2675,12 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .open_at => {
                     const inner = target(t.at.?.*, at);
                     return .{ .open_at = .{ .kind = kindIndex(t.name.?, at), .target = &inner } };
+                },
+                .cancel_of => {
+                    const inner = target(t.at.?.*, at);
+                    const op = indexOf(namesOf(d.operations), @tagName(t.name.?)) orelse
+                        @compileError(at ++ ": \"" ++ @tagName(t.name.?) ++ "\" is not an operation of the machine");
+                    return .{ .cancel_of = .{ .operation = op, .target = &inner } };
                 },
                 .name => node_index.get(@tagName(t.name.?)) orelse
                     @compileError(at ++ ": \"" ++ @tagName(t.name.?) ++ "\" is not a view, a route or an operation"),

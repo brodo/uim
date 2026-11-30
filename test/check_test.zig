@@ -1776,3 +1776,75 @@ test "the question of the operation a quit runs first counts over every stack" {
         uim.stacks.problem(uim.Compiled(m)).?,
     );
 }
+
+test "an action that cancels names an operation its calls can be cancelled of, made where it is taken" {
+    const sync: Action = .{ .name = .sync, .do = .to(.@"Op.Sync") };
+    const stop: Action = .{ .name = .stop, .do = .cancelOf(.@"Op.Sync", .stay) };
+    const op: Operation = .{ .name = .@"Op.Sync", .mode = .detached, .then = .stay, .cancellable = true };
+    try expectFine(machineOf(&.{home(&.{ sync, stop })}, &.{op}));
+    comptime var fixed = op;
+    fixed.cancellable = false;
+    try expectProblem(
+        machineOf(&.{home(&.{ sync, stop })}, &.{fixed}),
+        "views.Home.actions.stop: a call of Op.Sync can't be cancelled, so no action cancels it",
+    );
+    // An app action cancels the calls made in no window.
+    comptime var app = machineOf(&.{home(&.{sync})}, &.{op});
+    app.app = &.{stop};
+    try expectProblem(
+        app,
+        "app.actions.stop: a call of Op.Sync is made in a window alone, and an app action cancels those made in none",
+    );
+    // Where a call of the operation holds the slot, the target after it waits for no slot.
+    const fetch: Operation = .{ .name = .@"Op.Fetch", .then = .stay };
+    const then_fetch: Action = .{ .name = .stop, .do = .cancelOf(.@"Op.Sync", .to(.@"Op.Fetch")) };
+    try expectProblem(
+        machineOf(&.{home(&.{ sync, then_fetch })}, &.{ op, fetch }),
+        "views.Home.actions.stop: it goes on to start a blocking or detached operation, or to reopen the " ++
+            "window, where a call of Op.Sync holds the window's slot until it ends",
+    );
+    // Beside a concurrent call, it may.
+    comptime var beside = op;
+    beside.mode = .concurrent;
+    try expectFine(machineOf(&.{home(&.{ sync, then_fetch })}, &.{ beside, fetch }));
+}
+
+test "a .cancelOf is the do of an action alone, and goes on at a target that ends no question" {
+    const sync: Action = .{ .name = .sync, .do = .to(.@"Op.Sync") };
+    const op: Operation = .{ .name = .@"Op.Sync", .mode = .concurrent, .then = .stay, .cancellable = true };
+    comptime var then = op;
+    then.then = .cancelOf(.@"Op.Sync", .stay);
+    try expectProblem(
+        machineOf(&.{home(&.{sync})}, &.{then}),
+        "operations.Op.Sync: a .cancelOf is the do of an action alone, and holds no other",
+    );
+    const twice: Action = .{ .name = .stop, .do = .cancelOf(.@"Op.Sync", .cancelOf(.@"Op.Sync", .stay)) };
+    try expectProblem(
+        machineOf(&.{home(&.{ sync, twice })}, &.{op}),
+        "views.Home.actions.stop: a .cancelOf is the do of an action alone, and holds no other",
+    );
+    try expectProblem(
+        machineOf(&.{home(&.{ sync, .{ .name = .stop, .do = .cancelOf(.@"Op.Sync", .cancel) } })}, &.{op}),
+        "views.Home.actions.stop: .cancelOf goes on at a target that ends no question: .answer and .cancel are " ++
+            "those of a view an operation asks with",
+    );
+    // A view an operation asks with ends its question, and cancels no other call.
+    const sure: View = .{ .name = .Sure, .kind = .dialog, .actions = &.{
+        .{ .name = .yes, .do = .answer },
+        .{ .name = .no, .do = .cancel },
+        .{ .name = .stop, .do = .cancelOf(.@"Op.Sync", .stay) },
+    } };
+    comptime var asks = op;
+    asks.mode = .detached;
+    asks.asks = &.{.Sure};
+    try expectProblem(
+        machineOf(&.{ home(&.{sync}), sure }, &.{asks}),
+        "views.Sure.actions.stop: an action of a view an operation asks with answers, cancels, stays, quits or " ++
+            "closes the window: it is left by the end of its question alone",
+    );
+    // A `then` follows an operation, which a .cancelOf is not.
+    try expectProblem(
+        machineOf(&.{home(&.{ sync, .{ .name = .stop, .do = .cancelOf(.@"Op.Sync", .stay), .then = .stay } })}, &.{op}),
+        "views.Home.actions.stop: \"then\" needs a \"do\" that is an operation",
+    );
+}

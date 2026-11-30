@@ -2867,28 +2867,81 @@ pub fn Runtime(comptime M: type) type {
                     return reject(message, .not_cancellable, "the operation can't be cancelled");
                 // A close waits for the call to end, as its entry in `running` says.
                 if (rt.closingCall(box)) return reject(message, .not_cancellable, "its window is closing");
-                // A call that asks has no effect in flight: its question ends now, and its view closes.
-                if (box.asking) |view| {
-                    const a = rt.scratch.allocator();
-                    const cause = print(a, "the call was cancelled while it asked with {t}", .{view});
-                    return rt.guard(rt.askEnded(box, .{ .cancelled = .{ .name = .Cancelled, .cause = cause } }));
-                }
-                // A step that waits for the turn of its effect ends now, its effect never handed.
-                if (box.in_effect_turn == .waits) {
-                    // It asked for the effect, so it has begun and is at that step.
-                    assert(box.turn == .begun and box.request.step != 0);
-                    box.in_effect_turn = .none;
-                    const cause = print(rt.scratch.allocator(), "{t} was cancelled while it waited for its turn", .{
-                        box.request.waitsFor().?,
-                    });
-                    return rt.guard(rt.stepEnded(box, .{ .failure = .{ .name = .Cancelled, .cause = cause } }));
-                }
-                // Only a call in flight is marked: one a newer call replaced is not among them.
-                assert(box.turn != .draining and box.request.call.id == request_id);
-                box.cancelling = true;
-                rt.changed();
+                const by_end = rt.cancelBox(box) catch return rt.fail(.internal, rt.broken_cause);
+                if (by_end) |ev| return ev;
             }
             return rt.guard(rt.snapshot());
+        }
+
+        /// Cancels the call of `box`, which is in flight, cancellable and of no closing window:
+        /// a call that asks has no effect in flight, and its question ends now, its view closing;
+        /// a step that waits for the turn of its effect ends now, its effect never handed. Each
+        /// ends `Cancelled`, and the event it led to is returned. Any other call is marked as
+        /// cancelling, for its executor to be told, and null is returned.
+        fn cancelBox(rt: *Self, box: *Box) Broken!?Event {
+            if (box.asking) |view| {
+                const a = rt.scratch.allocator();
+                const cause = print(a, "the call was cancelled while it asked with {t}", .{view});
+                return try rt.askEnded(box, .{ .cancelled = .{ .name = .Cancelled, .cause = cause } });
+            }
+            if (box.in_effect_turn == .waits) {
+                // It asked for the effect, so it has begun and is at that step.
+                assert(box.turn == .begun and box.request.step != 0);
+                box.in_effect_turn = .none;
+                const cause = print(rt.scratch.allocator(), "{t} was cancelled while it waited for its turn", .{
+                    box.request.waitsFor().?,
+                });
+                return try rt.stepEnded(box, .{ .failure = .{ .name = .Cancelled, .cause = cause } });
+            }
+            // Only a call in flight is marked: one a newer call replaced is not among them.
+            assert(box.turn != .draining);
+            box.cancelling = true;
+            rt.changed();
+            return null;
+        }
+
+        /// Does an action that cancels the calls of `op` (`.cancelOf`) sent in the window `id`,
+        /// or in none for null, cancel the call of `box`? It does one of `op` made there that is in
+        /// flight, cancellable and not cancelling yet, and not of a closing window.
+        fn cancelsCall(rt: *const Self, box: *const Box, id: ?u64, op: M.Operation) bool {
+            return box.window == id and box.request.call.op == op and box.turn != .draining and
+                box.request.cancellable and !box.cancelling and !rt.closingCall(box);
+        }
+
+        /// The ids of the calls an action that cancels the calls of `op` sent in the window `id`,
+        /// or in none for null, cancels (`cancelsCall`), in `a`: the one that holds the slot
+        /// there first, then those in the background in their order.
+        fn callsToCancel(rt: *const Self, a: Allocator, id: ?u64, op: M.Operation) []const u64 {
+            var out: std.ArrayList(u64) = .empty;
+            const slot = if (id) |w| &rt.openWindow(w).?.slot else &rt.app_slot;
+            if (slot.pending) |p| if (rt.cancelsCall(p, id, op)) must(out.append(a, p.request.call.id));
+            for (rt.background.values()) |b| if (rt.cancelsCall(b, id, op)) must(out.append(a, b.request.call.id));
+            return out.items;
+        }
+
+        /// Is there a call for an action that cancels the calls of `op` sent in the window `id`, or
+        /// in none for null, to cancel? It is offered only while there is.
+        fn hasCallToCancel(rt: *const Self, id: ?u64, op: M.Operation) bool {
+            const slot = if (id) |w| &rt.openWindow(w).?.slot else &rt.app_slot;
+            if (slot.pending) |p| if (rt.cancelsCall(p, id, op)) return true;
+            for (rt.background.values()) |b| if (rt.cancelsCall(b, id, op)) return true;
+            return false;
+        }
+
+        /// An action that cancels the calls of `op` (`.cancelOf`), sent in the window `id`, or in
+        /// none for null: each call it cancels there (`callsToCancel`) is cancelled as `cancel`
+        /// cancels it (`cancelBox`), one after the other. Null where the action goes on at its
+        /// target; else the event to end the message with, where a call that ended so failed or
+        /// finished the session, or left the app other than running.
+        fn cancelCalls(rt: *Self, id: ?u64, op: M.Operation) Broken!?Event {
+            for (rt.callsToCancel(rt.scratch.allocator(), id, op)) |call| {
+                // One that ended as another did, or whose window closed, is left alone.
+                const box = rt.findBox(call) orelse continue;
+                if (!rt.cancelsCall(box, id, op)) continue;
+                const ev = try rt.cancelBox(box) orelse continue;
+                if (over(ev) or rt.status != .running) return ev;
+            }
+            return null;
         }
 
         /// Reports a change from outside of a kind no source posts. Returns a
@@ -4326,6 +4379,14 @@ pub fn Runtime(comptime M: type) type {
                     },
                     // A blocking call that is done goes on to it with what it found (`reopenWith`).
                     .reopen_with => return rt.broken("a `.reopenWith` that no call that is done reached"),
+                    .cancel_of => |x| {
+                        const id: ?u64 = if (in) |w| w.id else null;
+                        if (try rt.cancelCalls(id, toEnum(M.Operation, x.operation))) |ev| return ev;
+                        // A call that ended so closed its window, or ended the session.
+                        if (id) |w| if (rt.openWindow(w) == null or rt.openWindow(w).?.closing) return rt.snapshot();
+                        target = x.target.*;
+                        continue;
+                    },
                     .close => {
                         const w = in orelse return rt.broken("a `.close` with no window");
                         return rt.close(w);
@@ -4919,11 +4980,14 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// Why the app's action `info` can't run now, or null if it can: the
-        /// app's slot keeps it out, or its `when` doesn't hold, with the
-        /// reason of a condition that names its reasons. The reason is null
-        /// for one kept out.
+        /// app's slot keeps it out, it cancels the calls of an operation and
+        /// none made in no window is there to cancel (`hasCallToCancel`), or its `when`
+        /// doesn't hold, with the reason of a condition that names its
+        /// reasons. The reason is null for one kept out.
         fn appRefusal(rt: *Self, info: *const m.Accepted, live: *const State) ?(?M.Reason) {
             if (rt.app_slot.busy(info)) return @as(?M.Reason, null);
+            if (info.def.do.cancels()) |op| if (!rt.hasCallToCancel(null, toEnum(M.Operation, op)))
+                return @as(?M.Reason, null);
             const cx = .{
                 .state = live,
                 .given = GivenCx{ .rt = rt, .w = null },
@@ -4947,8 +5011,10 @@ pub fn Runtime(comptime M: type) type {
 
         /// Why an action `w` takes, of its top view or the one that closes with
         /// no view open, can't run now, or null if it can. An app action is
-        /// the app's to refuse. A call that keeps it out comes first, then its
-        /// `when`, then its form.
+        /// the app's to refuse. A call that keeps it out comes first, then,
+        /// for one that cancels the calls of an operation, that the window has
+        /// none to cancel, as not available with no reason, then its `when`,
+        /// then its form.
         fn refusal(rt: *Self, w: *Window, info: *const m.Accepted, live: *const State) ?Refusal(M.Reason) {
             if (info.app) {
                 if (rt.app_slot.busy(info)) return .busy;
@@ -4956,6 +5022,9 @@ pub fn Runtime(comptime M: type) type {
                 return .{ .not_available = why };
             }
             if (w.slot.busy(info) and !rt.quitAsksIn(w)) return .busy;
+            // An action that cancels the calls of an operation has them to cancel, or is kept out.
+            if (info.def.do.cancels()) |op| if (!rt.hasCallToCancel(w.id, toEnum(M.Operation, op)))
+                return .{ .not_available = null };
             // With no view open, the action that closes is taken whatever its `when`.
             const frame = w.top() orelse return null;
             switch (M.conditions.verdict(.of(info), info.place, rt.viewCx(w, frame, live))) {

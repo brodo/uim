@@ -291,6 +291,7 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
         fn note(e: *Self, target: m.Target) void {
             switch (target) {
                 .replace => |inner| e.note(inner.*),
+                .cancel_of => |x| e.note(x.target.*),
                 .open_at => |o| {
                     for (e.open_ats[0..e.open_at_count]) |held| {
                         if (held.kind == o.kind and same(held.target.*, o.target.*)) break;
@@ -319,6 +320,7 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
                 .reopen_with => |x| x == b.reopen_with,
                 .replace => |x| same(x.*, b.replace.*),
                 .open_at => |x| x.kind == b.open_at.kind and same(x.target.*, b.open_at.target.*),
+                .cancel_of => |x| x.operation == b.cancel_of.operation and same(x.target.*, b.cancel_of.target.*),
                 .back, .home, .stay, .quit, .close => true,
             };
         }
@@ -543,6 +545,8 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
                     if (at.len != 0 and t.views[stack[at.len - 1]].kind != .main) under.len -= 1;
                     e.go(under, inner.*, then, via);
                 },
+                // The calls it cancels end later, by their own routes: it changes no stack.
+                .cancel_of => |x| e.go(at, x.target.*, then, via),
                 // The session ends or the window closes; what is left of a message goes on.
                 .quit, .close => if (at.resumes != 0) e.arrive(at, stack, null),
                 .open, .open_each => e.arrive(at, stack, null),

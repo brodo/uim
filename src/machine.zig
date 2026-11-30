@@ -204,7 +204,7 @@ pub fn targetsOf(comptime t: *const Tables) []const Placed {
 }
 
 /// `placed`, and after them the targets they hold, each with the place of the one that holds it:
-/// the inner one of a `.replace` and of an `.openAt`, and those it holds.
+/// the inner one of a `.replace`, of an `.openAt` and of a `.cancelOf`, and those it holds.
 pub fn withHeld(comptime placed: []const Placed) []const Placed {
     comptime {
         @setEvalBranchQuota(100_000_000);
@@ -213,6 +213,7 @@ pub fn withHeld(comptime placed: []const Placed) []const Placed {
         while (i < out.len) : (i += 1) switch (out[i].target) {
             .replace => |inner| out = out ++ .{Placed{ .place = out[i].place, .target = inner.* }},
             .open_at => |x| out = out ++ .{Placed{ .place = out[i].place, .target = x.target.* }},
+            .cancel_of => |x| out = out ++ .{Placed{ .place = out[i].place, .target = x.target.* }},
             else => {},
         };
         return out;
@@ -407,6 +408,28 @@ pub const Target = union(enum) {
     reopen_with: Index,
     /// Close the window the machine is in.
     close,
+    /// Cancel the calls of the operation made where the action is sent, then go on at the
+    /// target: the `do` of an action alone (`def.Target.cancelOf`).
+    cancel_of: CancelOf,
 
     pub const OpenAt = struct { kind: Index, target: *const Target };
+    pub const CancelOf = struct { operation: Index, target: *const Target };
+
+    /// Where the target goes, past the calls a `.cancelOf` cancels first: the target it holds,
+    /// or itself for any other.
+    pub fn goes(t: Target) Target {
+        return switch (t) {
+            .cancel_of => |c| c.target.*,
+            else => t,
+        };
+    }
+
+    /// The operation whose calls the target cancels before it goes on, null for one that
+    /// cancels none: a value of the `Operation` enum.
+    pub fn cancels(t: Target) ?Index {
+        return switch (t) {
+            .cancel_of => |c| c.operation,
+            else => null,
+        };
+    }
 };

@@ -33,6 +33,10 @@
 //!    The quit fits (`quits`): the operation a quit runs first (`at_quit`)
 //!    goes on to `.quit`, has no error routes, takes no params, names no mode, and no
 //!    action, route, `then`, error route or task reaches it.
+//!    The actions that cancel fit (`cancelling`): `.cancelOf` is the `do` of an action
+//!    alone, and goes on at no `.answer`, `.cancel` or `.cancelOf`; the operation it names is
+//!    cancellable and made where the action is taken; and where a call of it holds the slot,
+//!    the target after it starts no blocking or detached operation.
 //! 2. Every view, route and operation can be reached from `start`, an app
 //!    action or a task, some operation leaves an error to each fallback route,
 //!    a kind's or the machine's, where it is reached (`fallbacksOf`), and some
@@ -266,6 +270,7 @@ pub fn problem(comptime types: Types, comptime d: def.Machine, comptime tables: 
     if (c.parts()) |p| return p;
     if (c.asking()) |p| return p;
     if (c.quits()) |p| return p;
+    if (c.cancelling()) |p| return p;
     if (c.reachability()) |p| return p;
     if (c.windows()) |p| return p;
     if (c.appError()) |p| return p;
@@ -1095,6 +1100,86 @@ fn Checker(comptime compiled: Types) type {
             return null;
         }
 
+        // ---- 1c. the actions that cancel ----
+
+        /// `.cancelOf` is the `do` of an action, of a view, global or the app's, and nothing
+        /// else, and the target after it is none of `.answer`, `.cancel` and `.cancelOf`. The
+        /// operation it names can be cancelled, and a call of it is made where the action is
+        /// taken: in a kind of window a view that takes it is shown in, or in no window for an
+        /// app action, which acts in none. Where a call of it holds the slot, a blocking or
+        /// detached one, the target after it starts no blocking or detached operation and
+        /// reopens no window: the call that ends holds the slot until it has ended. In a view an
+        /// operation asks with, it is refused with the other targets (`asking`).
+        fn cancelling(comptime c: Self) ?[]const u8 {
+            const t = c.t;
+            for (m.targetsOf(t)) |x| {
+                // The start of the one window of a machine that names none is `start`.
+                const target = c.defined(x.place) orelse switch (x.place) {
+                    .action => |a| c.viewDo(a),
+                    else => continue,
+                };
+                const is_do = x.place == .action and !x.place.action.then;
+                const after = if (is_do and target.where == .cancel_of) target.at.?.* else target;
+                if (holdsCancel(after)) return say(c.targetName(x.place), "a .cancelOf is the do of an action " ++
+                    "alone, and holds no other", .{});
+                if (target.where == .cancel_of and endsQuestion(after)) return say(
+                    c.targetName(x.place),
+                    ".cancelOf goes on at a target that ends no question: .answer and .cancel are those of a " ++
+                        "view an operation asks with",
+                    .{},
+                );
+            }
+            const reached = places(t);
+            for (m.targetsOf(t)) |x| {
+                const a = switch (x.place) {
+                    .action => |a| if (a.then) continue else a,
+                    else => continue,
+                };
+                const x_do = actionAt(t, a).do;
+                const op_index = x_do.cancels() orelse continue;
+                const op = t.operations[op_index];
+                const at = c.targetName(x.place);
+                if (!op.cancellable) return say(at, "a call of {s} can't be cancelled, so no action cancels it", .{
+                    op.name,
+                });
+                const made = reached[t.views.len + t.routes.len + op_index];
+                // The kinds of windows the action is taken in: those of the views that take it.
+                var kinds: Places = .{};
+                switch (a.of) {
+                    .app => {},
+                    .view => |v| for (t.views[v].kinds) |k| {
+                        kinds.kinds |= Places.of(k).kinds;
+                    },
+                    .global => for (t.views) |v| if (inherits(v, t.global[a.place])) for (v.kinds) |k| {
+                        kinds.kinds |= Places.of(k).kinds;
+                    },
+                }
+                if (a.of == .app and !made.none) return say(at, "a call of {s} is made in a window alone, and an " ++
+                    "app action cancels those made in none", .{op.name});
+                if (a.of != .app and made.kinds & kinds.kinds == 0) return say(at, "no call of {s} is made in a " ++
+                    "window the action is taken in, so it has none to cancel", .{op.name});
+                if (op.mode != .concurrent and startsExclusive(t, x_do.goes(), null)) return say(
+                    at,
+                    "it goes on to start a blocking or detached operation, or to reopen the window, where a call " ++
+                        "of {s} holds the window's slot until it ends",
+                    .{op.name},
+                );
+            }
+            return null;
+        }
+
+        /// The `do` of the action of a view at `a`, as the author wrote it.
+        fn viewDo(comptime c: Self, comptime a: m.Place.ActionPlace) def.Target {
+            return c.d.views[a.of.view].actions[a.place].do;
+        }
+
+        /// Is `target`, or one it holds, a `.cancelOf`?
+        fn holdsCancel(comptime target: def.Target) bool {
+            if (target.where == .cancel_of) return true;
+            const inner = target.at orelse return false;
+            return holdsCancel(inner.*);
+        }
+
         fn endsQuestion(comptime target: def.Target) bool {
             return target.where == .answer or target.where == .cancel;
         }
@@ -1317,9 +1402,11 @@ fn Checker(comptime compiled: Types) type {
                 );
             };
             for (none) |x| {
-                const needs: ?[]const u8 = switch (x.target) {
+                // A `.cancelOf` goes on at its target.
+                const goes = x.target.goes();
+                const needs: ?[]const u8 = switch (goes) {
                     .view => |v| "the view " ++ t.views[v].name,
-                    .back, .home, .replace, .reopen, .close => "." ++ @tagName(x.target),
+                    .back, .home, .replace, .reopen, .close => "." ++ @tagName(goes),
                     .reopen_with => ".reopenWith",
                     else => null,
                 };
@@ -1390,6 +1477,7 @@ fn Checker(comptime compiled: Types) type {
             return switch (target) {
                 .reopen => true,
                 .replace => |inner| reachesReopen(t, inner.*, seen),
+                .cancel_of => |x| reachesReopen(t, x.target.*, seen),
                 .route => |ri| {
                     if (std.mem.indexOfScalar(usize, seen, ri) != null) return false;
                     for (t.routes[ri].cases ++ .{t.routes[ri].otherwise}) |to| {
@@ -1638,6 +1726,11 @@ fn Checker(comptime compiled: Types) type {
                 const next = todo[todo.len - 1];
                 todo = todo[0 .. todo.len - 1];
                 const given = next.given;
+                // A `.cancelOf` goes on at its target with what it was given.
+                if (next.target == .cancel_of) {
+                    todo = todo ++ .{Way{ .target = next.target.cancel_of.target.*, .given = given }};
+                    continue;
+                }
                 // `.openEach` takes its params from the app core's `opens`.
                 const params_from: ?m.Index = switch (next.target) {
                     .open, .reopen => |k| k,
@@ -1907,6 +2000,7 @@ fn nodeOf(comptime t: *const m.Tables, comptime target: m.Target) ?usize {
         .route => |i| t.views.len + i,
         .operation => |i| t.views.len + t.routes.len + i,
         .replace => |inner| nodeOf(t, inner.*),
+        .cancel_of => |x| nodeOf(t, x.target.*),
         .back, .home, .stay, .quit, .open, .open_at, .open_each, .reopen, .reopen_with, .close => null,
     };
 }
@@ -2069,6 +2163,7 @@ fn placesWalked(comptime t: *const m.Tables, comptime tasks_go_on: bool) []const
         todo = todo[0 .. todo.len - 1];
         switch (hop.target) {
             .replace => |inner| todo = todo ++ .{Hop{ .target = inner.*, .kind = hop.kind }},
+            .cancel_of => |x| todo = todo ++ .{Hop{ .target = x.target.*, .kind = hop.kind }},
             .open, .open_each, .reopen, .reopen_with => |k| {
                 todo = todo ++ .{Hop{ .target = t.windows[k].start, .kind = k }};
             },
@@ -2250,6 +2345,7 @@ fn reachesExclusive(
     comptime then_override: ?m.Target,
     comptime seen: []bool,
 ) bool {
+    if (target == .cancel_of) return reachesExclusive(t, target.cancel_of.target.*, then_override, seen);
     if (target == .reopen or target == .reopen_with) return true;
     const n = nodeOf(t, target) orelse return false;
     if (seen[n]) return false;
@@ -2482,13 +2578,14 @@ fn goesOnInNoWindow(comptime t: *const m.Tables, comptime target: m.Target, comp
 }
 
 /// The views `target` of `t` shows before it reaches an operation: a view, the views of each case
-/// and the `otherwise` of a route, of what a `.replace` shows and of the target of an `.openAt`.
-/// `seen` are the routes on the way.
+/// and the `otherwise` of a route, of what a `.replace` shows and of the target of an `.openAt`
+/// and of a `.cancelOf`. `seen` are the routes on the way.
 fn viewsOpened(comptime t: *const m.Tables, comptime target: m.Target, comptime seen: []const m.Index) []const usize {
     return switch (target) {
         .view => |v| &.{v},
         .replace => |inner| viewsOpened(t, inner.*, seen),
         .open_at => |o| viewsOpened(t, o.target.*, seen),
+        .cancel_of => |x| viewsOpened(t, x.target.*, seen),
         .route => |r| blk: {
             for (seen) |s| if (s == r) break :blk &.{};
             var out: []const usize = &.{};

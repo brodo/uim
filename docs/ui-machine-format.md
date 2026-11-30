@@ -302,11 +302,20 @@ A **target** says where to go next. It can be any of these:
 - `.answer` and `.cancel`: Only as the `do` of an action of a view an operation asks with
   (section 5):
   hand the call that asked the answer, or cancel it, and close the view
+- `.cancelOf(.Op, target)`: Only as the `do` of an action, and of none of a view an operation
+  asks with. Cancel each call of the operation made where the action is taken, in its window or,
+  for an app action, in none, that is in flight and not cancelling yet, as the driver's `cancel`
+  does (section 10), then go on at `target`: `.back` for the Stop of a question before stopping,
+  `.stay` for a toolbar button or a menu item. The calls end later, by their routes for
+  `Cancelled`; a call whose step waits for the turn of its effect ends at once. The action is
+  offered only while there is such a call (section 3.1). The operation is `cancellable`, and
+  `target` is no `.answer`, `.cancel` or `.cancelOf` (section 9). The progress's Cancel of a
+  shell stays the driver's `cancel` by the call's id
 
 `.back`, `.home`, `.stay`, `.replace` and a view act in the window the machine is in. What runs
 in no window, the start, the app's actions and tasks and what they lead to, goes on only to
 `.open`, `.openAt`, `.openEach`, `.quit`, `.stay`, which shows the windows again, a route or an
-operation.
+operation; a `.cancelOf` goes on as its target does.
 
 ## 3. Views and the view stack
 
@@ -417,11 +426,13 @@ the params of its view (section 8).
   operation's `then` for this action, e.g. a link in Settings that opens a browser but keeps Settings open
 
 **Availability** depends only on the action's definition and the current state. An action is
-available if four things hold:
+available if four things hold, and a fifth for one whose `do` is a `.cancelOf`:
 1. The top view, or `global` for a global view, defines it.
 2. Its `when` holds, if it has one.
 3. Its form is valid, if it has `valid_form`.
 4. No call in flight keeps it out (section 5.2).
+5. A call of the operation it cancels is in flight in the window, or in no window for an app
+   action, and not cancelling, nor of a window a close waits for.
 
 Availability never depends on the payload. Shells grey out unavailable actions by the `actions`
 of the window in the `Shown` event; a test asks the runtime, `Runtime(M).isAvailable(window,
@@ -434,7 +445,8 @@ which the app core's `whyNot` hook says for the action. A shell shows `why` as t
 disabled control. No action is both available and withheld.
 Every other action that is not available is in neither list, and nothing says why: one whose
 condition names no reasons, or can't hold in the view; one a call in flight keeps out, which
-`running` says, whatever its condition gives; and a submit whose form is not valid while its
+`running` says, whatever its condition gives; one that cancels the calls of an operation with
+none to cancel, which `running` says too, whatever its condition gives; and a submit whose form is not valid while its
 condition holds, whose fields' errors and hints say why.
 
 **Sending** an action, `send(window, action, payload)`, to a window or to the app with none
@@ -1770,6 +1782,18 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   routes, params or a mode; or an action, a route, a `then`, an error route or a task reaches it
   (`views.Home.actions.save: it reaches Op.Save, which a quit runs first, at the quit and nowhere
   else`). Its question counts over every stack a window can hold (`uim.stacks`).
+- A `.cancelOf` names an operation that is not `cancellable` (`views.Home.actions.stop: a call
+  of Op.Sync can't be cancelled, so no action cancels it`), or one no call of which is made where
+  the action is taken: in a kind of window a view that takes it is shown in (`no call of Op.Sync
+  is made in a window the action is taken in, so it has none to cancel`), or in no window for an
+  app action (`a call of Op.Sync is made in a window alone, and an app action cancels those made
+  in none`). Where the operation is blocking or detached, its target starts a blocking or
+  detached operation or reopens the window (`it goes on to start a blocking or detached
+  operation, or to reopen the window, where a call of Op.Sync holds the window's slot until it
+  ends`). A `.cancelOf` stands anywhere but the `do` of an action, or holds another
+  (`operations.Op.Sync: a .cancelOf is the do of an action alone, and holds no other`), or goes
+  on at `.answer` or `.cancel`. In a view an operation asks with, it is refused as any target
+  that does more than stay, quit or close.
 - A turn is named twice in `turns`, or an effect takes a turn `turns` doesn't name, such as
   `effects.Save.turn: the machine names no turn Library in \`turns\``.
 - `then` is used on an action whose `do` isn't an operation or a `.replace` of one.
@@ -2087,7 +2111,9 @@ notification an interval posts (section 7.3).
   question ends with `Cancelled`, which `step` is handed, and the view it asked with closes.
   The mark holds until a step ends with `Cancelled` or a question ends: an effect asked for
   while it holds starts cancelled, and a question asked while it holds is cancelled at once,
-  with no view opened (section 5).
+  with no view opened (section 5). An action whose `do` is a `.cancelOf` (section 2) cancels
+  each call it finds so, in one `send`, before it goes on at its target; the host tells the
+  executors of the calls it marked after the message, as after a `cancel`.
 - `slice(a, window, list, offset, limit, revision)` returns the items of a range of a long list in
   the view model of the open view of the window nearest the top that declares it (section 3.4),
   or nothing if it is stale. A list no open view declares, or

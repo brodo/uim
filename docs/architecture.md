@@ -1243,8 +1243,9 @@ The invariants live in two places:
   - Examples: An available action is never rejected, and is never one whose condition can't
     hold in its view. `withheld` is exactly the actions of the top view whose condition gives
     `.no` with a reason, each with that reason, but those a call in flight keeps out; none of
-    them is available, and each reason is one the condition can give in the view. The machine
-    never fails and no call ends in `Internal`: the runtime tells its probe the error each call
+    them is available, and each reason is one the condition can give in the view. An action
+    that cancels the calls of an operation is available only where `running` holds a call of it
+    to cancel. The machine never fails and no call ends in `Internal`: the runtime tells its probe the error each call
     ended with, by the error route it follows, and the simulator, the probe while it runs,
     reports an `Internal` once, with its cause, at the check after the message the call ended
     in, whether the route shows the error or is quiet; what the event carries is not read for it.
@@ -2419,6 +2420,16 @@ It says what the machine does while its call runs, whatever steps the call takes
      shows no error: the event carries none, and the one shown before is cleared, while `step`
      is handed `Cancelled` all the same
      ([format](ui-machine-format.md), section 5).
+- **An action that cancels.** An action whose `do` is `.cancelOf(.Op, target)` cancels by the
+  operation, where `cancel(id)` cancels by the id: a Stop item of a menu, a Stop button beside a
+  load, the Stop of "Stop syncing?". Sent, it cancels each call of the operation made in its
+  window, or in no window for an app action, that is in flight and not cancelling yet, each as
+  `cancel` does in step 1, and then goes on at `target`. The host reads the marks after the
+  message as it reads one of `cancel` (`toStop`), so steps 2 to 5 follow for each call. The
+  action is offered only while there is such a call to cancel, absent otherwise with no reason,
+  and under a blocking call it is `busy` as every action; the progress's Cancel, by the id of
+  the call a shell draws, stays what stops work that holds the window
+  ([format](ui-machine-format.md), sections 2 and 3.1).
 - **Late messages.** `progress`, `cancel` and `resolve` for a call that is no longer in flight
   are ignored. They are ordinary races: the user presses Cancel as the result arrives, or a newer
   call replaced the one that just finished. `progress` and `resolve` of a step the call has left

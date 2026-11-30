@@ -167,15 +167,32 @@ pub const Window = struct {
 /// Where to go next: `.to(.Name)` for a view, a route or an operation,
 /// `.back`, `.home`, `.stay`, `.quit`, `.replace(.Name)`, or a target of the
 /// windows: `.open(.Kind)`, `.openAt(.Kind, target)`, `.openEach(.Kind)`,
-/// `.reopen(.Kind)`, `.reopenWith(.Kind)` and `.close`; and, as the `do` of
-/// an action of a view an operation asks with, `.answer` and `.cancel`.
+/// `.reopen(.Kind)`, `.reopenWith(.Kind)` and `.close`; as the `do` of
+/// an action of a view an operation asks with, `.answer` and `.cancel`; and,
+/// as the `do` of any other action, `.cancelOf(.Op, target)`.
 pub const Target = struct {
-    where: enum { name, back, home, stay, quit, open, open_at, open_each, reopen, reopen_with, close, answer, cancel },
-    /// The view, route or operation, or the kind of window.
+    where: enum {
+        name,
+        back,
+        home,
+        stay,
+        quit,
+        open,
+        open_at,
+        open_each,
+        reopen,
+        reopen_with,
+        close,
+        answer,
+        cancel,
+        cancel_of,
+    },
+    /// The view, route or operation, the kind of window, or the operation
+    /// `.cancelOf` cancels the calls of.
     name: ?Name = null,
     /// Close the top view unless it is a main view, then continue with `name`.
     replaces: bool = false,
-    /// Where `.openAt` goes on in the window.
+    /// Where `.openAt` goes on in the window, and where `.cancelOf` goes on.
     at: ?*const Target = null,
 
     /// Close the top view. The bottom main view is never closed.
@@ -216,6 +233,16 @@ pub const Target = struct {
     pub fn openAt(kind: Name, comptime at: Target) Target {
         const held = at;
         return .{ .where = .open_at, .name = kind, .at = &held };
+    }
+
+    /// Cancel each call of the operation `op` made where the action is sent, in
+    /// its window or, for an app action, in none, as the driver's `cancel`
+    /// does, then go on at `then`. The action is offered only while such a
+    /// call is in flight and not cancelling. The `do` of an action alone, and
+    /// of none of a view an operation asks with.
+    pub fn cancelOf(op: Name, comptime then: Target) Target {
+        const held = then;
+        return .{ .where = .cancel_of, .name = op, .at = &held };
     }
 
     /// A window of `kind` for each params the app core's `opens` gives, in

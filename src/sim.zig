@@ -3075,6 +3075,32 @@ pub fn Simulation(comptime M: type) type {
                     .cancel => |id| sim.mayEnd(id, true),
                     else => {},
                 }
+                switch (input) {
+                    .send => |s| sim.cancelledBy(s.window, s.action, last),
+                    else => {},
+                }
+            }
+
+            /// The action `action`, sent to the window `window` or to the app for null while it
+            /// shows `last`, cancels the calls of an operation (`.cancelOf`) where it is offered:
+            /// each call it cancels may end as the driver's cancel ends one (`mayEnd`).
+            fn cancelledBy(sim: *Simulator, window: ?u64, action: M.Action, last: ?*const Shown) void {
+                if (comptime !has_any_tasks) return;
+                const shown = last orelse return;
+                var op: ?m.Index = null;
+                var of_window: ?u64 = null;
+                if (window) |w| {
+                    const open = shown.window(w) orelse return;
+                    if (!contains(open.actions, action)) return;
+                    const info = findAccepted((open.top() orelse return).view, action) orelse return;
+                    op = info.def.do.cancels();
+                    if (!info.app) of_window = w;
+                } else if (contains(shown.app_actions, action)) op = appAction(action).?.do.cancels();
+                const cancels = op orelse return;
+                for (sim.rt.running(sim.scratch.allocator())) |r| {
+                    if (@backingInt(r.op) == cancels and r.window == of_window and r.cancellable and !r.cancelling)
+                        sim.mayEnd(r.id, true);
+                }
             }
 
             /// After a message that ended a call, whatever ended it: a resolve of its effect, a
@@ -4328,6 +4354,8 @@ pub fn Simulation(comptime M: type) type {
                     const invalid = info.def.valid_form and !(w.form orelse continue).valid;
                     if (!kept_out and verdict == .yes and !invalid and !contains(w.actions, action))
                         try problems.add("{t} is not offered, and no call of its window keeps it out", .{action});
+                    if (nothingToCancel(shown, w.id, info) and contains(w.actions, action))
+                        try problems.add("{t} is offered, and no call is there for it to cancel", .{action});
                     if (comptime !M.has_reasons) continue;
                     const want: ?M.Reason = switch (verdict) {
                         .yes => null,
@@ -4466,9 +4494,11 @@ pub fn Simulation(comptime M: type) type {
             /// out? A call of the window keeps out the window's own and global actions, and one
             /// of the app's slot the app's: a blocking one all but the action that quits and the
             /// one that closes, a detached one, and a blocking one that asks, an action that could
-            /// start another of either or reopen the window.
+            /// start another of either or reopen the window. An action that cancels the calls of an
+            /// operation is kept out where it has nothing to cancel (`nothingToCancel`).
             fn keptOut(shown: *const Shown, window: u64, info: *const m.Accepted) bool {
                 const of: ?u64 = if (info.app) null else window;
+                if (nothingToCancel(shown, window, info)) return true;
                 for (shown.running) |r| {
                     if (r.window != of) continue;
                     // A blocking call that asks keeps out what a detached one does.
@@ -4483,6 +4513,19 @@ pub fn Simulation(comptime M: type) type {
                     }
                 }
                 return false;
+            }
+
+            /// Is `info`, of the top view of the window `window`, an action that cancels the calls
+            /// of an operation (`.cancelOf`) with none to cancel? It cancels those made in its
+            /// window, or in none for one of the app's, that can be cancelled and are not
+            /// cancelling yet.
+            fn nothingToCancel(shown: *const Shown, window: u64, info: *const m.Accepted) bool {
+                const op = info.def.do.cancels() orelse return false;
+                const of: ?u64 = if (info.app) null else window;
+                for (shown.running) |r| {
+                    if (@backingInt(r.op) == op and r.window == of and r.cancellable and !r.cancelling) return false;
+                }
+                return true;
             }
 
             fn reasonName(reason: M.Reason) []const u8 {
