@@ -435,14 +435,26 @@ test "a session plays the shell for an effect, and reports late for a step its c
 
 test "on real threads, a session counts its points, and its history replays to the same" {
     // A session that keeps the invariants returns no history: its points are held to the kinds.
+    // On real threads a seed takes the course the threads give it, and a loaded machine runs the
+    // executors late, while the blocking calls keep the actions out: sessions go on, at least 16
+    // and at most 64, until they reached a point of every kind.
     const fine: Core.Make = .{};
+    const wanted = [_]Kind{ .view, .action, .asked, .result, .ended, .task, .notification, .changed, .otherwise };
     var reached: S.PointSet = .{};
-    for (0..16) |seed| {
+    for (0..64) |seed| {
         if (try S.simulateHostedCounting(gpa, io, &fine, seed, budget, &reached)) |v| return unexpected(v);
+        if (seed < 15) continue;
+        const so_far = countKinds(&reached);
+        if (for (wanted) |kind| {
+            if (so_far[@backingInt(kind)] == 0) break false;
+        } else true) break;
     }
     const by_kind = countKinds(&reached);
-    for ([_]Kind{ .view, .action, .asked, .result, .ended, .task, .notification, .changed, .otherwise }) |kind| {
-        try expect(by_kind[@backingInt(kind)] != 0);
+    for (wanted) |kind| {
+        if (by_kind[@backingInt(kind)] == 0) {
+            std.debug.print("on real threads, no session reached a point of the kind {t}\n", .{kind});
+            return error.TestExpectedPoint;
+        }
     }
     // One that ends at a violation counts nothing after it: the replay of its history counts the same.
     const planted: Core.Make = .{ .planted = true };
