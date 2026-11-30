@@ -36,8 +36,14 @@ pub fn Of(comptime M: type) type {
         /// The one request the last message started.
         pub fn started(rt: anytype) !*const Rt.Request {
             const list = rt.takeStarted();
-            if (list.len != 1) return error.TestExpectedOneEffect;
-            return list[0];
+            if (list.len == 1) return list[0];
+            std.debug.print("expected one request started, got {d}\n", .{list.len});
+            for (list) |r| if (r.waitsFor()) |effect| {
+                std.debug.print("  {t}, waiting for {t}\n", .{ r.call.op, effect });
+            } else {
+                std.debug.print("  {t}, not begun\n", .{r.call.op});
+            };
+            return error.TestExpectedOneEffect;
         }
 
         /// The one request the last message started, of a call of `op`.
