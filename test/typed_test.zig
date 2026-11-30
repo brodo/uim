@@ -1270,7 +1270,7 @@ test "a session through the C header: structs in, structs out" {
     var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "first", .has_limit = 1, .limit = 7 };
-    const core = h.t_create(&setup).?;
+    const core = h.t_create(&setup, null).?;
     defer h.t_destroy(core);
     // The settings reach the project.
     try expectEqualStrings("first", created_with.?.label);
@@ -1573,7 +1573,7 @@ test "a shell runs the sources without a route: it hears of each run and posts f
     var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "runs", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup).?;
+    const core = h.t_create(&setup, null).?;
     defer h.t_destroy(core);
     _ = h.t_start(core, Log.onEvent, Log.onEffect, null, Log.onRun, &log);
     // The runs are turned on with the first view, each with its request as its struct.
@@ -1613,7 +1613,7 @@ test "a shell that destroys the core without a quit hears on_run with on 0 for e
     var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "runs", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup).?;
+    const core = h.t_create(&setup, null).?;
     _ = h.t_start(core, Log.onEvent, Log.onEffect, null, Log.onRun, &log);
     try expectEqualStrings("run Watch on 1 path=a", try log.next());
     try expectEqualStrings("run Tick on 2 every=60000", try log.next());
@@ -1630,7 +1630,7 @@ test "a shell reports the progress of its effect through the C header, as an exe
     var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "progress", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup).?;
+    const core = h.t_create(&setup, null).?;
     defer h.t_destroy(core);
     _ = h.t_start(core, Log.onEvent, Log.onEffect, null, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
@@ -1717,7 +1717,7 @@ test "a shell is told through the C header to stop its effect at a cancel and at
     var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "stops", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup).?;
+    const core = h.t_create(&setup, null).?;
     _ = h.t_start(core, Log.onEvent, Log.onEffect, Log.onEffectStop, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
 
@@ -1756,7 +1756,7 @@ test "a view model, the items of a list, a notification and the fields of a form
     var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "second", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup).?;
+    const core = h.t_create(&setup, null).?;
     defer h.t_destroy(core);
     _ = h.t_start(core, Log.onEvent, Log.onEffect, null, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
@@ -1847,7 +1847,7 @@ test "a tagged union through the C header: a field, the items of a list and a wh
     var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "unions", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup).?;
+    const core = h.t_create(&setup, null).?;
     defer h.t_destroy(core);
     _ = h.t_start(core, Log.onEvent, Log.onEffect, null, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
@@ -1972,7 +1972,7 @@ test "a shell effect fails as Internal when the shell passed no effect callback"
     var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "no effects", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup).?;
+    const core = h.t_create(&setup, null).?;
     defer h.t_destroy(core);
     _ = h.t_start(core, Log.onEvent, null, null, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
@@ -2016,7 +2016,7 @@ test "a session through the C header is recorded a line at a time, with the sett
     var appended: Appended = .{ .gpa = gpa, .io = std.testing.io };
     defer appended.text.deinit(gpa);
     const setup: h.t_settings = .{ .label = "recorded \"here\"", .has_limit = 1, .limit = 9 };
-    const core = h.t_create(&setup).?;
+    const core = h.t_create(&setup, null).?;
     h.t_record(core, Appended.onLine, &appended);
     _ = h.t_start(core, Log.onEvent, Log.onEffect, null, null, &log);
     try expectEqualStrings("shown Home revision=1 blocking=- params=NULL model=null", try log.next());
@@ -2058,10 +2058,30 @@ test "a session through the C header is recorded a line at a time, with the sett
     try expect(std.math.isNan(last.input.send.payload.Pick.ratio.?));
 }
 
-test "a core is not created without its settings, or with settings it can't read" {
-    try expectEqual(null, h.t_create(null));
+test "a core is not created without its settings, or with settings it can't read, and says why" {
+    // A shell that asks no reason passes NULL.
+    try expectEqual(null, h.t_create(null, null));
+    var why: h.t_create_failure = undefined;
+    try expectEqual(null, h.t_create(null, &why));
+    try expect(why.kind == h.T_CREATE_FAILURE_SETTINGS);
+    try expect(std.mem.indexOf(u8, std.mem.sliceTo(&why.text, 0), "NULL") != null);
+
     const unreadable: h.t_settings = .{ .label = null, .has_limit = 0, .limit = 0 };
-    try expectEqual(null, h.t_create(&unreadable));
+    try expectEqual(null, h.t_create(&unreadable, null));
+    why = .{ .kind = h.T_CREATE_FAILURE_MEMORY, .text = @splat('x') };
+    try expectEqual(null, h.t_create(&unreadable, &why));
+    try expect(why.kind == h.T_CREATE_FAILURE_SETTINGS);
+    // The sentence names the field, and ends with a zero.
+    const said = std.mem.sliceTo(&why.text, 0);
+    try expect(said.len < why.text.len);
+    try expect(std.mem.indexOf(u8, said, "label") != null);
+
+    // A core that is made leaves `why` as it was.
+    why = .{ .kind = h.T_CREATE_FAILURE_ROUTES, .text = @splat('x') };
+    const setup: h.t_settings = .{ .label = "made", .has_limit = 0, .limit = 0 };
+    h.t_destroy(h.t_create(&setup, &why).?);
+    try expect(why.kind == h.T_CREATE_FAILURE_ROUTES);
+    try expectEqual('x', why.text[0]);
 }
 
 test "a message before start is dropped where it is sent, and nothing arrives for it" {
@@ -2069,7 +2089,7 @@ test "a message before start is dropped where it is sent, and nothing arrives fo
     var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
     const setup: h.t_settings = .{ .label = "early", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup).?;
+    const core = h.t_create(&setup, null).?;
     // Every message function but destroy returns 0 at once before start, and queues nothing.
     const early = [_]u64{
         h.t_send_open(core, main, 1, &h.t_Path{ .path = "early" }),
@@ -2100,7 +2120,7 @@ test "a message before start is dropped where it is sent, and nothing arrives fo
 test "an event the shell keeps outlives the core, until the shell releases it" {
     var keeper: Keeper = .{ .io = std.testing.io };
     const setup: h.t_settings = .{ .label = "kept", .has_limit = 0, .limit = 0 };
-    const core = h.t_create(&setup).?;
+    const core = h.t_create(&setup, null).?;
     _ = h.t_start(core, Keeper.onEvent, null, null, null, &keeper);
     try keeper.got.waitTimeout(keeper.io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } });
     h.t_destroy(core);

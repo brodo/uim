@@ -1697,6 +1697,12 @@ and is handed no environment: what a project uses of the shell's environment is 
 settings, which the shell fills, and the project's `create` gets the settings. The core's `Io`
 holds no environment on any platform, so a child process started through it gets only the
 `environ_map` the project passes, and a project names its program by a path.
+Where `app_create` makes no core it returns `NULL` and writes why to an `app_create_failure` of
+the shell's, where the shell passes one: a kind, which the shell words for a person as the
+platform shows an app that can't start, and a sentence for its log. The Zig API answers with its
+errors: `Host.create` and the project's `create` keep theirs, and the C `create` makes each a
+kind: an unreadable setting with what the reader says of it, no memory, no thread, the project's
+error by its name, and the effect or source that `Options.twice` names.
 Every message function, `app_start` among them, returns the number of its message (§6.2), a
 `uint64_t`. Until `app_start` every message function returns 0, a number no message gets, at
 once and queues nothing: a message sent before it is dropped, and no event answers it. A message
@@ -1883,10 +1889,22 @@ typedef void (*app_run_fn)(void *ctx, const app_run *run);
 // zero byte after them. The core's, for the call.
 typedef void (*app_line_fn)(void *ctx, const char *line, size_t len);
 
+// Why app_create made no core, in the shell's memory, which holds nothing to release: the
+// settings are NULL or can't be read, there was no memory, the core's thread could not be
+// started, the project's create failed, or the project routes an effect or a source twice.
+typedef enum app_create_failure_kind {
+    APP_CREATE_FAILURE_SETTINGS = 0, APP_CREATE_FAILURE_MEMORY = 1, APP_CREATE_FAILURE_THREADS = 2,
+    APP_CREATE_FAILURE_PROJECT = 3, APP_CREATE_FAILURE_ROUTES = 4
+} app_create_failure_kind;
+typedef struct app_create_failure {
+    app_create_failure_kind kind;  // what a shell words for a person
+    char text[256];                // a sentence for a log, ending with a zero, cut where a character begins
+} app_create_failure;
+
 // `settings` is the struct of the machine's settings type, app_settings whatever it is called
 // in Zig, or `const void *` and NULL for a machine without one; the core copies it. NULL if it
-// fails, or the settings are NULL or can't be read.
-app_core *app_create(const app_settings *settings);
+// fails, or the settings are NULL or can't be read: then `why`, where it is not NULL, says why.
+app_core *app_create(const app_settings *settings, app_create_failure *why);
 // Handles the messages queued so far, then tells the shell to stop each effect of its own whose
 // outcome it has not handled, through on_effect_stop, and turns off every run of the shell's that
 // is on, through on_run, both on the core thread; stops every thread and frees the core. No

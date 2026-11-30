@@ -211,15 +211,17 @@ pub fn writeDocumented(comptime M: type, prefix: []const u8, docs: ?*const Docs,
 
     if (comptime pointer(S, d.settings)) |P| try h.fixed(
         "/* Creates a core and its threads with `settings`. NULL if that fails, or\n" ++
-            " * if the settings are NULL or can't be read. Nothing happens until\n" ++
+            " * if the settings are NULL or can't be read: then `why`, where it is not\n" ++
+            " * NULL, says why, and is not written otherwise. Nothing happens until\n" ++
             " * $p_start. The core reads nothing of the process it runs in: what it\n" ++
             " * uses of the shell's environment is a field of the settings.\n */\n" ++
-            "$p_core *$p_create(const " ++ P ++ " *settings);\n\n",
+            "$p_core *$p_create(const " ++ P ++ " *settings, $p_create_failure *why);\n\n",
     ) else try h.fixed(
         "/* Creates a core and its threads; `settings` is NULL: the machine names\n" ++
-            " * none. NULL if that fails. Nothing happens until $p_start. The core\n" ++
-            " * reads nothing of the process it runs in.\n */\n" ++
-            "$p_core *$p_create(const void *settings);\n\n",
+            " * none. NULL if that fails: then `why`, where it is not NULL, says why,\n" ++
+            " * and is not written otherwise. Nothing happens until $p_start. The\n" ++
+            " * core reads nothing of the process it runs in.\n */\n" ++
+            "$p_core *$p_create(const void *settings, $p_create_failure *why);\n\n",
     );
     try h.fixed(fixed_functions);
     try typedFunctions(M, h);
@@ -1283,6 +1285,31 @@ fn isFieldName(name: []const u8) bool {
 const fixed_types =
     \\typedef struct $p_core $p_core;
     \\
+    \\/* Why $p_create made no core: the settings are NULL where the machine has
+    \\ * some, or can't be read; there was no memory; the core's thread could not
+    \\ * be started; the project's create failed; or the project routes an effect
+    \\ * or a source twice. A shell words each kind for a person, as the platform
+    \\ * shows an app that can't start. */
+    \\typedef enum $p_create_failure_kind {
+    \\    $P_CREATE_FAILURE_SETTINGS = 0,
+    \\    $P_CREATE_FAILURE_MEMORY = 1,
+    \\    $P_CREATE_FAILURE_THREADS = 2,
+    \\    $P_CREATE_FAILURE_PROJECT = 3,
+    \\    $P_CREATE_FAILURE_ROUTES = 4
+    \\} $p_create_failure_kind;
+    \\
+    \\/* Why $p_create made no core, in the shell's memory, written only where
+    \\ * $p_create returns NULL: there is nothing to release. `text` is a sentence
+    \\ * for a log, UTF-8 and ending with a zero byte, cut where a character
+    \\ * begins when it is longer: the field the settings can't be read at, the
+    \\ * name of the error the project's create failed with, or what is routed
+    \\ * twice. A shell writes it to its log, and shows it where it does not know
+    \\ * the kind. */
+    \\typedef struct $p_create_failure {
+    \\    $p_create_failure_kind kind;
+    \\    char text[256];
+    \\} $p_create_failure;
+    \\
     \\typedef enum $p_event_type {
     \\    $P_EVENT_SHOWN = 1, $P_EVENT_REJECTED = 2, $P_EVENT_FINISHED = 3, $P_EVENT_FAILED = 4
     \\} $p_event_type;
@@ -1727,7 +1754,7 @@ const fixed_names = [_][]const u8{
     "run",                  "run_fn",     "open_view",      "blocking",        "top",        "find_view",   "withheld",
     "sender",               "answers",    "effect_stop_fn", "window",          "window_id",  "find_window", "quit",
     "rejected_reason_name",
-} ++ abi.function_names;
+} ++ [_][]const u8{ "create_failure", "create_failure_kind" } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{
     "EVENT_SHOWN",           "EVENT_REJECTED",  "EVENT_FINISHED",  "EVENT_FAILED",       "KIND_MAIN",
@@ -1737,7 +1764,24 @@ const fixed_constants = [_][]const u8{
     "MESSAGE_PROGRESS",      "MESSAGE_RESOLVE", "MESSAGE_CANCEL",  "MESSAGE_START_TASK", "MESSAGE_POST",
     "MESSAGE_POST_TASK",     "MESSAGE_END_RUN", "SENDER_SHELL",    "SENDER_EXECUTOR",    "SENDER_RUNNER",
     "UIM_H",                 "ZERO",            "QUIT_NONE",       "QUIT_DECIDING",      "QUIT_WAITING",
-} ++ rejected_constants;
+} ++ rejected_constants ++ create_failure_constants;
+
+/// `CREATE_FAILURE_<KIND>` for every kind of `abi.CreateFailureKind`.
+const create_failure_constants = blk: {
+    const kinds = @typeInfo(abi.CreateFailureKind).@"enum".field_names;
+    var out: [kinds.len][]const u8 = undefined;
+    for (&out, kinds) |*name, kind| name.* = "CREATE_FAILURE_" ++ upperOf(kind);
+    break :blk out;
+};
+
+test "the header has a constant for every kind of a core not made, and the text's length" {
+    inline for (create_failure_constants, 0..) |name, value| {
+        const line = std.fmt.comptimePrint("    $P_{s} = {d}", .{ name, value });
+        try std.testing.expect(std.mem.indexOf(u8, fixed_types, line) != null);
+    }
+    const text = std.fmt.comptimePrint("    char text[{d}];", .{abi.create_failure_text_len});
+    try std.testing.expect(std.mem.indexOf(u8, fixed_types, text) != null);
+}
 
 /// `REJECTED_<REASON>` for every reason a message is refused with.
 const rejected_constants = blk: {

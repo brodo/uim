@@ -47,9 +47,15 @@ with the same steps ([getting-started.md](getting-started.md), section 4).
   uses. The core reads nothing of the process it runs in, no environment and no current folder,
   so whatever it needs of them is a field of the settings
   ([ui-machine-format.md](ui-machine-format.md), section 1; architecture.md, section 6.5).
-- [ ] **Create**, `app_create(&settings)`: the core copies the settings, and returns `NULL` where
-  they can't be read or the project's `create` fails. Show that as the platform shows an app that
-  can't start.
+- [ ] **Create**, `app_create(&settings, &why)`: the core copies the settings, and returns `NULL`
+  where it makes no core. `why` is an `app_create_failure` of the shell's, or `NULL` for a shell
+  that asks no reason, and is written only where `NULL` is returned: its `kind`,
+  `APP_CREATE_FAILURE_SETTINGS` where the settings are `NULL` or can't be read, `_MEMORY`,
+  `_THREADS` where the core's thread could not be started, `_PROJECT` where the project's `create`
+  failed and `_ROUTES` where the project routes an effect or a source twice; and its `text`, a
+  sentence for a log that names the field, the project's error or what is routed twice. Show it as
+  the platform shows an app that can't start, with a sentence of the app's for each kind and the
+  `text` for a kind the shell doesn't know, and write the `text` to the platform's log.
 - [ ] **Record**, where the log is kept (section 14), `app_record(core, on_line, ctx)`, before
   the start.
 - [ ] **Start**, `app_start(core, on_event, on_effect, on_effect_stop, on_run, ctx)`: the

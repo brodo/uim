@@ -1728,7 +1728,7 @@ test "the host, the C ABI and the simulator run a machine with nothing but views
     const C = uim.abi.Abi(BareProject);
     inline for (uim.abi.function_names) |name| _ = &@field(C, name);
     var seen: Seen = .{ .io = std.testing.io };
-    const core = C.create(null).?;
+    const core = C.create(null, null).?;
     try std.testing.expectEqual(1, C.start(core, Seen.onEvent, null, null, null, &seen));
     const main = uim.runtime.main_window;
     _ = C.send(core, main, 1, @backingInt(rt_bare.Action.open), null);

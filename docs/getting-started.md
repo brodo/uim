@@ -805,17 +805,23 @@ project"); the example's build does the same with the library's own `headerOf`, 
 otherwise than the shell in Zig is four things.
 
 **It creates the core with settings, then starts it with the callbacks**, whose context can be the
-object that owns the core. Every message function returns the number of its message, as the
-host's do. The C ABI has no driver, so this shell waits on its own: `wait_for` waits, under a lock
-of the shell's, for the event that answers that number in `event->answers`, and for the calls in
-flight to end:
+object that owns the core. Where it makes no core, `shelf_create` returns `NULL` and says why in
+the `shelf_create_failure` the shell passes: a kind the shell words, and a sentence for a log.
+Every message function returns the number of its message, as the host's do. The C ABI has no
+driver, so this shell waits on its own: `wait_for` waits, under a lock of the shell's, for the
+event that answers that number in `event->answers`, and for the calls in flight to end:
 
 <!-- shelf: shell.c c-start -->
 ```c
     settings.folder = argv[1];
-    core = shelf_create(&settings);
+    core = shelf_create(&settings, &why);
     if (core == NULL) {
-        fprintf(stderr, "The folder %s can't be opened.\n", argv[1]);
+        /* The kind is what a person is told; the text, for a log, says more. */
+        if (why.kind == SHELF_CREATE_FAILURE_PROJECT) {
+            fprintf(stderr, "The folder %s can't be opened (%s).\n", argv[1], why.text);
+        } else {
+            fprintf(stderr, "The shelf can't start: %s\n", why.text);
+        }
         return 1;
     }
     /* No effect, stop or run of the shell's: the core runs every effect itself. */

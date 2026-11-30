@@ -48,6 +48,10 @@
 //!   or a source without one is the shell's
 //! - optionally `allocator() Allocator`; the default is `std.heap.smp_allocator`
 //!
+//! `create(settings, why)` returns null where it makes no core, and then
+//! writes why to `why`, where it is not null: a `CreateFailure`, whose kind a
+//! shell words for a person and whose text goes to its log.
+//!
 //! The callbacks come with `start`, after `create`, so their context can be
 //! the object that owns the core. A message function, `start` among them,
 //! returns the number the host gave its message, and every event names in
@@ -75,7 +79,8 @@
 //! of the core. `destroy` frees none of them. A line `on_line` is passed is
 //! the core's, and lasts for the call. What a function is passed, and
 //! everything that points to, is copied before the function returns. When
-//! memory runs out, the core aborts.
+//! memory runs out, `create` makes no core and says so in its `why`, a
+//! struct of the shell's; after it the core aborts.
 //!
 //! Layout: the structs are `extern`, so they are laid out as a C compiler
 //! lays out the same fields in the same order. A string is UTF-8 and ends
@@ -148,6 +153,22 @@ pub const Mode = enum(u32) { blocking = 0, detached = 1, concurrent = 2 };
 
 /// Which part of a quit the app is in: none, deciding, or waiting for the calls that run.
 pub const Quit = rt_mod.Quit;
+
+/// Why `create` made no core, which a shell words for a person: the settings are NULL where the
+/// machine has some, or can't be read; there was no memory; the core's thread could not be
+/// started; the project's `create` failed; or the project routes an effect or a source twice.
+pub const CreateFailureKind = enum(u32) { settings = 0, memory = 1, threads = 2, project = 3, routes = 4 };
+
+/// Why `create` made no core, in the shell's memory: `kind`, and `text`, a sentence for a log in
+/// UTF-8 that ends with a zero byte, cut where a character begins when it is longer. A shell that
+/// does not know the kind shows the text.
+pub const CreateFailure = extern struct {
+    kind: CreateFailureKind,
+    text: [create_failure_text_len]u8,
+};
+
+/// The bytes of `CreateFailure.text`, its zero among them.
+pub const create_failure_text_len = 256;
 
 /// An event. `type` says which of the pointers is set; the others are null,
 /// and `finished` sets none. `answers` is the message it answers.
@@ -720,6 +741,48 @@ fn text(a: Allocator, s: []const u8) Allocator.Error![*:0]const u8 {
     return (try a.dupeSentinel(u8, s, 0)).ptr;
 }
 
+const no_memory = "the core ran out of memory";
+
+/// Writes `kind` and the sentence `parts` make to `why`, and refuses the core.
+fn unmade(why: *CreateFailure, kind: CreateFailureKind, parts: []const []const u8) error{NoCore} {
+    why.kind = kind;
+    const room = why.text[0 .. why.text.len - 1];
+    var len: usize = 0;
+    for (parts) |part| {
+        const take = @min(part.len, room.len - len);
+        @memcpy(room[len..][0..take], part[0..take]);
+        len += take;
+    }
+    len = whole(room[0..len]);
+    why.text[len] = 0;
+    return error.NoCore;
+}
+
+/// How much of `bytes` ends where a character ends: all of it, unless its last character was
+/// cut.
+fn whole(bytes: []const u8) usize {
+    var start = bytes.len;
+    while (start > 0 and bytes.len - start < 4) {
+        start -= 1;
+        if (bytes[start] & 0b1100_0000 != 0b1000_0000) break;
+    }
+    if (start == bytes.len) return start;
+    const len = std.unicode.utf8ByteSequenceLength(bytes[start]) catch return bytes.len;
+    return if (start + len > bytes.len) start else bytes.len;
+}
+
+test "the sentence of a core not made is cut where a character begins" {
+    var why: CreateFailure = undefined;
+    // 254 bytes, then a character of two that does not fit before the zero.
+    const as: [254]u8 = @splat('a');
+    try std.testing.expectEqual(error.NoCore, unmade(&why, .project, &.{ &as, "\u{e9}", " and more" }));
+    try std.testing.expectEqual(.project, why.kind);
+    try std.testing.expectEqualStrings(&as, std.mem.sliceTo(&why.text, 0));
+    // One that fits is kept whole, with the character it ends with.
+    _ = unmade(&why, .routes, &.{ "the effect ", "\u{e9}t\u{e9}", " is routed twice" }) catch {};
+    try std.testing.expectEqualStrings("the effect \u{e9}t\u{e9} is routed twice", std.mem.sliceTo(&why.text, 0));
+}
+
 /// The functions of the ABI for `Project`, in the C calling convention.
 pub fn Abi(comptime Project: type) type {
     return struct {
@@ -769,20 +832,27 @@ pub fn Abi(comptime Project: type) type {
 
         /// Creates a core and its threads with `settings`, a pointer to the
         /// C struct of the machine's `Settings`, NULL for a machine without
-        /// settings. Null if that fails, or the settings can't be read.
+        /// settings. Null if that fails, or the settings can't be read: then
+        /// `why`, where it is not null, says why, and is not written otherwise.
         /// Nothing happens until `start`.
-        pub fn create(settings: Shaped) callconv(.c) ?*Core {
-            return tryCreate(settings) catch null;
+        pub fn create(settings: Shaped, why: ?*CreateFailure) callconv(.c) ?*Core {
+            var unasked: CreateFailure = undefined;
+            return tryCreate(settings, why orelse &unasked) catch null;
         }
 
-        fn tryCreate(settings: Shaped) !*Core {
+        /// The core, or `error.NoCore` with `why` written.
+        fn tryCreate(settings: Shaped, why: *CreateFailure) error{NoCore}!*Core {
             const gpa = if (@hasDecl(Project, "allocator")) Project.allocator() else std.heap.smp_allocator;
             var arena: ArenaAllocator = .init(gpa);
             defer arena.deinit();
-            var why: []const u8 = "";
-            const read = try cabi.readValue(M.Settings, arena.allocator(), settings, &why);
+            var unread: []const u8 = "";
+            const read = cabi.readValue(M.Settings, arena.allocator(), settings, &unread) catch |err|
+                return switch (err) {
+                    error.Invalid => unmade(why, .settings, &.{unread}),
+                    error.OutOfMemory => unmade(why, .memory, &.{no_memory}),
+                };
 
-            const core = try gpa.create(Core);
+            const core = gpa.create(Core) catch return unmade(why, .memory, &.{no_memory});
             errdefer gpa.destroy(core);
             core.* = .{
                 .gpa = gpa,
@@ -798,11 +868,17 @@ pub fn Abi(comptime Project: type) type {
             core.threaded = .init(gpa, .{});
             errdefer core.threaded.deinit();
             const io = core.threaded.io();
-            core.project = try Project.create(gpa, io, read);
+            core.project = Project.create(gpa, io, read) catch |err| {
+                const any: anyerror = err;
+                return if (any == error.OutOfMemory)
+                    unmade(why, .memory, &.{no_memory})
+                else
+                    unmade(why, .project, &.{@errorName(err)});
+            };
             errdefer core.project.destroy();
             core.runtime = Rt.create(gpa, core.project.app());
             errdefer core.runtime.destroy();
-            core.host = try H.create(gpa, io, core.runtime, .{
+            const options: H.Options = .{
                 .routes = if (@hasDecl(Project, "routes")) core.project.routes() else &.{},
                 .sources = if (@hasDecl(Project, "sourceRoutes")) core.project.sourceRoutes() else &.{},
                 .ctx = core,
@@ -810,7 +886,15 @@ pub fn Abi(comptime Project: type) type {
                 .onEffect = onEffect,
                 .onEffectStop = onEffectStop,
                 .onRun = onRun,
-            });
+            };
+            core.host = H.create(gpa, io, core.runtime, options) catch |err| return switch (err) {
+                error.OutOfMemory => unmade(why, .memory, &.{no_memory}),
+                error.ConcurrencyUnavailable => unmade(why, .threads, &.{"the core's thread could not be started"}),
+                error.EffectRoutedTwice, error.SourceRoutedTwice => switch (options.twice().?) {
+                    .effect => |e| unmade(why, .routes, &.{ "the effect ", @tagName(e), " is routed twice" }),
+                    .source => |s| unmade(why, .routes, &.{ "the source ", @tagName(s), " is routed twice" }),
+                },
+            };
             return core;
         }
 

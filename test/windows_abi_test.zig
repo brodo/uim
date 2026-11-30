@@ -246,7 +246,7 @@ test "the C header reads every window of an event, and a message names its windo
     const gpa = std.testing.allocator;
     var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
-    const core = h.w_create(null).?;
+    const core = h.w_create(null, null).?;
     defer h.w_destroy(core);
     _ = h.w_start(core, Log.onEvent, Log.onEffect, null, null, &log);
 
@@ -331,7 +331,7 @@ test "the C header reads the model of the app's error, which no window shows" {
     const gpa = std.testing.allocator;
     var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
-    const core = h.w_create(null).?;
+    const core = h.w_create(null, null).?;
     defer h.w_destroy(core);
     _ = h.w_start(core, Log.onEvent, Log.onEffect, null, null, &log);
     _ = try log.next("shown app+");
@@ -360,7 +360,7 @@ test "an edit the C ABI can't read counts in the form of its window, and not in 
     const gpa = std.testing.allocator;
     var log: Log = .init(gpa, std.testing.io);
     defer log.deinit();
-    const core = h.w_create(null).?;
+    const core = h.w_create(null, null).?;
     defer h.w_destroy(core);
     _ = h.w_start(core, Log.onEvent, Log.onEffect, null, null, &log);
     _ = try log.next("shown app+");

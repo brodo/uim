@@ -47,7 +47,7 @@ static void on_effect(void *ctx, const w_effect *effect) {
 
 extern "C" int windows_shell_main(void);
 int windows_shell_main(void) {
-    w_core *core = w_create(nullptr);
+    w_core *core = w_create(nullptr, nullptr);
     const w_DocRef doc = {W_Doc_a};
     w_start(core, on_event, on_effect, nullptr, nullptr, core);
     w_send_new(core, 0, 0, &doc);

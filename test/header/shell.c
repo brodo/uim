@@ -171,13 +171,16 @@ static void on_run(void *ctx, const t_run *run) {
 int shell_main(void);
 int shell_main(void) {
     t_settings setup = {"core", 1, 3};
-    t_core *core = t_create(&setup);
+    t_create_failure why;
+    t_core *core = t_create(&setup, &why);
     t_Path path = {"a"};
     int64_t count = 3;
     t_Shape drawn = {0};
     t_range *range;
     /* The id of the window an event listed, which a message to it names. */
     t_window_id window = 1;
+    /* A core not made says why: a kind to word, and a sentence for a log. */
+    if (core == NULL) return why.kind == T_CREATE_FAILURE_SETTINGS && why.text[0] != '\0' ? 2 : 1;
     /* Recording is turned on before the session starts. */
     t_record(core, on_line, NULL);
     /* The callbacks come after the core, so their context can be the core. */

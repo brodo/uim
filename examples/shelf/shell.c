@@ -125,6 +125,7 @@ static void wait_for(screen *s, uint64_t number) {
 
 int main(int argc, char **argv) {
     shelf_settings settings;
+    shelf_create_failure why;
     shelf_core *core;
     screen s;
     char line[1024];
@@ -138,9 +139,14 @@ int main(int argc, char **argv) {
     pthread_cond_init(&s.changed, NULL);
     /* doc:begin c-start */
     settings.folder = argv[1];
-    core = shelf_create(&settings);
+    core = shelf_create(&settings, &why);
     if (core == NULL) {
-        fprintf(stderr, "The folder %s can't be opened.\n", argv[1]);
+        /* The kind is what a person is told; the text, for a log, says more. */
+        if (why.kind == SHELF_CREATE_FAILURE_PROJECT) {
+            fprintf(stderr, "The folder %s can't be opened (%s).\n", argv[1], why.text);
+        } else {
+            fprintf(stderr, "The shelf can't start: %s\n", why.text);
+        }
         return 1;
     }
     /* No effect, stop or run of the shell's: the core runs every effect itself. */

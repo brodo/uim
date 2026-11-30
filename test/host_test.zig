@@ -1913,7 +1913,7 @@ test "the C ABI: a session through the exported functions" {
     const gpa = std.testing.allocator;
     var recorder: Recorder = .init(gpa, std.testing.io);
     defer recorder.deinit();
-    const core = C.create(null).?;
+    const core = C.create(null, null).?;
     defer C.destroy(core);
 
     // Before the start a message is dropped where it is sent: its number is 0, which no message gets.
@@ -2042,7 +2042,7 @@ test "the C ABI: a shell reports the progress of its effect, which reaches the a
     const gpa = std.testing.allocator;
     var recorder: Recorder = .init(gpa, std.testing.io);
     defer recorder.deinit();
-    const core = C.create(null).?;
+    const core = C.create(null, null).?;
     defer C.destroy(core);
     _ = C.start(core, cEvent, cEffect, null, null, &recorder);
     _ = try recorder.next("shown");
@@ -2133,7 +2133,7 @@ test "the C ABI: a session it records, read back and replayed on a fresh runtime
     defer r.deinit();
     var lines: Lines = .{ .gpa = gpa, .io = std.testing.io };
     defer lines.deinit();
-    const core = C.create(null).?;
+    const core = C.create(null, null).?;
     defer C.destroy(core);
     C.record(core, Lines.onLine, &lines);
     _ = C.start(core, cEvent, cEffect, null, null, &r);
@@ -2211,7 +2211,7 @@ test "the C ABI: recording is turned on before the session starts, or not at all
     defer seen.deinit();
     var lines: Lines = .{ .gpa = std.testing.allocator, .io = std.testing.io };
     defer lines.deinit();
-    const core = C.create(null).?;
+    const core = C.create(null, null).?;
     _ = C.start(core, cEvent, cEffect, null, null, &seen);
     C.record(core, Lines.onLine, &lines);
     _ = try seen.next("shown");
@@ -2221,6 +2221,84 @@ test "the C ABI: recording is turned on before the session starts, or not at all
 
 test "the C ABI: destroying a null core does nothing" {
     C.destroy(null);
+}
+
+/// A project that makes no core as `how` says: its `create` fails, it routes an effect or a
+/// source twice, or its allocator has no memory.
+fn Unmade(comptime how: enum { project, effect_twice, source_twice, memory }) type {
+    return struct {
+        inner: *Project,
+        effects: [2]Host.Route,
+        sources: [2]Host.SourceRoute,
+
+        const Self = @This();
+        pub const machine = g;
+
+        pub fn allocator() Allocator {
+            return if (how == .memory) std.testing.failing_allocator else std.testing.allocator;
+        }
+
+        pub fn create(gpa: Allocator, io: Io, _: void) !*Self {
+            if (how == .project) return error.NoShelf;
+            const self = try gpa.create(Self);
+            errdefer gpa.destroy(self);
+            const inner = try Project.create(gpa, io, {});
+            self.* = .{
+                .inner = inner,
+                .effects = inner.table ++ inner.table,
+                .sources = @splat(Host.sourceRoute(.Pulse, uim.host.every)),
+            };
+            return self;
+        }
+
+        pub fn destroy(self: *Self) void {
+            const gpa = self.inner.arena.child_allocator;
+            self.inner.destroy();
+            gpa.destroy(self);
+        }
+
+        pub fn app(self: *Self) Rt.App {
+            return self.inner.app();
+        }
+
+        pub fn routes(self: *Self) []const Host.Route {
+            return if (how == .effect_twice) &self.effects else self.inner.routes();
+        }
+
+        pub fn sourceRoutes(self: *Self) []const Host.SourceRoute {
+            return if (how == .source_twice) &self.sources else self.sources[0..1];
+        }
+    };
+}
+
+/// The kind and the sentence `create` gives for `P`, with a `why` it fills.
+fn unmade(comptime P: type) !struct { abi.CreateFailureKind, []const u8 } {
+    const U = abi.Abi(P);
+    // A shell that asks no reason gets none, and no core.
+    try expectEqual(null, U.create(null, null));
+    const S = struct {
+        var why: abi.CreateFailure = undefined;
+    };
+    try expectEqual(null, U.create(null, &S.why));
+    return .{ S.why.kind, std.mem.sliceTo(&S.why.text, 0) };
+}
+
+test "the C ABI: a core not made says why: its project failed, or routes twice, or there was no memory" {
+    const project = try unmade(Unmade(.project));
+    try expectEqual(.project, project[0]);
+    try expectEqualStrings("NoShelf", project[1]);
+
+    const effect = try unmade(Unmade(.effect_twice));
+    try expectEqual(.routes, effect[0]);
+    try expectEqualStrings("the effect Save is routed twice", effect[1]);
+
+    const source = try unmade(Unmade(.source_twice));
+    try expectEqual(.routes, source[0]);
+    try expectEqualStrings("the source Pulse is routed twice", source[1]);
+
+    const memory = try unmade(Unmade(.memory));
+    try expectEqual(.memory, memory[0]);
+    try expectEqualStrings("the core ran out of memory", memory[1]);
 }
 
 // ---- the events of the C ABI ----
@@ -2240,6 +2318,14 @@ test "the event structs are laid out as C lays them out" {
     });
     try expectEqual(.{ 0, 1, 2 }, .{
         @backingInt(abi.Mode.blocking), @backingInt(abi.Mode.detached), @backingInt(abi.Mode.concurrent),
+    });
+    try expectEqual(.{ 4, 0, 1, 2, 3, 4 }, .{
+        @sizeOf(abi.CreateFailureKind),             @backingInt(abi.CreateFailureKind.settings),
+        @backingInt(abi.CreateFailureKind.memory),  @backingInt(abi.CreateFailureKind.threads),
+        @backingInt(abi.CreateFailureKind.project), @backingInt(abi.CreateFailureKind.routes),
+    });
+    try expectEqual(.{ 0, 4, 260 }, .{
+        @offsetOf(abi.CreateFailure, "kind"), @offsetOf(abi.CreateFailure, "text"), @sizeOf(abi.CreateFailure),
     });
     try expectEqual(.{ 4, 0, 1, 2 }, .{
         @sizeOf(abi.Sender),              @backingInt(abi.Sender.shell),
