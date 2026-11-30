@@ -1,4 +1,4 @@
-//! The spike of the proposal "a refused message is held to what is shown": what a session through
+//! The spike of a refused message held to what is shown: what a session through
 //! a host would hold of every message the runtime refuses, a report late for a step its call has
 //! left among them, which the host hands the shell no event of. The session reads the picture as
 //! the runtime holds it where the runtime tells its recorder what the message led to, and holds
