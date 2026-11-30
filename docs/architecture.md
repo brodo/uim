@@ -2042,7 +2042,8 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
   payload of an action, the payload of an effect (the effect's `request`), the subject of its
   call, its result and the data of its latest progress report, the data of an error whose name
   the machine's `error_data` declares, the data of a notification, the request of a run of a
-  source and the settings `app_create` takes. The request of an operation stays
+  source, the model of the app's error and the settings `app_create` takes. The request of an
+  operation stays
   in the core. In the structs of the ABI each is a `const void *`:
   - a struct, if the type is a struct with fields
   - a `uint32_t`, the index of the case, if the type is an enum

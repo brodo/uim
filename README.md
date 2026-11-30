@@ -139,8 +139,9 @@ The API of each part is described at the top of its file and on its declarations
   the two
 - `src/header.zig`, `src/gen_main.zig`: `uim-gen`, which writes the C header of a machine's ABI,
   with its typed inline functions, which find a window of a shown event by its id and the call
-  it waits for, read the params of a window, and a view model of a window by its view or its
-  type wherever the view is in the stack, or of one open view, its texts as string constants, each word of each case
+  it waits for, read the params of a window, the model of the app's error, and a view model of
+  a window by its view or its type wherever the view is in the stack, or of one open view, its
+  texts as string constants, each word of each case
   of an enum or a union, its `text` and every other function of the type that takes the case and returns a string,
   each word of each field of a form, its `label` and every other function of its fields type that takes the
   field and returns a string, an id
@@ -190,9 +191,13 @@ The API of each part is described at the top of its file and on its declarations
   message whose check differs is a violation, so an app core that decides by more of a value
   than a log keeps of it, as by a secret's letters, is found: every session by default, and
   each n-th round of an exploration where its budget says so (`replay_every`)
+- `src/sessions.zig`: `sim.sessions`, the sessions of the simulator that run now, which a
+  process that ends in one writes to its standard error, by a handler of the signal of an abort
+  or by the panic handler of a program (`sim.panic`)
 - `src/scheduled.zig`: `sim.Scheduled`, an `std.Io` for threading and the time whose tasks run
   as fibers on the thread that made it, one at a time, in an order its seed gives, with a time
-  of its own; where every task waits it says who waits for what. On aarch64 and x86_64
+  of its own; where every task waits it says who waits for what. It runs on aarch64 and x86_64
+  (`Scheduled.supported`), and not under the thread sanitizer
 - `src/message_log.zig`: `MessageLog(M)`, the messages of a session recorded through the
   runtime's `recorder`, written to an `Io.Writer` as lines of JSON as each is done, after a
   first line that names the machine and holds the settings, each with a check of what it led
@@ -205,6 +210,10 @@ The API of each part is described at the top of its file and on its declarations
   layers: from their source, their imports, their IO and what they read of the process, with
   names followed across files; and from the types, what the public declarations of a layer
   hold, take and return
+- `src/must.zig`: `uim.must`, how the library and an app core's hooks allocate: a result, or
+  the end of the process where memory ran out
+- `src/root.zig`: The package's root, which names each part and the declarations a project
+  reaches as `uim.<name>`
 - `test/`: The tests of each part, on machines written in Zig beside them; `test/header/` has a
   shell in C and one in C++ on the header of a machine that names no windows, whose form has a
   secret field, and one of each on

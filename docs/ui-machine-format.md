@@ -181,12 +181,13 @@ pub const Preview = union(enum) {
 ```
 
 - **Naming types.** Where the machine has a value, it names the type of it: the live state, a
-  view's `params`, `view_model` and `lists`, an action's `payload`, an operation's `params` and
-  `request`, an effect's `request`, `result` and `progress`, a source's `request`, the machine's
-  `subject` and `settings`, and the types of `error_data`, `notifications` and `forms`. The live
-  state, params,
-  view models, payloads, the fields of forms and the settings are structs; the others may also
-  be enums or tagged unions.
+  view's `params`, `view_model` and `lists`, an action's `payload`, an operation's `params`,
+  `request` and `keeps`, a kind of window's `params` and `state`, an effect's `request`, `result`
+  and `progress`, a source's `request`, the machine's `subject`, `settings` and
+  `app_error_model`, and the types of `error_data`, `notifications` and `forms`. The live state,
+  params, a kind's state, view models, payloads, the fields of forms, the settings, what an
+  operation keeps and the model of the app's error are structs; the others may also be enums or
+  tagged unions.
 - **What crosses the C ABI** is a type the ABI can lay out: `[]const u8` (a string), an int of
   8, 16, 32 or 64 bits, `f32` and `f64`, `bool`, an enum, a `union(enum)`, a struct of these,
   `[]const T` and `?T`. A struct that holds itself does so through `?*const T` or a list. An
@@ -1846,19 +1847,20 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   where an action's `when` names it and can hold`.
 
 The declarations of the conditions are checked first. Reachability is only checked on a machine
-without the problems before it, detached operations after that, params after that, then texts,
-then the words of the forms' fields, then the name `Secret`, and the reasons last.
+without the problems before it, the windows after that, then `app_error_model`, detached
+operations after that, params after that, then texts, then the words of the forms' fields, then
+the name `Secret`, and the reasons last.
 
 The C ABI (`uim.abi.Abi`) and the header (`uim-gen`) check one thing more: every type that
 crosses has a C layout (section 1.2). A type without one is a compile error that names where it
 crosses: the place in the machine that first uses the type that holds it, then the path from
 that type through fields and cases, with `[]` for the items of a list, such as
 `views.Home.actions.pick.payload: in app.Pick.where.line: C has no type for a u7`. The place is
-a view's `params`, `view_model` or one of its `lists`, an action's `payload`, an effect's
-`request`, `result` or `progress`, the `subject`, an entry of `error_data` or `notifications`,
-a form, a source's `request`, or the `settings`. A machine that only runs on the runtime or in
-the simulator needs
-none.
+a view's `params`, `view_model` or one of its `lists`, the `payload` of an action of a view, a
+global one or an app's, a kind of window's `params`, an effect's `request`, `result` or
+`progress`, the `subject`, an entry of `error_data` or `notifications`, a form, a source's
+`request`, the `settings`, or the `app_error_model`. A machine that only runs on the runtime or
+in the simulator needs none.
 
 `uim.FormStore(M)` checks one thing more when it is made: a param of a view and the field of
 the view's form of that name have one type, `T` or `?T` for a field of type `?T` (section 8).

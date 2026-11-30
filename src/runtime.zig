@@ -2484,8 +2484,10 @@ pub fn Runtime(comptime M: type) type {
             return box.request.step;
         }
 
-        /// Is the call marked as cancelling? An effect asked for in a call
-        /// so marked is cancelled at once: the driver tells its executor.
+        /// Is the call in flight marked as cancelling (`cancel`)? It is from the cancel until a
+        /// step of it ends with `Cancelled`, a question of it ends, a newer call replaces it or it
+        /// ends: false for one a newer call replaced. An effect asked for in a call so marked is
+        /// cancelled at once: the driver tells its executor.
         pub fn isCancelling(rt: *const Self, request_id: u64) bool {
             const box = rt.findBox(request_id) orelse return false;
             return box.cancelling;

@@ -14,13 +14,13 @@
 //! the payload of an effect (the effect's `request`), the subject of its call,
 //! its result and the data of its latest progress report, the data of an
 //! error whose name `error_data` declares, the data of a notification, the
-//! fields of a form, the request of a run of a source and the settings of
-//! `create`.
+//! fields of a form, the request of a run of a source, the model of the
+//! app's error a shown event holds and the settings of `create`.
 //! Each crosses as a `Shaped`: a pointer to the C struct of its type (a
 //! tagged union's among them), to the `uint32_t` of an enum, or null where
 //! the machine names no type. Which one is fixed per kind of window, view, list, action, effect,
-//! error name, notification kind, form and source, and for the subject and the settings per
-//! machine, which an operation has or has not; the
+//! error name, notification kind, form and source, and for the subject, the model of the app's
+//! error and the settings per machine, which an operation has or has not; the
 //! header `uim-gen` writes says it, and its typed functions read and pass
 //! each as its struct. A function names each of those by its id, a constant
 //! of that header whose C enum is the kind's: the index of a kind of window,

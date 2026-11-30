@@ -4,7 +4,8 @@
 //! notification kind, list, task, source and reason of a condition, an enum of the fields of each form, a
 //! struct for every type a value of the ABI has, and typed `static inline`
 //! functions over the exported ones: one that reads each value of a window,
-//! an effect or a range as its struct, one per type of a view model and per
+//! an effect or a range as its struct, and the model of the app's error of a
+//! shown event, one per type of a view model and per
 //! type of progress that reads it whichever view or effect has it, and one
 //! that sends each action, edits
 //! each field of a form, reads the error and the hint of a field, reports
@@ -267,13 +268,15 @@ const intro =
     \\ * of the ABI: the params of a window, the params and the view model of a
     \\ * view, the fields of its form, the items of its lists, the payload of an
     \\ * action, the payload, the subject and the result of an effect, the data
-    \\ * of an error and of a notification, the progress of a call in flight and
-    \\ * the request of a run of a source. The `static inline`
+    \\ * of an error and of a notification, the progress of a call in flight,
+    \\ * the request of a run of a source and the model of the app's error of a
+    \\ * shown event. The `static inline`
     \\ * functions at the end read and pass each as its struct:
     \\ * $p_window_params_<Kind>, $p_shown_<View>,
     \\ * $p_shown_as_<Type>, $p_params_<View>, $p_model_<View>, $p_model_as_<Type>,
-    \\ * $p_view_params_<View>, $p_form_<Form>, $p_effect_<Effect>,
+    \\ * $p_view_params_<View>, $p_form_<Form>, $p_effect_<Effect>, $p_effect_subject,
     \\ * $p_progress_<Effect>, $p_progress_as_<Type>, $p_items_<list>, $p_run_<Source>,
+    \\ * $p_app_error_model,
     \\ * $p_send_<action>, $p_edit_<Form>_<field>, $p_report_<Effect>,
     \\ * $p_resolve_<Effect>, $p_notify_<kind>, $p_post_<kind> and $p_post_task_<Task>.
     \\ * Each reads NULL for a value of another kind of window, view, effect,

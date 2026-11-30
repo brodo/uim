@@ -10,11 +10,13 @@
 //! it, of the effects it asked for and of the runs of sources it turned on
 //! and off. A result, a failure and a progress report hold the step of their
 //! call they report for, `step`, beside its `id`: a line of one without it is
-//! not one of a log, and is refused. A message that met a `.reopenWith`, a
-//! result that ended a blocking call, holds the params each gave its window,
-//! in their order, in `reopened`, after its check; a line without it met
-//! none. A replay hands them to the runtime (`reopens_given`), which takes
-//! them in place of asking the app core's `reopens`.
+//! not one of a log, and is refused. A message that ended a blocking call
+//! whose `then` is a `.reopenWith` holds the params the app core's `reopens`
+//! gave for each such call, in their order, in `reopened`, after its check,
+//! whether its window took them or stayed as it was (another window has
+//! those params, or a call holds the slot); a line without it met none. A
+//! replay hands them to the runtime (`reopens_given`), which takes them in
+//! place of asking the app core's `reopens`.
 //!
 //!     {"machine":"1f0c…","settings":{"dir":"/tmp"}}
 //!     {"message":{"start":{}},"check":{"event":"9a3e…","effects":"0b11…","sources":"77d0…"}}
