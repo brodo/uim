@@ -15,6 +15,8 @@ pub const Done = struct { question: ?[]const u8 = null };
 /// The params of the dialog: the question.
 pub const Question = struct { text: []const u8 };
 pub const State = struct {};
+/// The payload of `withdraw`: why the question is withdrawn.
+pub const Reason = struct { why: []const u8 };
 
 pub const machine: uim.Machine = .{
     .start = .open(.Main),
@@ -28,10 +30,17 @@ pub const machine: uim.Machine = .{
     .views = &.{
         .{ .name = .Home, .kind = .main, .actions = &.{.{ .name = .fetch, .do = .to(.@"Op.Fetch") }} },
         .{ .name = .Away, .kind = .main, .actions = &.{.{ .name = .fetch, .do = .to(.@"Op.Fetch") }} },
-        .{ .name = .Ask, .kind = .dialog, .params = Question, .actions = &.{
-            .{ .name = .submit, .do = .answer },
-            .{ .name = .refuse, .do = .cancel },
-        } },
+        .{
+            .name = .Ask,
+            .kind = .dialog,
+            .params = Question,
+            .actions = &.{
+                .{ .name = .submit, .do = .answer },
+                // A cancel with a reason, which a world may have no value for, before one without.
+                .{ .name = .withdraw, .do = .cancel, .payload = Reason },
+                .{ .name = .refuse, .do = .cancel },
+            },
+        },
     },
     .operations = &.{.{
         .name = .@"Op.Fetch",
@@ -100,6 +109,7 @@ const Simulated = struct {
     core: Core,
     runtime: *S.Rt,
     world: S.World,
+    reasonless: bool,
 
     pub fn destroy(s: *Simulated) void {
         s.runtime.destroy();
@@ -113,22 +123,31 @@ const Simulated = struct {
         return .{ .question = "Passphrase: " };
     }
 
+    /// Where `reasonless` says, there is no reason to withdraw a question with now.
     pub fn candidates(
-        _: *Simulated,
+        s: *Simulated,
         _: Allocator,
-        _: S.Place,
+        place: S.Place,
         _: []const u8,
         _: ?*const S.Rt.OpenWindow,
     ) !?uim.sim.Candidates {
+        if (s.reasonless and place == .payload and place.payload == .withdraw) return .{ .bytes = &.{} };
         return null;
     }
 
     const Make = struct {
         seen: *Seen,
+        reasonless: bool = false,
 
         pub fn make(mk: *const Make, a: Allocator) !*Simulated {
             const s = try a.create(Simulated);
-            s.* = .{ .gpa = a, .core = .{ .seen = mk.seen }, .runtime = undefined, .world = .of(s) };
+            s.* = .{
+                .gpa = a,
+                .core = .{ .seen = mk.seen },
+                .runtime = undefined,
+                .world = .of(s),
+                .reasonless = mk.reasonless,
+            };
             s.runtime = S.Rt.create(a, .of(&s.core));
             return s;
         }
@@ -162,4 +181,19 @@ test "a session whose budget is sent while questions are open dismisses them, an
         std.debug.print("{f}\n", .{v});
         return error.TestUnexpectedViolation;
     };
+}
+
+test "a cancel the world has no payload for is passed over for the next, and the session ends" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    var seen: Seen = .{};
+    const mk: Simulated.Make = .{ .seen = &seen, .reasonless = true };
+    for (0..64) |seed| {
+        const course = try S.courseScheduled(gpa, &mk, seed, 12);
+        defer course.deinit();
+        if (course.problem) |problem| {
+            std.debug.print("seed {d}: {s}\n", .{ seed, problem });
+            return error.TestUnexpectedViolation;
+        }
+    }
+    try expect(seen.cancels.load(.monotonic) > 0);
 }

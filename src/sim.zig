@@ -2333,6 +2333,10 @@ pub fn Simulation(comptime M: type) type {
             /// The calls of the tasks that run once more that were running when a start of their
             /// task was taken there, until each ends.
             marked: std.ArrayList(Marked) = .empty,
+            /// How the message heard last may end marked calls, until it led to an event
+            /// (`mayEnd`); `ending_lost` where there was no memory to keep one.
+            ending: std.ArrayList(struct { id: u64, cancelled: bool }) = .empty,
+            ending_lost: bool = false,
             /// A task whose marked call ended in the message that runs, where its condition held
             /// after, and no call of it began: the generic invariants report it.
             not_run: ?M.Task = null,
@@ -2417,6 +2421,7 @@ pub fn Simulation(comptime M: type) type {
                 if (has_effects) for (sim.passed.items) |p| sim.freePassed(p);
                 sim.passed.deinit(sim.gpa);
                 sim.marked.deinit(sim.gpa);
+                sim.ending.deinit(sim.gpa);
                 sim.tally.deinit(sim.gpa);
                 sim.resolved.deinit(sim.gpa);
                 sim.record.deinit();
@@ -2841,7 +2846,8 @@ pub fn Simulation(comptime M: type) type {
 
             fn weights(sim: *Simulator) Err![@typeInfo(Choice).@"enum".field_names.len]u32 {
                 const held: u32 = @intFromBool(sim.held.items.len != 0);
-                const in_flight: u32 = @intFromBool((try sim.flying()).len != 0);
+                const in_flight: u32 = @intFromBool((try sim.flying()).len != 0 or
+                    (try sim.waitingCancellable()).len != 0);
                 // The executors finish their effects, and a host takes no progress of an
                 // executor's effect from the shell, nor its outcome: the session answers those it
                 // plays the shell for.
@@ -2925,8 +2931,12 @@ pub fn Simulation(comptime M: type) type {
                             const request = sim.held.items[i].request;
                             if (request.cancellable) try cancellable.append(sim.scratch.allocator(), i);
                         }
-                        if (cancellable.items.len == 0) return false;
-                        return sim.cancel(sim.choose(usize, cancellable.items), sim.leftSeed());
+                        const waiting = try sim.waitingCancellable();
+                        const n = cancellable.items.len + waiting.len;
+                        if (n == 0) return false;
+                        const k = r.uintLessThan(usize, n);
+                        if (k < cancellable.items.len) return sim.cancel(cancellable.items[k], sim.leftSeed());
+                        return sim.cancelWaiting(waiting[k - cancellable.items.len]);
                     },
                     .task => {
                         if (comptime !has_tasks) return false;
@@ -3017,17 +3027,27 @@ pub fn Simulation(comptime M: type) type {
             /// call has left? Always where the simulator hands it over itself. Through a host,
             /// where the call's outcome of that step was handled and the call waits at a later
             /// one, whoever runs it: an executor, the shell, or nobody yet, as the call waits for
-            /// its turn or asks the person. The host refuses a shell's report only of the step an
-            /// executor runs, and drops one for a call that ended.
-            fn lateFits(sim: *const Simulator, p: *const Passed) bool {
+            /// its turn; or where the call asks the person, at that step or a later one, as the
+            /// effect of its step ended with a question. The host refuses a shell's report only
+            /// of the step an executor runs, and drops one for a call that ended.
+            fn lateFits(sim: *Simulator, p: *const Passed) bool {
                 if (comptime !has_effects) return false;
                 if (sim.session == null) return true;
                 const now = sim.rt.request(p.id) orelse return false;
+                if (now.step < p.step) return false;
+                if (sim.asksNow(p.id)) return true;
                 return now.step > p.step and now.waitsFor() != null;
             }
 
+            /// Does the call `id` ask the person now?
+            fn asksNow(sim: *Simulator, id: u64) bool {
+                if (comptime !has_operations) return false;
+                for (sim.rt.running(sim.scratch.allocator())) |r| if (r.id == id) return r.asking != null;
+                return false;
+            }
+
             /// The place in `passed` of the first step a report can be late for now (`lateFits`).
-            fn lateNow(sim: *const Simulator) ?usize {
+            fn lateNow(sim: *Simulator) ?usize {
                 if (comptime !has_effects) return null;
                 for (sim.passed.items, 0..) |p, i| if (sim.lateFits(p)) return i;
                 return null;
@@ -3052,7 +3072,7 @@ pub fn Simulation(comptime M: type) type {
             /// In an exploration, the place in `passed` of a step whose effect no report for a
             /// step its call had left reached yet, and that a report can be late for now
             /// (`lateFits`).
-            fn passedUnreported(sim: *const Simulator) ?usize {
+            fn passedUnreported(sim: *Simulator) ?usize {
                 if (comptime !has_effects) return null;
                 if (!sim.exploring()) return null;
                 for (sim.passed.items, 0..) |p, i| {
@@ -3118,11 +3138,30 @@ pub fn Simulation(comptime M: type) type {
 
             /// A message that may end the call `id` was sent: a report of its effect, which ends
             /// it `cancelled` or not, or a cancel, which ends it cancelled where its step waits
-            /// for the turn of its effect. The later of them decides how a marked call ended.
+            /// for the turn of its effect. The later of them that the runtime takes decides how a
+            /// marked call ended: it is kept until the message led to an event (`tookEnding`).
             fn mayEnd(sim: *Simulator, id: u64, cancelled: bool) void {
                 if (comptime !has_any_tasks) return;
-                for (sim.marked.items) |*mark| if (mark.id == id) {
-                    mark.cancelled = cancelled;
+                for (sim.marked.items) |mark| if (mark.id == id) {
+                    sim.ending.append(sim.gpa, .{ .id = id, .cancelled = cancelled }) catch {
+                        sim.ending_lost = true;
+                    };
+                };
+            }
+
+            /// The message heard last led to `ev`: where the runtime took it, what it may end
+            /// decides how each marked call it names ended (`mayEnd`); a refused one decides
+            /// nothing.
+            fn tookEnding(sim: *Simulator, ev: Event) Allocator.Error!void {
+                if (comptime !has_any_tasks) return;
+                defer sim.ending.clearRetainingCapacity();
+                if (sim.ending_lost) {
+                    sim.ending_lost = false;
+                    return error.OutOfMemory;
+                }
+                if (ev == .rejected) return;
+                for (sim.ending.items) |e| for (sim.marked.items) |*mark| if (mark.id == e.id) {
+                    mark.cancelled = e.cancelled;
                 };
             }
 
@@ -3131,6 +3170,7 @@ pub fn Simulation(comptime M: type) type {
             /// the marks are held against the runtime.
             fn hear(sim: *Simulator, input: Rt.Input, last: ?*const Shown) void {
                 sim.told.while_running = @splat(false);
+                sim.ending.clearRetainingCapacity();
                 sim.tally.heard(sim.rt, input, last);
                 switch (sim.tally.message) {
                     .resolve => |r| sim.mayEnd(r.id, sim.tally.message.cancelled()),
@@ -3677,6 +3717,31 @@ pub fn Simulation(comptime M: type) type {
                 return s.queue(.{ .cancel = id }, asks);
             }
 
+            /// The ids of the calls the runtime shows running that can be cancelled and are not
+            /// cancelling, and have no effect in flight: a call that asks the person, one whose
+            /// step waits for the turn of its effect, and one that waits for a call of its subject.
+            fn waitingCancellable(sim: *Simulator) Allocator.Error![]const u64 {
+                const a = sim.scratch.allocator();
+                var out: std.ArrayList(u64) = .empty;
+                if (comptime !has_operations) return out.items;
+                for (sim.rt.running(a)) |r| {
+                    if (r.cancellable and !r.cancelling and r.effect == null) try out.append(a, r.id);
+                }
+                return out.items;
+            }
+
+            /// The driver cancels the call `id`, which has no effect in flight (`waitingCancellable`):
+            /// its question or its step that waits for a turn ends with `Cancelled`, or it is marked
+            /// as cancelling while it waits for its subject.
+            fn cancelWaiting(sim: *Simulator, id: u64) Err!bool {
+                const what = try sim.scratch.allocator().print("cancel #{d}, which waits", .{id});
+                return sim.session.?.queue(.{ .cancel = id }, .{
+                    .expect = .taken,
+                    .says = "cancelling a cancellable call that waits was rejected",
+                    .what = what,
+                });
+            }
+
             /// The seed of a step that fails or cancels an effect, which drives the world's `left`:
             /// drawn only for a world that has the hook, so one without it takes the course it
             /// takes without the hook.
@@ -3755,6 +3820,7 @@ pub fn Simulation(comptime M: type) type {
                     };
                 };
                 try sim.tally.led(sim.gpa, ev, started, FromMessages{ .sim = sim });
+                try sim.tookEnding(ev);
                 switch (ev) {
                     .rejected => |refused| try sim.heldToLast(refused, last),
                     .shown => sim.refused_edits = 0,
@@ -6873,7 +6939,7 @@ pub fn Simulation(comptime M: type) type {
 
             /// The budget is sent: the session sends a quit of its own, and ends at `finished`.
             /// Where no action quits, it ends once the runtime holds no call: a question still open
-            /// is dismissed first, as a person who is done dismisses it (`dismissal`).
+            /// is dismissed first, as a person who is done dismisses it (`endQuestion`).
             fn budgetSent(s: *Session) Err!void {
                 const sim = s.sim;
                 _ = try s.answerHeld();
@@ -6882,11 +6948,14 @@ pub fn Simulation(comptime M: type) type {
                     .none => {},
                     // The question of the call a quit runs first is answered, as a person who is
                     // done answers it; withdrawn, the quit is sent again.
-                    .deciding => if (s.answering()) |aimed| return s.dismiss(aimed) else return,
+                    .deciding => {
+                        _ = try s.endQuestion(.answer_quit);
+                        return;
+                    },
                     .waiting => return,
                 }
                 if (s.quitAction()) |action| return s.sendQuit(action);
-                if (s.dismissal()) |cancel| return s.dismiss(cancel);
+                if (try s.endQuestion(.cancel)) return;
                 if (!sim.rt.hasCalls()) s.finish();
             }
 
@@ -6897,51 +6966,53 @@ pub fn Simulation(comptime M: type) type {
             fn idle(s: *Session) Err!void {
                 const sim = s.sim;
                 if (try s.answerHeld()) return;
-                if (sim.rt.quitPhase() != .waiting) if (s.dismissal()) |cancel| return s.dismiss(cancel);
+                if (sim.rt.quitPhase() != .waiting) if (try s.endQuestion(.cancel)) return;
                 if (sim.rt.quitPhase() != .none or sim.rt.hasCalls()) return;
                 if (!s.quit_sent) if (s.quitAction()) |action| return s.sendQuit(action);
                 s.finish();
             }
 
-            /// The action that cancels a question still open, where the last shown event offers
-            /// it: that of the view a call asks with, on top of the first window in the event's
-            /// order that offers one. The session ends the questions of several windows
-            /// one at a time, an event apart. A window that closes, and a quit, offer no action:
-            /// they end the question themselves, handing its call `Cancelled`.
-            fn dismissal(s: *const Session) ?Simulator.Aimed {
-                const last = s.last orelse return null;
-                for (last.windows) |*w| for (w.actions) |action| {
-                    const def = defOf(w, action) orelse continue;
-                    if (def.question) |end| if (end == .cancel) return .{ .window = w, .action = action };
+            /// How a session that is done ends a question still open (`endQuestion`).
+            const Done = enum {
+                /// By the action that cancels it.
+                cancel,
+                /// The question of the call a quit runs first: by the action that answers it,
+                /// else by the one that cancels it, which withdraws the quit.
+                answer_quit,
+            };
+
+            /// Ends a question still open as a person who is done does, by an action the last
+            /// shown event offers in the view a call asks with: the view's own action, not the
+            /// driver's `cancel(id)`, so the session goes where the person goes, the call's quiet
+            /// route among it. The candidates come in the event's order of windows; one whose
+            /// payload the world has no value for now is passed over for the next. The session
+            /// ends the questions of several windows one at a time, an event apart. A window that
+            /// closes, and a quit, offer no action: they end the question themselves, handing its
+            /// call `Cancelled`. False where no candidate could be sent.
+            fn endQuestion(s: *Session, how: Done) Err!bool {
+                const last = s.last orelse return false;
+                if (how == .answer_quit) for (last.windows) |*w| if (Simulator.quitAsksIn(last, w)) {
+                    if (try s.sendEnding(w, .answer)) return true;
                 };
-                return null;
+                for (last.windows) |*w| if (try s.sendEnding(w, .cancel)) return true;
+                return false;
             }
 
-            /// The action that answers the question of the call a quit runs first, where the last
-            /// shown event offers it; else the one that cancels it, which withdraws the quit.
-            fn answering(s: *const Session) ?Simulator.Aimed {
-                const last = s.last orelse return null;
-                for (last.windows) |*w| if (Simulator.quitAsksIn(last, w)) for (w.actions) |action| {
-                    const def = defOf(w, action) orelse continue;
-                    if (def.question) |end| if (end == .answer) return .{ .window = w, .action = action };
-                };
-                return s.dismissal();
-            }
-
-            /// Sends `cancel`, the action of a view a call asks with that cancels its question, as a
-            /// person does: the view's own action, not the driver's `cancel(id)`, so the session
-            /// goes where the person goes, the call's quiet route among it. The session sends the
-            /// answer of the question of the call a quit runs first so too.
-            fn dismiss(s: *Session, cancel: Simulator.Aimed) Err!void {
+            /// Sends the first action of the window `w` that ends its question as `end` says,
+            /// with a payload the world has a value for. False where there is none.
+            fn sendEnding(s: *Session, w: *const OpenWindow, end: m.QuestionEnd) Err!bool {
                 const a = s.sim.scratch.allocator();
-                const w = cancel.window.?;
-                // An action that takes a payload of no value can't be sent: the session waits on.
-                const payload = s.sim.payloadOf(cancel.action, defOf(w, cancel.action).?, w) catch |e| switch (e) {
-                    error.NoValue => return,
-                    else => |other| return other,
-                };
-                const what = try a.print("send {t}, dismissing the question", .{cancel.action});
-                _ = try s.queueSend(w, cancel.action, payload, what);
+                for (w.actions) |action| {
+                    const def = defOf(w, action) orelse continue;
+                    if (def.question != end) continue;
+                    const payload = s.sim.payloadOf(action, def, w) catch |e| switch (e) {
+                        error.NoValue => continue,
+                        else => |other| return other,
+                    };
+                    const what = try a.print("send {t}, ending the question", .{action});
+                    return s.queueSend(w, action, payload, what);
+                }
+                return false;
             }
 
             /// The action that quits (`M.quit_action`), where the last shown event offers it: in a

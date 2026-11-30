@@ -646,7 +646,8 @@ notebook, or a menu-bar action used while a context menu is open.
   a call that ended at its first step. Either is a violation otherwise. The marks are held
   against the runtime after every event, whatever ended the call: a report of its effect, a
   newer call that let it begin and end at its first step, or a cancel of a step that waits for
-  the turn of its effect. A session holds both, from what the runtime tells its
+  the turn of its effect; a message the runtime refuses, a cancel among them, decides nothing
+  of how a call ended. A session holds both, from what the runtime tells its
   recorder of each message, the refusals the host drops among it, and from what it tells the
   probe: a start taken while a call of the task ran (`while_running`) marks that call, and the
   task run once more (`once_more`) in the messages since the last event.
@@ -887,7 +888,11 @@ seed gives (**On a scheduler**, below):
   to none: a cancel, a start of a task, what a run posts, an end of a run. An effect no executor
   ran yet it fails now and then in place of running it, with `fail` and
   `left` on the core thread, and the executor returns that failure; a cancel of a call whose
-  effect no executor ran makes it give up with `Cancelled`, after `left`. It sends no outcome
+  effect no executor ran makes it give up with `Cancelled`, after `left`. It also cancels, as
+  the driver does, a call shown running that can be cancelled and has no effect in flight: one
+  that asks the person, whose step waits for the turn of its effect, or that waits for a call of
+  its subject. Where no action quits, a question still open is ended by the first action of its
+  view that cancels it whose payload the world has a value for. It sends no outcome
   and no progress of an executor's effect, which the executors report.
 - **The end.** The session ends at the `finished` that follows a quit, of its choosing or its own
   once `budget` messages are chosen, which it sends again where it was not taken, as one sent on

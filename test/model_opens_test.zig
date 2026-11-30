@@ -310,6 +310,24 @@ test "an exploration reaches it and keeps every invariant" {
     };
 }
 
+test "a report late for the step that asked reaches the call while it asks, and is refused as stale" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    // `Work` is the only step of `Op.Fetch`; `Op.Ask` leaves its step for nothing but its
+    // question, so a report late for `Work` comes while the call asks.
+    const mk: Core.Make = .{};
+    var stale = false;
+    for (0..24) |seed| {
+        const course = try S.courseScheduledWith(gpa, &mk, seed, 40, .{ .swarm = .off, .shell_chance = 1 });
+        defer course.deinit();
+        if (course.problem) |p| {
+            std.debug.print("{s}\n", .{p});
+            return error.TestUnexpectedViolation;
+        }
+        stale = stale or course.reached.has(.{ .stale = .Work });
+    }
+    try expect(stale);
+}
+
 // ---- windows ----
 
 pub const DocRef = struct { name: []const u8 };

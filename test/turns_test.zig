@@ -109,6 +109,8 @@ const Core = struct {
     runtime: *Rt,
     world: S.World,
     steps: std.ArrayList(u8) = .empty,
+    /// Where it counts the cancels of a call that waits, where it counts them (`Cancels`).
+    counts: ?*u32 = null,
 
     fn create(a: Allocator) *Core {
         const c = must(a.create(Core));
@@ -506,4 +508,49 @@ test "an exploration reaches a step that waited for its turn, every turn holding
     if (found.violation) |v| std.debug.print("{s}\n", .{v.problem});
     try expect(found.violation == null);
     try expect(found.coverage.has(.{ .turn_waited = .Library }));
+}
+
+/// Makes cores whose runtimes count, together, the cancels they receive of a call that waits:
+/// for a call of its subject, or for the turn of its effect. A session on a scheduler runs every
+/// task on one thread, so the count needs no lock.
+const Cancels = struct {
+    waiting: *u32,
+
+    pub fn make(mk: *const Cancels, a: Allocator) !*Core {
+        const c = Core.create(a);
+        c.counts = mk.waiting;
+        c.runtime.recorder = .{ .ptr = c, .heard = heard, .led = led };
+        return c;
+    }
+
+    fn heard(ptr: *anyopaque, input: Rt.Input) void {
+        const c: *Core = @ptrCast(@alignCast(ptr));
+        const id = switch (input) {
+            .cancel => |id| id,
+            else => return,
+        };
+        var buffer: [4096]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        for (c.runtime.calls(fixed.allocator())) |held| if (held.request.call.id == id) {
+            const turn_waits = if (held.effect_turn) |t| !t.holds else false;
+            if (held.turn == .waiting or turn_waits) c.counts.?.* += 1;
+        };
+    }
+
+    fn led(_: *anyopaque, _: Rt.Led) void {}
+};
+
+test "a session cancels a call that waits for its subject or for the turn of its effect" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    var waiting: u32 = 0;
+    const mk: Cancels = .{ .waiting = &waiting };
+    for (0..16) |seed| {
+        const course = try S.courseScheduledWith(gpa, &mk, seed, 40, .{ .swarm = .off });
+        defer course.deinit();
+        if (course.problem) |p| {
+            std.debug.print("{s}\n", .{p});
+            return error.TestUnexpectedViolation;
+        }
+    }
+    try expect(waiting != 0);
 }
