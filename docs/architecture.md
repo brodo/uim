@@ -1389,7 +1389,9 @@ on, so a replay refuses a log of another machine and says where it takes another
   its bytes, as `std.json.Stringify` writes it, and reads back as the text. The settings of a
   project have a JSON both ways: a struct, a union or an enum that declares `jsonStringify` is
   written by it, so a project leaves out of its log a setting that must not be in a report, and
-  a field left out reads as its default.
+  a field left out reads as its default. One that declares `jsonParseFromValue` is read back by
+  it, as `std.json` reads it: a type that `jsonStringify` writes in another shape than its
+  fields declares it.
 - **What a log holds of a value.** A struct, a union or an enum of the machine that declares
   `pub fn logged(x: T) T` is written as `logged(x)`
   (`uim.typed.logged`) wherever a value of it is in a message, in `reopened` and in the

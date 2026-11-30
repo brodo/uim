@@ -60,8 +60,11 @@
 //! that is no UTF-8 is an array of its bytes, as `std.json.Stringify` writes it, and
 //! reads back as the text.
 //! A struct, a union or an enum that declares `jsonStringify` is written by
-//! it, as `std.json` does: a project leaves a setting out of its log so, and
-//! the field's default is read back in its place.
+//! it, and one that declares `jsonParseFromValue` is read back by it, as
+//! `std.json` does both: a project leaves a setting out of its log so, and
+//! the field's default is read back in its place. A type that `jsonStringify`
+//! writes in another shape than its fields reads back by its
+//! `jsonParseFromValue`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -74,6 +77,9 @@ const typed = @import("typed.zig");
 /// Why the text of a log could not be read: it is no JSON, holds no first
 /// line, or a line is not one of a log of this machine.
 pub const ReadError = std.json.ParseError(std.json.Scanner) || error{NoFirstLine};
+
+const no_log = "no log holds a ";
+const ends_in_sentinel = ", which ends in a sentinel";
 
 /// Writes `x`, a value of the types of a machine, as the JSON of a log: each
 /// value as a log holds it (`typed.logged`). A field that is null is left out
@@ -103,6 +109,11 @@ pub fn writeValue(jw: *Stringify, value: anytype) Stringify.Error!void {
             },
             .one => try writeValue(jw, x.*),
             else => @compileError("no log holds a " ++ @typeName(T)),
+        },
+        // As a slice of its items: a text of bytes is a string.
+        .array => |a| {
+            if (a.sentinel_ptr != null) @compileError(no_log ++ @typeName(T) ++ ends_in_sentinel);
+            try writeValue(jw, @as([]const a.child, &x));
         },
         .@"struct" => |s| {
             if (comptime std.meta.hasFn(T, "jsonStringify")) return x.jsonStringify(jw);
@@ -135,11 +146,18 @@ pub fn writeValue(jw: *Stringify, value: anytype) Stringify.Error!void {
 /// The value of `T`, a type of a machine, that the JSON `json` holds as
 /// `writeValue` writes it, in `a`. A type of which there is no value, such
 /// as the enum of the tasks of a machine without tasks, holds none. A field
-/// left out reads as its default.
+/// left out reads as its default, and a struct, a union or an enum that
+/// declares `jsonParseFromValue` reads by it.
 pub fn valueOf(comptime T: type, a: Allocator, json: std.json.Value) std.json.ParseFromValueError!T {
     // A union of the machine has a case per view, effect or action: the cases are unrolled here.
     @setEvalBranchQuota(1_000_000);
     if (comptime typed.impossible(T)) return error.UnexpectedToken;
+    // Read by its own, as `std.json` reads it: what its `jsonStringify` writes.
+    switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum" => if (comptime std.meta.hasFn(T, "jsonParseFromValue"))
+            return T.jsonParseFromValue(a, json, .{ .allocate = .alloc_always }),
+        else => {},
+    }
     switch (@typeInfo(T)) {
         .void => return switch (json) {
             .object => |object| if (object.count() == 0) {} else error.UnknownField,
@@ -201,6 +219,13 @@ pub fn valueOf(comptime T: type, a: Allocator, json: std.json.Value) std.json.Pa
                 return item;
             },
             else => @compileError("no log holds a " ++ @typeName(T)),
+        },
+        // A slice of its length.
+        .array => |arr| {
+            if (arr.sentinel_ptr != null) @compileError(no_log ++ @typeName(T) ++ ends_in_sentinel);
+            const items = try valueOf([]const arr.child, a, json);
+            if (items.len != arr.len) return error.LengthMismatch;
+            return items[0..arr.len].*;
         },
         .@"struct" => |s| {
             const object = switch (json) {
@@ -613,6 +638,28 @@ test "a text that is no UTF-8 is an array of its bytes, and reads back" {
     // A number that is no byte is none.
     const wide = try std.json.parseFromSliceLeaky(std.json.Value, a, "[300]", options);
     try std.testing.expectError(error.Overflow, valueOf([]const u8, a, wide));
+}
+
+test "an array is written as a slice of its items is, and reads back at its length alone" {
+    var arena: ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Pair = struct { names: [2][]const u8, code: [3]u8, odd: [2]u8 };
+    const pair: Pair = .{ .names = .{ "a", "b" }, .code = "xyz".*, .odd = .{ 0xe9, 'a' } };
+    var out: Writer.Allocating = .init(a);
+    var jw: Stringify = .{ .writer = &out.writer };
+    try writeValue(&jw, pair);
+    try std.testing.expectEqualStrings(
+        \\{"names":["a","b"],"code":"xyz","odd":[233,97]}
+    , out.written());
+    const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .parse_numbers = false };
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), options);
+    try std.testing.expect(typed.eql(pair, try valueOf(Pair, a, json)));
+    // Another length is none.
+    const short = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"a\"]", options);
+    try std.testing.expectError(error.LengthMismatch, valueOf([2][]const u8, a, short));
+    const long = try std.json.parseFromSliceLeaky(std.json.Value, a, "\"wxyz\"", options);
+    try std.testing.expectError(error.LengthMismatch, valueOf([3]u8, a, long));
 }
 
 test "a float without a JSON number is a string, and reads back" {

@@ -53,40 +53,6 @@ pub fn clone(arena: Allocator, x: anytype) @TypeOf(x) {
     }
 }
 
-/// Does `clone` take `T`, and `eql` compare two of it all the way down? So it is for what is made
-/// of bools, numbers, enums, tagged unions, structs, arrays, slices, `?T` and pointers to one
-/// value. It is not for a hash map, a union without a tag, an `std.mem.Allocator`, an `*anyopaque`
-/// or a function pointer, nor for a slice or an array with a sentinel, nor for an `std.ArrayList`,
-/// whose copy would have the capacity of the list it was copied from.
-pub fn copyable(comptime T: type) bool {
-    return comptime copyableIn(T, &.{});
-}
-
-/// `copyable`, where the types of `within` are being asked of: a type that holds itself is
-/// copyable where the rest of it is.
-fn copyableIn(comptime T: type, comptime within: []const type) bool {
-    @setEvalBranchQuota(1_000_000);
-    for (within) |Asked| if (Asked == T) return true;
-    const inner: []const type = &(within[0..within.len].* ++ [_]type{T});
-    return switch (@typeInfo(T)) {
-        .void, .bool, .int, .float, .@"enum" => true,
-        .optional => |o| copyableIn(o.child, inner),
-        .pointer => |p| switch (p.size) {
-            .slice => p.sentinel_ptr == null and copyableIn(p.child, inner),
-            .one => copyableIn(p.child, inner),
-            else => false,
-        },
-        .@"struct" => |s| !isList(T) and for (s.field_types) |Field| {
-            if (!copyableIn(Field, inner)) break false;
-        } else true,
-        .array => |a| a.sentinel_ptr == null and copyableIn(a.child, inner),
-        .@"union" => |u| u.tag_type != null and for (u.field_types) |Case| {
-            if (!copyableIn(Case, inner)) break false;
-        } else true,
-        else => false,
-    };
-}
-
 /// Is `T`, a struct, an `std.ArrayList` of some alignment?
 fn isList(comptime T: type) bool {
     if (!@hasField(T, "items") or !@hasField(T, "capacity")) return false;
@@ -115,12 +81,15 @@ pub fn impossible(comptime T: type) bool {
     };
 }
 
-/// Are `a` and `b`, values of the types of a machine, the same all the way down?
+/// Are `a` and `b`, values of the types of a machine, the same all the way down? A float is
+/// compared by its bits, and every NaN as one, as `hash` hands it.
 pub fn eql(a: anytype, b: @TypeOf(a)) bool {
     const T = @TypeOf(a);
     switch (@typeInfo(T)) {
         .void => return true,
-        .bool, .int, .float, .@"enum" => return a == b,
+        .bool, .int, .@"enum" => return a == b,
+        // As `hash` has it: by the bits, every NaN as one.
+        .float => return bitsOf(a) == bitsOf(b),
         .optional => {
             if (a == null or b == null) return (a == null) == (b == null);
             return eql(a.?, b.?);
@@ -177,11 +146,7 @@ pub fn hash(hasher: anytype, value: anytype) void {
         .void => {},
         .bool => hasher.update(&[_]u8{@intFromBool(x)}),
         .int => |i| word(hasher, @as(@Int(i.signedness, 128), x)),
-        .float => |f| {
-            // Every NaN is one, as a log reads one back.
-            const one = if (std.math.isNan(x)) std.math.nan(T) else x;
-            word(hasher, @as(@Int(.unsigned, f.bits), @bitCast(one)));
-        },
+        .float => word(hasher, bitsOf(x)),
         .@"enum" => word(hasher, @backingInt(x)),
         .optional => if (x) |inner| {
             hasher.update(&[_]u8{1});
@@ -198,6 +163,12 @@ pub fn hash(hasher: anytype, value: anytype) void {
             else => @compileError("no hash of a " ++ @typeName(T)),
         },
         .@"struct" => |s| inline for (s.field_names) |name| hash(hasher, @field(x, name)),
+        // Its length is its type's: the items alone.
+        .array => |a| {
+            if (a.sentinel_ptr != null) @compileError("no hash of a " ++ @typeName(T) ++ ", which ends in a sentinel");
+            if (a.child == u8) return hasher.update(&x);
+            for (x) |item| hash(hasher, item);
+        },
         .@"union" => {
             if (comptime impossible(T)) unreachable;
             switch (x) {
@@ -211,6 +182,12 @@ pub fn hash(hasher: anytype, value: anytype) void {
     }
 }
 
+/// The bits of the float `x`, with every NaN as one, as a log reads one back.
+fn bitsOf(x: anytype) @Int(.unsigned, @typeInfo(@TypeOf(x)).float.bits) {
+    const one = if (std.math.isNan(x)) std.math.nan(@TypeOf(x)) else x;
+    return @bitCast(one);
+}
+
 /// A number, as the 16 bytes of its value.
 fn word(hasher: anytype, x: anytype) void {
     const wide: u128 = switch (@typeInfo(@TypeOf(x)).int.signedness) {
@@ -222,7 +199,7 @@ fn word(hasher: anytype, x: anytype) void {
 
 /// A value of `T`, a type of a machine, with nothing in it: the empty
 /// string, 0, false, the first case of an enum, the first case of a union
-/// that isn't a pointer, an empty list or map, and null where a value may be
+/// that isn't a pointer, an empty list, an array of blank items, and null where a value may be
 /// absent.
 pub fn blank(comptime T: type) T {
     if (T == void) return {};
@@ -237,6 +214,10 @@ pub fn blank(comptime T: type) T {
         .pointer => |p| {
             if (p.size != .slice) @compileError("no blank " ++ @typeName(T));
             return &.{};
+        },
+        .array => |a| {
+            if (a.sentinel_ptr != null) @compileError("no blank " ++ @typeName(T) ++ ", which ends in a sentinel");
+            return @splat(blank(a.child));
         },
         .@"struct" => |s| {
             var out: T = undefined;
@@ -334,38 +315,6 @@ test "a clone shares no memory with its source" {
     try std.testing.expectEqual({}, clone(arena_state.allocator(), none).none);
 }
 
-test "a type is copyable where clone copies it whole and eql compares it all the way down" {
-    const Link = struct {
-        const Self = @This();
-        name: []const u8,
-        next: ?*const Self = null,
-        rest: []const Self = &.{},
-    };
-    const Kind = enum { a, b };
-    const Shape = union(enum) { none: void, item: Item, link: Link, kinds: [2]Kind };
-    // Plain values, and what holds them, a type that holds itself among them.
-    inline for (.{ void, bool, u7, i128, f64, Kind, []const u8, []u8, ?[]const u8, *const Item, Item, Link, Shape }) |T|
-        try std.testing.expect(copyable(T));
-    // What `clone` does not take.
-    const Untagged = union { a: u8, b: []const u8 };
-    inline for (.{
-        std.StringHashMapUnmanaged(u8),
-        std.AutoHashMapUnmanaged(u8, u8),
-        Untagged,
-        std.mem.Allocator,
-        *anyopaque,
-        *const fn () void,
-        [:0]const u8,
-        [3:0]u8,
-        [*]const u8,
-        std.ArrayList(u8),
-        std.array_list.Aligned(u32, .@"16"),
-        struct { names: std.ArrayList([]const u8) },
-        union(enum) { list: std.ArrayList(u8), none },
-        ?*const anyopaque,
-    }) |T| try std.testing.expect(!copyable(T));
-}
-
 test "values compare all the way down, and a blank one has nothing in it" {
     const Params = union(enum) { none: void, item: Item };
     const a: Params = .{ .item = .{ .name = "a", .tags = &.{ "x", "y" }, .size = 3 } };
@@ -387,6 +336,24 @@ test "values compare all the way down, and a blank one has nothing in it" {
         item: Item,
     };
     try std.testing.expect(eql(Nested{ .item = empty }, blank(Nested)));
+}
+
+test "floats compare as they hash: by their bits, and every NaN as one" {
+    const Ratio = struct { r: f64 };
+    const Of = struct {
+        fn hashOf(x: Ratio) u64 {
+            var h: std.hash.Wyhash = .init(0);
+            hash(&h, x);
+            return h.final();
+        }
+    };
+    const nan = std.math.nan(f64);
+    try std.testing.expect(eql(Ratio{ .r = nan }, .{ .r = -nan }));
+    try std.testing.expect(eql(Ratio{ .r = 0.5 }, .{ .r = 0.5 }));
+    try std.testing.expect(!eql(Ratio{ .r = 0.5 }, .{ .r = nan }));
+    // 0 and -0 hash apart, and are not the same.
+    try std.testing.expect(Of.hashOf(.{ .r = 0.0 }) != Of.hashOf(.{ .r = -0.0 }));
+    try std.testing.expect(!eql(Ratio{ .r = 0.0 }, .{ .r = -0.0 }));
 }
 
 test "a blank enum is its first case, whatever integers back its cases" {
@@ -419,6 +386,25 @@ test "values that are the same all the way down hash the same, and every NaN as 
     const nan = std.math.nan(f64);
     try std.testing.expectEqual(Of.hashOf(.{ .ratio = nan }), Of.hashOf(.{ .ratio = -nan }));
     try std.testing.expect(Of.hashOf(.{ .ratio = 0.5 }) != Of.hashOf(.{ .ratio = 0.25 }));
+}
+
+test "an array hashes as its items do, as clone copies it and eql compares it" {
+    const Pair = struct { names: [2][]const u8, code: [3]u8 };
+    const Of = struct {
+        fn hashOf(x: Pair) u64 {
+            var h: std.hash.Wyhash = .init(0);
+            hash(&h, x);
+            return h.final();
+        }
+    };
+    var name = "a".*;
+    const a: Pair = .{ .names = .{ "a", "b" }, .code = "xyz".* };
+    const same: Pair = .{ .names = .{ &name, "b" }, .code = "xyz".* };
+    try std.testing.expect(eql(a, same));
+    try std.testing.expectEqual(Of.hashOf(a), Of.hashOf(same));
+    try std.testing.expect(Of.hashOf(a) != Of.hashOf(.{ .names = .{ "ab", "" }, .code = "xyz".* }));
+    try std.testing.expect(Of.hashOf(a) != Of.hashOf(.{ .names = .{ "a", "b" }, .code = "xyw".* }));
+    try std.testing.expect(eql(Pair{ .names = .{ "", "" }, .code = .{ 0, 0, 0 } }, blank(Pair)));
 }
 
 test "a struct picked from a context, and merged back" {

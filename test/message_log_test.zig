@@ -901,3 +901,62 @@ test "a line of a refused message without its window reads, and counts in the wi
     try expectEqual(.event, last.?.differs);
     try expectEqual(.{ 1, 1 }, .{ Windowed.edits(last.?.event, 1), Windowed.edits(last.?.event, 2) });
 }
+
+/// Where a project's files are, which its settings write as one text, "dir/name", and read back.
+const Place = struct {
+    dir: []const u8,
+    name: []const u8,
+
+    pub fn jsonStringify(p: Place, jw: anytype) !void {
+        try jw.print("\"{s}/{s}\"", .{ p.dir, p.name });
+    }
+
+    pub fn jsonParseFromValue(
+        a: Allocator,
+        source: std.json.Value,
+        _: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!Place {
+        const text = switch (source) {
+            .string => |s| s,
+            else => return error.UnexpectedToken,
+        };
+        const slash = std.mem.lastIndexOfScalar(u8, text, '/') orelse return error.UnexpectedToken;
+        return .{ .dir = try a.dupe(u8, text[0..slash]), .name = try a.dupe(u8, text[slash + 1 ..]) };
+    }
+};
+
+/// Settings that leave their token out of a log, which reads back as its default.
+const Prefs = struct {
+    place: Place,
+    token: []const u8 = "",
+
+    pub fn jsonStringify(p: Prefs, jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("place");
+        try jw.write(p.place);
+        try jw.endObject();
+    }
+};
+
+const Prefsed = uim.Compiled(.{
+    .start = .to(.Home),
+    .state = struct {},
+    .settings = Prefs,
+    .views = &.{.{ .name = .Home, .kind = .main }},
+});
+
+test "settings written by their jsonStringify leave a field out, which reads back as its default" {
+    const Log = uim.MessageLog(Prefsed);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    _ = Log.init(&out.writer, .{ .place = .{ .dir = "/tmp", .name = "notes" }, .token = "s3cret" });
+    const first = std.fmt.comptimePrint("{{\"machine\":\"{x:0>16}\",\"settings\":", .{Prefsed.digest});
+    try expectEqualStrings(first ++ "{\"place\":\"/tmp/notes\"}}\n", out.written());
+    // A type that declares jsonParseFromValue reads back by it, as std.json reads it.
+    var read = try Log.Reader.init(gpa, out.written());
+    defer read.deinit();
+    const settings = read.settings.?;
+    try expectEqualStrings("/tmp", settings.place.dir);
+    try expectEqualStrings("notes", settings.place.name);
+    try expectEqualStrings("", settings.token);
+}
