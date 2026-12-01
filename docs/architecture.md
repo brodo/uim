@@ -385,10 +385,11 @@ window (`Runtime(M).One`).
     `validate` said of the form of each open view, decides from it whether the form is valid,
     counts the edits it receives and the submits the form refused, and sends it with each
     `Shown`, in the entry of the view that has it ([format](ui-machine-format.md), section 8).
-    When to say nothing yet, such as before a field is edited, is the app core's to decide. The label of a field never changes: the
-    fields type declares it, and no event carries it. The store overwrites the bytes of each
-    `uim.Secret` it held before it frees them, when the form closes, is set again or the store is
-    deinitialized; the copies the runtime, the C ABI and an executor make are not overwritten
+    When to say nothing yet, such as before a field is edited, is the app core's to decide. The
+    label of a field never changes: the fields type declares it, and no event carries it. The
+    store overwrites the bytes of each `uim.Secret` it held before it frees them, when the form
+    closes, is set again or the store is deinitialized; the copies the runtime, the C ABI and an
+    executor make are not overwritten
 
 ## 5. Testing
 
