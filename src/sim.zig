@@ -3467,7 +3467,8 @@ pub fn Simulation(comptime M: type) type {
             ) GenError!T {
                 if (T != []const u8) return sim.value(T, place, name, window, 0);
                 if (try sim.picked(T, place, name, window)) |text| return text;
-                return sim.pickFrom([]const u8, &.{ "", "topic", "two words", long_text });
+                // One character too, so that a rule that asks for two by mistake is met.
+                return sim.pickFrom([]const u8, &.{ "", "x", "topic", "two words", long_text });
             }
 
             /// Messages a correct shell would not send, to a window with a view open. They must be
