@@ -5,14 +5,19 @@
 //! (`uim.sim.sessions`,architecture.md section 5.1): its kind, its seed, the call that runs it
 //! again and its messages or its history so far.
 //!
-//!     ends_in_session explored|scheduled|threads|replay <seed> <budget>
+//!     ends_in_session explored|scheduled|threads|replay <seed> <budget> [<dir>]
+//!     ends_in_session kept|kept_turns <dir> <file>
 //!
 //! `explored` runs an exploration of sessions through a host on a scheduler (`exploreScheduled`).
+//! With `<dir>`, `explored` and `threads` keep the history of their session in a file there as
+//! it goes (`Keep`), which the assertion leaves.
 //!
 //! `replay` runs the history of the seed's session on a scheduler with the assertion off,
 //! turns it on, and replays the history. Run by hand with the arguments a session printed, it
-//! is that session again. `ends_in_session_panic.zig` is the same program with the simulator's
-//! panic handler in its root.
+//! is that session again. `kept` reads a history a session kept in `<file>` of `<dir>` and
+//! replays it (`readKept`, `replayHosted`); `kept_turns` runs the session of its turns again, with
+//! what each knew (`courseTurns`): each reaches the assertion the session that kept it reached.
+//! `ends_in_session_panic.zig` is the same program with the simulator's panic handler in its root.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -133,39 +138,67 @@ const Core = struct {
     };
 };
 
-const Kind = enum { explored, scheduled, threads, replay };
+const Kind = enum { explored, scheduled, threads, replay, kept, kept_turns };
 
-const usage = "usage: ends_in_session explored|scheduled|threads|replay <seed> <budget>\n";
+const usage = "usage: ends_in_session explored|scheduled|threads|replay <seed> <budget> [<dir>]\n" ++
+    "       ends_in_session kept|kept_turns <dir> <file>\n";
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
+    const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 4) {
+    const kind = if (args.len >= 2) std.meta.stringToEnum(Kind, args[1]) else null;
+    const reads = kind == .kept or kind == .kept_turns;
+    if (kind == null or args.len < 4 or args.len > 5 or (reads and args.len != 4)) {
         std.debug.print(usage, .{});
         return 2;
     }
-    const kind = std.meta.stringToEnum(Kind, args[1]) orelse {
-        std.debug.print(usage, .{});
-        return 2;
-    };
-    const seed = try std.fmt.parseInt(u64, args[2], 10);
-    const budget = try std.fmt.parseInt(usize, args[3], 10);
-    if (!uim.sim.Scheduled.supported and (kind == .scheduled or kind == .replay or kind == .explored)) {
+    if (!uim.sim.Scheduled.supported and kind != .threads and kind != .kept) {
         std.debug.print("this target has no scheduler\n", .{});
         return 3;
     }
 
     var asserts = true;
     const maker: Core.Make = .{ .asserts = &asserts };
-    switch (kind) {
+    if (reads) {
+        var dir = try std.Io.Dir.cwd().openDir(io, args[2], .{});
+        defer dir.close(io);
+        const text = try dir.readFileAlloc(io, args[3], gpa, .unlimited);
+        defer gpa.free(text);
+        const kept = try S.readKept(gpa, text);
+        defer kept.deinit();
+        if (kind == .kept) {
+            if (try S.replayHosted(gpa, &maker, kept.history)) |v| v.deinit();
+        } else if (comptime uim.sim.Scheduled.supported) {
+            const h = kept.head;
+            const course = try S.courseTurns(gpa, &maker, h.turns, h.budget, h.options);
+            course.deinit();
+        }
+        std.debug.print("the session ended, and no assertion failed\n", .{});
+        return 0;
+    }
+    const seed = try std.fmt.parseInt(u64, args[2], 10);
+    const budget = try std.fmt.parseInt(usize, args[3], 10);
+    var dir: ?std.Io.Dir = if (args.len == 5) try std.Io.Dir.cwd().openDir(io, args[4], .{}) else null;
+    defer if (dir) |*d| d.close(io);
+    const keep: ?S.Keep = if (dir) |d| .{ .io = io, .dir = d } else null;
+    switch (kind.?) {
         .explored => if (comptime uim.sim.Scheduled.supported) {
-            const found = try S.exploreScheduled(gpa, init.io, &maker, &.{seed}, .{ .rounds = 50, .messages = budget });
+            const found = try S.exploreScheduled(gpa, io, &maker, &.{seed}, .{
+                .rounds = 50,
+                .messages = budget,
+                .keep = keep,
+            });
             found.deinit();
         },
         .scheduled => if (comptime uim.sim.Scheduled.supported) {
             if (try S.simulateScheduled(gpa, &maker, seed, budget)) |v| v.deinit();
         },
-        .threads => if (try S.simulateHosted(gpa, init.io, &maker, seed, budget)) |v| v.deinit(),
+        .threads => if (keep) |k| {
+            var reached: S.PointSet = .{};
+            if (try S.simulateHostedKeeping(gpa, io, &maker, seed, budget, .{}, k, &reached)) |v| v.deinit();
+        } else if (try S.simulateHosted(gpa, io, &maker, seed, budget)) |v| v.deinit(),
+        .kept, .kept_turns => unreachable,
         .replay => if (comptime uim.sim.Scheduled.supported) {
             asserts = false;
             const course = try S.courseScheduled(gpa, &maker, seed, budget);

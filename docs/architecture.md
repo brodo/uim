@@ -106,8 +106,10 @@ by itself, `std.log` and what of `std.debug` prints, dumps or locks it, and allo
 assertion. So the check a test makes of a machine's stacks, which logs the stack too deep, is in
 a file of the testing layer (`src/stacks_expect.zig`), beside the listing, which does no IO.
 The simulator runs the seeds of an exploration on threads of the `Io` it is handed, and does no
-other IO (§5.1), but in one file of a layer of its own: what names its sessions as the process
-ends (`src/sessions.zig`) handles the signal of an abort and writes to the standard error.
+other IO (§5.1), but in two files of a layer of its own, of what the process leaves as it ends:
+what names its sessions (`src/sessions.zig`) handles the signal of an abort and writes to the
+standard error, and the file a session keeps its history in (`src/kept.zig`) is created,
+written, closed and deleted in a directory a caller names.
 
 "Pure" means no IO, no clock and no randomness. Time and ids come in as data. The runtime plus the
 app core is a deterministic function of the messages it receives: the simulator relies on it to
@@ -549,6 +551,7 @@ window (`Runtime(M).One`).
     sessions on the host's threads under the thread sanitizer
   - Zig: `src/sim.zig` (the simulator), `src/scheduled.zig` (the scheduler, `sim.Scheduled`),
     `src/sessions.zig` (the sessions that run, named as the process ends, `sim.sessions`),
+    `src/kept.zig` (the file a session keeps its history in, `Keep`),
     `test/ends_in_session.zig` (a program the build runs, whose sessions end at an assertion),
     `test/ends_in_session_panic.zig` (the same with the simulator's panic handler in its root),
     `test/refusals_test.zig`, `test/invariant_faults_test.zig`, `test/request_contract_test.zig`,
@@ -1335,19 +1338,60 @@ the library's while it runs, by one compare and swap, with a function that write
   - a round of `exploreScheduled`: its number, the exploration's seed, the call
     `exploreScheduled(gpa, io, &maker, &.{seed}, budget)` that reaches the assertion again in
     the round of that number, and its session as above, its turns written with their places and
-    seeds; what each turn knew is not written, so `courseTurns` runs it again with turns a
-    caller holds, as a violation's.
+    seeds; what each turn knew is not printed: the file a round keeps its history in holds it
+    (**Kept in a file**, below).
   - a session on real threads: its history, for reading, and the call that runs its seed on a
     scheduler, `simulateScheduled(gpa, &maker, seed, budget)`, which takes a course of its own
-    and may not reach the assertion. Nothing printed runs such a session again: `replayHosted`
-    takes the entries of a history as values, which end with the process.
+    and may not reach the assertion. What runs it again is the file it keeps its history in,
+    where it keeps one (`simulateHostedKeeping`).
   - `replayHosted`: the entry it ran, and the entries up to it. The caller has the history.
+
+  A session that keeps its history in a file names the file beside its history.
 - **Checked.** The build runs `test/ends_in_session.zig`, a program whose app core asserts what
   the third put of a session breaks, once for each kind, and expects the signal, Zig's panic
   line and the session's name on its standard error; `test/ends_in_session_panic.zig` is the
   same program with the panic handler in its root, which runs a session on real threads. They run
   where assertions are on (`Debug`, `ReleaseSafe`), and the kinds on a scheduler, a round of
-  `exploreScheduled` among them, where the target has one.
+  `exploreScheduled` among them, where the target has one. A session on real threads and a round
+  of an exploration run once more keeping their histories in a directory of the build's; a
+  second process reads each file back and replays it (`kept`), and runs the round's turns again
+  (`kept_turns`), and each ends at the same assertion.
+
+A **history kept in a file** is what a later process runs a session again from, as an
+assertion that ends the process leaves it:
+
+- **Where.** `Keep` names a directory and the `Io` that writes real files there, whatever `Io`
+  the session runs on. `simulateHostedKeeping(gpa, io, &maker, seed, budget, options, keep,
+  &reached)`, which counts its points as `simulateHostedCounting` does,
+  keeps the history of a session on real threads in `history-<seed>.jsonl`, and
+  `Budget.keep` that of each round of an exploration in `history-round-of-<seed>.jsonl` of
+  its seed, which each round writes anew. A session that ends keeping every invariant deletes
+  its file; one that ends at a violation leaves it and names it (`HostedViolation.kept`), and
+  one an assertion ends leaves it as far as it came. A file that can't be written is left out,
+  and the session runs on.
+- **The form.** Lines of JSON, each ended by a newline and flushed as it is written, each an
+  object of one member: `head` first, what ran (`Head`: the digest of the machine, the seed, the
+  budget, the options, the turns with what each knew, whether it ran on real threads, the
+  script by its place and the round of an exploration), then an `entry` of the history as the
+  session records it, `own`, the answer its own message must lead to, and `check`, the hash of
+  each part of what a message led to, each of an entry by its place, as the session learns
+  them, and `end`, the problem it ended at or null, where it ended. A value is written as a
+  message log writes it (§5.2), so a `uim.Secret` is `"•"`: a world that answers by more of a
+  value than its `logged` keeps replays otherwise from a file. It is a form of the simulator's
+  own, beside the log of §5.2, whose lines hold the runtime's messages alone: a history holds
+  the world's hooks, the seeds of its changes, what each message of the session's must lead to,
+  and a round's turns.
+- **Reading back.** `readKept(gpa, text)` reads it up to its last whole line, a line an
+  assertion cut off left out, refuses one of another machine (`error.OtherMachine`) and one
+  without its head (`error.NoFirstLine`), and returns the head, the history and how it ended
+  (`Kept`). `replayHosted` replays the history; `courseTurns` with the head's turns, budget and
+  options runs a round again, with what each turn knew, and no exploration. `writeKept` writes a
+  violation's history in the same form.
+- **Another course.** Each message of a history holds the check of what it led to, the hashes a
+  line of a message log holds, and `replayHosted` holds what each message leads to to it: a
+  replay that takes another course, of an app core or a world that answers otherwise, ends as
+  the violation that names the entry of the message where the two part, and the part
+  (`test/history_test.zig`).
 
 The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the compiled
 machine `M`. What it needs to know about a project comes from the project's `World`.

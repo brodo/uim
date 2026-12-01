@@ -396,6 +396,16 @@ violation of an exploration names its round and the turns of its session, which
 `S.courseTurns` runs again. A process that ends in an assertion inside a session names the session
 and its history on the standard error as it ends (architecture.md, section 5.1).
 
+To run such a session again in a later process, keep its history in a file as it goes: a
+session on real threads with `S.simulateHostedKeeping(gpa, io, &maker, seed, budget, .{}, keep,
+&reached)`,
+an exploration with `.keep = keep` in its budget, where `keep` is `.{ .io = io, .dir = dir }`. A
+session that ends at a violation leaves `history-<seed>.jsonl` (`history-round-of-<seed>.jsonl`
+for a round) in `dir`, and one an assertion ends leaves it as far as it came; `S.readKept` reads
+it back, `S.replayHosted` replays its history, and a round's turns, with what each knew, run it
+again with `S.courseTurns`. A replay whose core or world answers otherwise than the file holds
+ends at the entry where the two part.
+
 **A request that changed while its call ran** is a violation of its own, which names the call:
 `the request of Op.Add #2 changed while its call ran: …`. What a call's request points at lives,
 unchanged, until the call ends ([hooks.md](hooks.md), `prepare`). As a call is made, the

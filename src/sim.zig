@@ -113,6 +113,7 @@ const host_mod = @import("host.zig");
 const Instant = @import("def.zig").Instant;
 const Secret = @import("def.zig").Secret;
 const message_log = @import("message_log.zig");
+const kept_file = @import("kept.zig");
 
 /// The `Io` a session through a host runs on where its seed gives its course
 /// (`Simulation(M).simulateScheduled`): see scheduled.zig.
@@ -5152,6 +5153,8 @@ pub fn Simulation(comptime M: type) type {
             sim: ?*const Simulator = null,
             /// The session through a host.
             hosted: ?*Session = null,
+            /// The file the session writes its history to as it goes, where it keeps one.
+            kept: ?[]const u8 = null,
             entered: sessions.Session = undefined,
             place: sessions.Place = null,
 
@@ -5278,6 +5281,8 @@ pub fn Simulation(comptime M: type) type {
             /// the session's lock, which is kept, where it comes free within a short time: the
             /// thread that ends the process may hold it.
             fn history(n: *const Named, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                if (n.kept) |file| try w.print("  its history is written to the file {s} as it goes: readKept " ++
+                    "reads it back, and replayHosted replays it\n", .{file});
                 const s = n.hosted orelse return w.writeAll("  it has not begun\n");
                 if (n.sim) |sim| try w.print("  its features{s}: {f}\n", .{
                     if (sim.options.swarm.messages == null) "" else " now",
@@ -5326,6 +5331,11 @@ pub fn Simulation(comptime M: type) type {
             /// null none, and 0 is refused (`InputError.ReplayEveryZero`). A replay costs the
             /// round's messages again, on the app core alone.
             replay_every: ?usize = 1,
+            /// Where each round writes its history as it goes, null for nowhere: the file
+            /// `history-round-of-<seed>.jsonl` of each seed, which each round writes anew, with
+            /// its turns and what each knew. It stays where a round ended at a violation, or where
+            /// an assertion ended the process in one, and is deleted otherwise.
+            keep: ?Keep = null,
         };
 
         /// The points the explorations of all the seeds reached together, each with its
@@ -6257,8 +6267,9 @@ pub fn Simulation(comptime M: type) type {
             start: struct { seed: u64, world: u64 },
             /// The runtime received a message, as a log has it: an outcome holds what its
             /// executor returned. `own` is set for a message the session sent and that led to
-            /// an event.
-            message: struct { input: Rt.Input, own: ?Own = null },
+            /// an event, and `check` once the runtime handled it: a hash of each part of what
+            /// it led to, as a message log holds it, which a replay holds what it leads to to.
+            message: struct { input: Rt.Input, own: ?Own = null, check: ?Log.Check = null },
             /// The world is handed the calls the runtime holds (`World.calls`).
             calls,
             /// An executor ran the effect at `step` of the call `id`, with the effect's request
@@ -6363,6 +6374,9 @@ pub fn Simulation(comptime M: type) type {
             /// Where an exploration found it (`exploreScheduled`); null for a session of a seed
             /// alone.
             round: ?InRound = null,
+            /// The name of the file in the directory of a `Keep` its session wrote its history to
+            /// as it went, which `readKept` reads back; null where it kept none.
+            kept: ?[]const u8 = null,
 
             /// The round of an exploration a violation was found in. It is not made shorter: the
             /// session of its turns, with as many messages and the options, takes the same course
@@ -6394,7 +6408,15 @@ pub fn Simulation(comptime M: type) type {
                 const problem = try a.dupe(u8, v.problem);
                 const history = typed.clone(a, v.history);
                 const round = typed.clone(a, v.round);
-                return .{ .arena = arena, .seed = v.seed, .problem = problem, .history = history, .round = round };
+                const kept = typed.clone(a, v.kept);
+                return .{
+                    .arena = arena,
+                    .seed = v.seed,
+                    .problem = problem,
+                    .history = history,
+                    .round = round,
+                    .kept = kept,
+                };
             }
 
             fn of(
@@ -6429,6 +6451,8 @@ pub fn Simulation(comptime M: type) type {
                     try Turn.writeList(r.turns, w);
                     try w.writeAll("\n");
                 }
+                if (v.kept) |name| try w.print("  its history is kept in the file {s}, which readKept reads back, " ++
+                    "its turns with what each knew, and replayHosted replays\n", .{name});
                 try w.print("  the history, {d} entries:", .{v.history.len});
                 for (v.history) |entry| try w.print("\n  {f}", .{entry});
             }
@@ -6507,6 +6531,10 @@ pub fn Simulation(comptime M: type) type {
             arrived: usize = 0,
             /// In an exploration, a hash of the history so far (`course`).
             trace: u64 = 0,
+            /// The entry of the message the runtime handles now, whose check `led` sets.
+            heard_at: ?usize = null,
+            /// The file the session writes its history to as it goes, where it keeps one.
+            keeper: ?*Keeper = null,
             /// It keeps its history, which it returns as it ends: where it runs on a scheduler or
             /// ends at a violation, unless an exploration runs it and keeps no history.
             keeps_history: bool = true,
@@ -6574,6 +6602,7 @@ pub fn Simulation(comptime M: type) type {
             fn record(s: *Session, entry: HistoryEntry) Allocator.Error!void {
                 const a = s.arena.allocator();
                 try s.history.append(a, typed.clone(a, entry));
+                if (s.keeper) |k| k.write(.entry, entry);
                 // In an exploration, the course so far, which a round compares with its prefix's.
                 if (s.sim.explorer != null) {
                     var h: std.hash.Wyhash = .init(s.trace);
@@ -6874,6 +6903,7 @@ pub fn Simulation(comptime M: type) type {
                     i -= 1;
                     if (s.history.items[i] == .message) {
                         s.history.items[i].message.own = own;
+                        if (s.keeper) |k| k.annotate(.own, .{ .entry = i, .own = own });
                         break;
                     }
                 }
@@ -7449,6 +7479,7 @@ pub fn Simulation(comptime M: type) type {
                 if (s.over) return;
                 s.sim.hear(input, s.last);
                 s.record(.{ .message = .{ .input = input } }) catch s.stop("the simulator ran out of memory");
+                s.heard_at = s.history.items.len - 1;
             }
 
             /// The runtime's recorder: what the message led to, a refusal the host drops among
@@ -7461,6 +7492,13 @@ pub fn Simulation(comptime M: type) type {
                 if (!holding) s.lock();
                 defer if (!holding) s.unlock();
                 if (s.over) return;
+                // The message the runtime handled is the one it was heard last.
+                if (s.heard_at) |i| {
+                    const check: Log.Check = .of(what);
+                    s.history.items[i].message.check = check;
+                    if (s.keeper) |k| k.annotate(.check, .{ .entry = i, .check = check });
+                    s.heard_at = null;
+                }
                 s.sim.ledHosted(what.event, what.started, s.last) catch |e| switch (e) {
                     error.Violation => s.stop(s.sim.problem),
                     error.OutOfMemory => s.stop("the simulator ran out of memory"),
@@ -7608,7 +7646,27 @@ pub fn Simulation(comptime M: type) type {
             options: Options,
         ) !?HostedViolation {
             var reached: PointSet = .{};
-            return hostedOn(gpa, io, maker, seed, budget, options, &reached);
+            return hostedOn(gpa, io, maker, seed, budget, options, &reached, null);
+        }
+
+        /// `simulateHostedWith`, and the session writes its history to a file in the directory
+        /// of `keep` as it goes, `history-<seed>.jsonl`, a line as each entry is recorded: what
+        /// an assertion that ends the process leaves, which `readKept` reads back in a later
+        /// process and `replayHosted` replays. A session that keeps every invariant deletes it
+        /// as it ends; the violation of one that does not names it (`HostedViolation.kept`). A
+        /// file that can't be written is left out, and the session runs on. The points it reached
+        /// are added to `reached`, as `simulateHostedCounting` adds them.
+        pub fn simulateHostedKeeping(
+            gpa: Allocator,
+            io: std.Io,
+            maker: anytype,
+            seed: u64,
+            budget: usize,
+            options: Options,
+            keep: Keep,
+            reached: *PointSet,
+        ) !?HostedViolation {
+            return hostedOn(gpa, io, maker, seed, budget, options, reached, keep);
         }
 
         /// `simulateHosted`, and the points the session reached are added to `reached`: a view
@@ -7627,7 +7685,7 @@ pub fn Simulation(comptime M: type) type {
             budget: usize,
             reached: *PointSet,
         ) !?HostedViolation {
-            return hostedOn(gpa, io, maker, seed, budget, .{}, reached);
+            return hostedOn(gpa, io, maker, seed, budget, .{}, reached, null);
         }
 
         /// A session through a host on the threads of `io`, with `options`, whose points are
@@ -7640,11 +7698,14 @@ pub fn Simulation(comptime M: type) type {
             budget: usize,
             options: Options,
             reached: *PointSet,
+            keep: ?Keep,
         ) !?HostedViolation {
             try refuseSwarm(options.swarm);
             var locked: Locked = .{ .parent = gpa, .io = io };
             const turns: []const Turn = &.{.{ .at = 0, .seed = seed }};
-            const asked: Asked = .{ .turns = turns, .budget = budget, .options = options };
+            var name: [64]u8 = undefined;
+            const kept = std.fmt.bufPrint(&name, "history-{d}.jsonl", .{seed}) catch unreachable;
+            const asked: Asked = .{ .turns = turns, .budget = budget, .options = options, .keep = keep, .kept = kept };
             const went = try sessionOn(gpa, locked.allocator(), io, null, null, maker, asked);
             reached.add(&went.reached);
             return went.violation(seed);
@@ -7681,6 +7742,8 @@ pub fn Simulation(comptime M: type) type {
             switches: u64,
             /// A hash of the tasks the scheduler changed to, in order.
             order: u64,
+            /// The file its history is kept in, where it ended at a violation and kept one.
+            kept: ?[]const u8 = null,
 
             pub fn deinit(c: Course) void {
                 c.arena.deinit();
@@ -7693,7 +7756,7 @@ pub fn Simulation(comptime M: type) type {
                     c.arena.deinit();
                     return null;
                 };
-                return .{ .arena = c.arena, .seed = c.seed, .problem = problem, .history = c.history };
+                return .{ .arena = c.arena, .seed = c.seed, .problem = problem, .history = c.history, .kept = c.kept };
             }
 
             /// Did the two sessions take the same course? The same history, entry by entry, with
@@ -7804,6 +7867,9 @@ pub fn Simulation(comptime M: type) type {
             /// place in the maker's `scripts`, where it has one.
             script: ?*const Script = null,
             script_index: ?u32 = null,
+            /// Where the session writes its history as it goes, and the name of its file.
+            keep: ?Keep = null,
+            kept: []const u8 = "",
 
             fn seed(asked: *const Asked) u64 {
                 return asked.turns[0].seed;
@@ -7881,6 +7947,12 @@ pub fn Simulation(comptime M: type) type {
                 const history: []const HistoryEntry = if (reached.session) |session| session.history.items else &.{};
                 const problem = try std.fmt.allocPrint(arena.allocator(), "{f}", .{scheduled.waits()});
                 const kept = typed.clone(arena.allocator(), history);
+                // The file of its history ends here, and stays.
+                var file: ?[]const u8 = null;
+                if (reached.session) |session| if (session.keeper) |k| {
+                    if (k.opened()) file = try arena.allocator().dupe(u8, k.name());
+                    k.close(problem);
+                };
                 return .{
                     .arena = arena,
                     .seed = seed,
@@ -7890,6 +7962,7 @@ pub fn Simulation(comptime M: type) type {
                     .tasks = scheduled.started,
                     .switches = scheduled.switches,
                     .order = scheduled.course,
+                    .kept = file,
                 };
             };
             task.await(io);
@@ -7903,6 +7976,7 @@ pub fn Simulation(comptime M: type) type {
                 .tasks = scheduled.started,
                 .switches = scheduled.switches,
                 .order = scheduled.course,
+                .kept = went.kept,
             };
         }
 
@@ -8031,6 +8105,8 @@ pub fn Simulation(comptime M: type) type {
             const total = budget.total_messages orelse std.math.maxInt(usize);
             const scripts = comptime scriptsOf(@TypeOf(maker.*));
             ex.scripts = scripts;
+            const kept = try std.fmt.allocPrint(gpa, "history-round-of-{d}.jsonl", .{seed});
+            defer gpa.free(kept);
             // Each script runs first, as a round of its own that sends nothing after it: its end
             // is a place the rounds go on from (`Explorer.pin`).
             var scripted: usize = 0;
@@ -8072,6 +8148,8 @@ pub fn Simulation(comptime M: type) type {
                     .round = .{ .seed = seed, .budget = budget, .number = rounds },
                     .script = if (scripts.len == 0) null else if (takes) |i| &scripts[i] else null,
                     .script_index = takes,
+                    .keep = budget.keep,
+                    .kept = kept,
                 });
                 if (course.problem != null) {
                     var found = course.violation().?;
@@ -8112,6 +8190,8 @@ pub fn Simulation(comptime M: type) type {
             problem: ?[]const u8,
             history: []const HistoryEntry,
             reached: PointSet,
+            /// The file the history is kept in, where the session ended at a violation.
+            kept: ?[]const u8 = null,
 
             fn of(gpa: Allocator, session: *const Session) Allocator.Error!Went {
                 var arena: ArenaAllocator = .init(gpa);
@@ -8120,7 +8200,17 @@ pub fn Simulation(comptime M: type) type {
                 const problem = if (session.problem) |problem| try a.dupe(u8, problem) else null;
                 const whole = problem != null or (session.scheduled != null and session.keeps_history);
                 const history: []const HistoryEntry = if (whole) typed.clone(a, session.history.items) else &.{};
-                return .{ .arena = arena, .problem = problem, .history = history, .reached = session.points() };
+                const kept = if (problem == null) null else if (session.keeper) |k|
+                    (if (k.opened()) try a.dupe(u8, k.name()) else null)
+                else
+                    null;
+                return .{
+                    .arena = arena,
+                    .problem = problem,
+                    .history = history,
+                    .reached = session.points(),
+                    .kept = kept,
+                };
             }
 
             fn violation(w: Went, seed: u64) ?HostedViolation {
@@ -8128,7 +8218,7 @@ pub fn Simulation(comptime M: type) type {
                     w.arena.deinit();
                     return null;
                 };
-                return .{ .arena = w.arena, .seed = seed, .problem = problem, .history = w.history };
+                return .{ .arena = w.arena, .seed = seed, .problem = problem, .history = w.history, .kept = w.kept };
             }
         };
 
@@ -8225,6 +8315,25 @@ pub fn Simulation(comptime M: type) type {
                 } },
                 .sim = &sim,
                 .hosted = &session,
+            };
+            // The file of its history, written as it goes: what an assertion leaves.
+            if (asked.keep) |keep| {
+                session.keeper = try Keeper.create(a, keep, asked.kept, .{
+                    .machine = M.digest,
+                    .seed = seed,
+                    .budget = budget,
+                    .options = options,
+                    .turns = asked.turns,
+                    .threads = scheduled == null,
+                    .script = asked.script_index,
+                    .round = if (asked.round) |r| .{ .seed = r.seed, .number = r.number } else null,
+                });
+                if (session.keeper.?.opened()) named.kept = asked.kept;
+            }
+            // Ends the file where the session ends: it stays where the session ended at a violation.
+            defer if (session.keeper) |k| {
+                k.close(session.problem);
+                a.destroy(k);
             };
             named.enter();
             defer named.leave();
@@ -8418,6 +8527,176 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
+        // ---- a history kept in a file ----
+
+        /// Where a session keeps its history as a file it writes as it goes: a directory, and the
+        /// `Io` that writes to it, of real files, whatever `Io` the session runs on
+        /// (`simulateHostedKeeping`, `Budget.keep`).
+        pub const Keep = kept_file.Keep;
+
+        /// The first line of a kept history: what ran.
+        pub const Head = struct {
+            /// The digest of the machine (`M.digest`): a history of another is refused.
+            machine: u64,
+            /// The seed of the session: of its first turn.
+            seed: u64,
+            /// How many messages it chose before a quit of its own.
+            budget: usize,
+            options: Options,
+            /// Its turns, each with what it knew where it prefers what was not reached: a round
+            /// of an exploration runs again by them (`courseTurns`), without its exploration. A
+            /// session of a seed alone has one.
+            turns: []const Turn,
+            /// It ran on real threads (`simulateHostedKeeping`); else on a scheduler.
+            threads: bool = false,
+            /// The script it took first, by its place in the maker's `scripts`, null for none.
+            script: ?u32 = null,
+            /// The round of an exploration it was: the exploration's seed and its number.
+            round: ?struct { seed: u64, number: usize } = null,
+        };
+
+        /// How a kept session ended: at the invariant that did not hold, or at none.
+        pub const KeptEnd = struct { problem: ?[]const u8 };
+
+        /// What each line of a kept history holds, by the one member of its object: the head
+        /// first, then an entry of the history as it is recorded, the answer the session's own
+        /// message must lead to and the check of what a message led to, each of an entry by its
+        /// place, and the end, where the session came to one.
+        const Line = enum { head, entry, own, check, end };
+
+        const OwnOf = struct { entry: usize, own: Own };
+        const CheckOf = struct { entry: usize, check: Log.Check };
+
+        /// The file a session writes its history to, a line of JSON as each entry is recorded
+        /// and flushed with it, so that a process an assertion ends leaves every entry up to it.
+        /// A write that fails leaves the rest out.
+        const Keeper = struct {
+            file: kept_file.File,
+
+            fn create(a: Allocator, keep: Keep, file: []const u8, head: Head) Allocator.Error!*Keeper {
+                const k = try a.create(Keeper);
+                k.file.open(keep, file);
+                k.write(.head, head);
+                return k;
+            }
+
+            fn opened(k: *const Keeper) bool {
+                return k.file.opened;
+            }
+
+            fn name(k: *const Keeper) []const u8 {
+                return k.file.name;
+            }
+
+            fn write(k: *Keeper, comptime line: Line, value: anytype) void {
+                const w = k.file.writer() orelse return;
+                writeLine(w, line, value) catch k.file.failedWrite();
+            }
+
+            fn annotate(k: *Keeper, comptime line: Line, value: anytype) void {
+                k.write(line, value);
+            }
+
+            /// Writes the end and closes the file; it stays where the session ended at
+            /// `problem`, and is deleted where it ended at none.
+            fn close(k: *Keeper, problem: ?[]const u8) void {
+                if (k.file.closed) return;
+                k.write(.end, KeptEnd{ .problem = problem });
+                k.file.close(problem != null);
+            }
+        };
+
+        /// `{"<line>":<value>}` and the newline, flushed.
+        fn writeLine(w: *std.Io.Writer, comptime line: Line, value: anytype) std.Io.Writer.Error!void {
+            try w.print("{{\"{t}\":", .{line});
+            var jw: std.json.Stringify = .{ .writer = w };
+            try message_log.writeValue(&jw, value);
+            try w.writeAll("}\n");
+            try w.flush();
+        }
+
+        /// Writes the history of `v` as a kept history is written, with the head `head` and the
+        /// end at its problem: what `readKept` reads back, as of a session that wrote it.
+        pub fn writeKept(w: *std.Io.Writer, head: Head, v: *const HostedViolation) std.Io.Writer.Error!void {
+            try writeLine(w, .head, head);
+            for (v.history) |entry| try writeLine(w, .entry, entry);
+            try writeLine(w, .end, KeptEnd{ .problem = v.problem });
+        }
+
+        /// A history read back from its file (`readKept`).
+        pub const Kept = struct {
+            arena: ArenaAllocator,
+            head: Head,
+            /// Its entries, each with its session's answer and its check where the file holds
+            /// them: `replayHosted` replays them.
+            history: []const HistoryEntry,
+            /// How it ended; null where the file ends before, as where an assertion ended the
+            /// process: its last entry is then the one it ended in.
+            ended: ?KeptEnd,
+
+            pub fn deinit(k: Kept) void {
+                k.arena.deinit();
+            }
+        };
+
+        pub const ReadKeptError = message_log.ReadError || error{ OtherMachine, EntryOutOfRange };
+
+        /// Reads the text of a file a session kept its history in (`Keep`), up to its last whole
+        /// line: a line cut off, as an assertion may leave, is not read. The head first: a
+        /// history of another machine is refused with `error.OtherMachine`, a text with no head
+        /// with `error.NoFirstLine`.
+        pub fn readKept(gpa: Allocator, text: []const u8) ReadKeptError!Kept {
+            var arena: ArenaAllocator = .init(gpa);
+            errdefer arena.deinit();
+            const a = arena.allocator();
+            var history: std.ArrayList(HistoryEntry) = .empty;
+            var head: ?Head = null;
+            var ended: ?KeptEnd = null;
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |line| {
+                // The part after the last newline is a line cut off, or nothing.
+                if (lines.index == null) break;
+                const options: std.json.ParseOptions = .{ .allocate = .alloc_always, .parse_numbers = false };
+                const json = try std.json.parseFromSliceLeaky(std.json.Value, a, line, options);
+                const object = switch (json) {
+                    .object => |object| object,
+                    else => return error.UnexpectedToken,
+                };
+                if (object.count() != 1) return error.UnexpectedToken;
+                const kind = std.meta.stringToEnum(Line, object.keys()[0]) orelse return error.UnknownField;
+                const value = object.values()[0];
+                if (head == null and kind != .head) return error.NoFirstLine;
+                switch (kind) {
+                    .head => {
+                        if (head != null) return error.UnexpectedToken;
+                        const h = try message_log.valueOf(Head, a, value);
+                        if (h.machine != M.digest) return error.OtherMachine;
+                        head = h;
+                    },
+                    .entry => try history.append(a, try message_log.valueOf(HistoryEntry, a, value)),
+                    .own => {
+                        const x = try message_log.valueOf(OwnOf, a, value);
+                        if (x.entry >= history.items.len or history.items[x.entry] != .message)
+                            return error.EntryOutOfRange;
+                        history.items[x.entry].message.own = x.own;
+                    },
+                    .check => {
+                        const x = try message_log.valueOf(CheckOf, a, value);
+                        if (x.entry >= history.items.len or history.items[x.entry] != .message)
+                            return error.EntryOutOfRange;
+                        history.items[x.entry].message.check = x.check;
+                    },
+                    .end => ended = try message_log.valueOf(KeptEnd, a, value),
+                }
+            }
+            return .{
+                .arena = arena,
+                .head = head orelse return error.NoFirstLine,
+                .history = history.items,
+                .ended = ended,
+            };
+        }
+
         /// Replays the history of a hosted session on a fresh core of `maker` (`simulateHosted`),
         /// on the caller's thread: each message to the runtime and each hook of the world where
         /// the session ran it, an `execute` with its effect's request and subject, and the
@@ -8456,6 +8735,7 @@ pub fn Simulation(comptime M: type) type {
             defer named.leave();
             for (history, 1..) |entry, n| {
                 named.kind.replay_hosted.at = n;
+                again.at = n;
                 again.run(entry) catch |e| switch (e) {
                     error.Violation => return try HostedViolation.of(gpa, again.seed, sim.problem, history[0..n]),
                     else => |other| return other,
@@ -8476,6 +8756,10 @@ pub fn Simulation(comptime M: type) type {
             last: ?*const Shown = null,
             /// The seed of the session.
             seed: u64 = 0,
+            /// The entry it runs, counted from 1.
+            at: usize = 0,
+            /// It holds what each message leads to to the check its entry holds.
+            checks: bool = true,
 
             fn run(r: *Replay, entry: HistoryEntry) Err!void {
                 const sim = r.sim;
@@ -8491,8 +8775,18 @@ pub fn Simulation(comptime M: type) type {
                     .message => |message| {
                         sim.hear(message.input, r.last);
                         const ev = message.input.to(rt);
-                        try sim.ledHosted(ev, rt.takeStarted(), r.last);
-                        _ = rt.takeSources();
+                        const started = rt.takeStarted();
+                        const switched = rt.takeSources();
+                        // What it led to is what it led to in the session: else the two part here.
+                        if (r.checks) if (message.check) |check| {
+                            const led: Rt.Led = .{ .event = ev, .started = started, .switched = switched };
+                            if (Log.Check.differs(check, .of(led))) |part| return sim.violate(
+                                "replayed, the message of entry {d} led otherwise than in its history, in its {t}: " ++
+                                    "the replay takes another course from there",
+                                .{ r.at, part },
+                            );
+                        };
+                        try sim.ledHosted(ev, started, r.last);
                         if (ev == .shown) {
                             _ = r.last_arena.reset(.retain_capacity);
                             const copy = try r.last_arena.allocator().create(Shown);

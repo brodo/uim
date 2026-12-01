@@ -191,7 +191,12 @@ The API of each part is described at the top of its file and on its declarations
   call of its operation ended as, runs its seeds at once, each on a thread of its own with
   cores its maker makes there, and returns the points every seed missed, how many seeds reached
   each other point, and the violation of the first seed in its list that found one, named by its
-  round and the turns that take the same course to it. A way of a route has a point where some
+  round and the turns that take the same course to it; a round that comes to a place of its
+  prefix by another course than the session that kept it is a violation. A session on real
+  threads and a round of an exploration write their history to a file as they go (`Keep`), which
+  a process an assertion ended leaves, and which a later one reads back (`readKept`), replays,
+  holding each message to the check of what it led to, and runs again by the round's turns,
+  with what each knew. A way of a route has a point where some
   place takes it, tried at compile time, and a maker names the points no round can reach, which
   an exploration takes as settled and holds against every round. A session that kept every
   invariant is replayed through its message log on a fresh core of its maker, and the first
@@ -203,6 +208,8 @@ The API of each part is described at the top of its file and on its declarations
 - `src/sessions.zig`: `sim.sessions`, the sessions of the simulator that run now, which a
   process that ends in one writes to its standard error, by a handler of the signal of an abort
   or by the panic handler of a program (`sim.panic`)
+- `src/kept.zig`: the file a session of the simulator keeps its history in as it goes, in a
+  directory its caller names (`Keep`)
 - `src/scheduled.zig`: `sim.Scheduled`, an `std.Io` for threading and the time whose tasks run
   as fibers on the thread that made it, one at a time, in an order its seed gives, with a time
   of its own; where every task waits it says who waits for what. It runs on aarch64 and x86_64

@@ -41,7 +41,7 @@ pub fn build(b: *std.Build) void {
         "test/request_contract_test.zig",      "test/sim_values_test.zig",         "test/cancel_of_test.zig",
         "test/model_opens_test.zig",           "test/refusals_test.zig",           "test/abi_payload_test.zig",
         "test/payload_names_test.zig",         "test/invariant_faults_test.zig",   "test/offers_test.zig",
-        "test/stopped_internal_test.zig",      "test/unrouted_internal_test.zig",
+        "test/stopped_internal_test.zig",      "test/unrouted_internal_test.zig",  "test/history_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -180,6 +180,39 @@ pub fn build(b: *std.Build) void {
             run.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
             for (case.names) |text| run.expectStdErrMatch(text);
             test_step.dependOn(&run.step);
+        }
+
+        // A session that keeps its history in a file as it goes leaves it where the assertion
+        // ends the process; a later process reads it back and replays it to the same assertion,
+        // and a round's turns, with what each knew, run it again (`Keep`, `readKept`).
+        const program = programs.items[0].exe;
+        const Kept = struct { kind: []const u8, file: []const u8, scheduler: bool = false };
+        for ([_]Kept{
+            .{ .kind = "threads", .file = "history-1.jsonl" },
+            .{ .kind = "explored", .file = "history-round-of-1.jsonl", .scheduler = true },
+        }) |case| {
+            if (case.scheduler and !has_scheduler) continue;
+            const run = b.addRunArtifact(program);
+            run.setName(b.fmt("run ends_in_session {s}, keeping its history", .{case.kind}));
+            run.addArgs(&.{ case.kind, "1", "60" });
+            const dir = run.addOutputDirectoryArg("kept");
+            run.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
+            run.expectStdErrMatch(b.fmt("  its history is written to the file {s} as it goes", .{case.file}));
+            for ([_][]const u8{ "kept", "kept_turns" }) |reads| {
+                // A history of real threads has one turn, of its seed alone, which takes a course
+                // of its own on a scheduler.
+                if (std.mem.eql(u8, reads, "kept_turns") and !case.scheduler) continue;
+                const again = b.addRunArtifact(program);
+                again.setName(b.fmt("run ends_in_session {s} of {s}", .{ reads, case.kind }));
+                again.addArg(reads);
+                again.addDirectoryArg(dir);
+                again.addArg(case.file);
+                again.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
+                again.expectStdErrMatch("panic: reached unreachable code");
+                again.expectStdErrMatch("    result of #3 at step 1\n\n");
+                if (std.mem.eql(u8, reads, "kept")) again.expectStdErrMatch("  a replay of a history of ");
+                test_step.dependOn(&again.step);
+            }
         }
     }
 
