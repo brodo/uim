@@ -518,7 +518,8 @@ window (`Runtime(M).One`).
     `test/windows_spike_test.zig`, `test/stopping_spike_test.zig`, `test/reopen_with_spike_test.zig`,
     `test/at_quit_test.zig`, `test/once_more_test.zig`,
     `test/once_more_ends_test.zig`, `test/ends_call_test.zig`, `test/quiet_error_test.zig`,
-    `test/internal_error_test.zig`, `test/waiting_after_failure_test.zig`, `test/asks_test.zig`,
+    `test/internal_error_test.zig`, `test/stopped_internal_test.zig`,
+    `test/waiting_after_failure_test.zig`, `test/asks_test.zig`,
     `test/asks_cancelling_test.zig`, `test/fallbacks_test.zig`, `test/view_error_test.zig`,
     `test/app_error_test.zig`, `test/task_errors_test.zig`, `test/time_test.zig`,
     `test/late_types_test.zig`, `test/cancel_of_test.zig`, `test/model_opens_test.zig`,
@@ -1345,10 +1346,12 @@ The invariants live in two places:
     each with that reason, but those a call in flight keeps out; none of them is offered, and
     each reason is one the condition can give in the view. Its `covered` is what is over it. An action
     that cancels the calls of an operation is available only where `running` holds a call of it
-    to cancel. The machine never fails and no call ends in `Internal`: the runtime tells its probe the error each call
-    ended with, by the error route it follows, and the simulator, the probe while it runs,
-    reports an `Internal` once, with its cause, at the check after the message the call ended
-    in, whether the route shows the error or is quiet; what the event carries is not read for it.
+    to cancel. The machine never fails and no call ends in `Internal`: the runtime tells its
+    probe the error each call ended with, by the error route it follows, or apart
+    (`stopped_error`) for a call that stops at the close of its window or a quit and follows no
+    route, and the simulator, the probe while it runs, reports an `Internal` once, with its
+    cause, at the check after the message the call ended in, the `finished` among them, whether
+    the route shows the error or is quiet; what the event carries is not read for it.
     No call's request changes while the call runs: the runtime tells its probe of each call as
     it is made, before each of its steps and as it lets go of it, and the simulator takes a copy
     of the request as the call is made, compares the request with it at the others, and reports

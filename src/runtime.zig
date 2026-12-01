@@ -1778,6 +1778,10 @@ pub fn Runtime(comptime M: type) type {
             /// An error route of the machine's, by its place among them, for the error a call of
             /// `op` ended with, whose cause is valid while the probe is told.
             machine_error: struct { op: M.Operation, route: m.Index, @"error": OpError },
+            /// A call of the operation that stops, its window closing or the app quitting, ended
+            /// with the error, and follows no route: the error, whose cause is valid while the
+            /// probe is told.
+            stopped_error: struct { op: M.Operation, @"error": OpError },
             /// A call of the operation ended without an error.
             ended: M.Operation,
             /// A run of the source was turned on.
@@ -4079,7 +4083,12 @@ pub fn Runtime(comptime M: type) type {
             // then its outcome goes where its mode says.
             rt.unlist(box);
             defer rt.freeBox(box);
-            if (box.stopping) return rt.stoppedEnded(box.window);
+            if (box.stopping) {
+                // It follows no route: the probe hears here the error it ended with.
+                const op = box.request.call.op;
+                if (went == .fail) rt.probed(.{ .stopped_error = .{ .op = op, .@"error" = went.fail } });
+                return rt.stoppedEnded(box.window);
+            }
             if (box.request.call.id == rt.quit_call) {
                 // The calls that waited for it begin before the quit goes on.
                 const begun = try rt.beginWaiting();
