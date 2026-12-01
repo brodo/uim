@@ -1086,7 +1086,11 @@ seed gives (**On a scheduler**, below):
   to end it as it does any effect of the shell's it holds (`hold`); a change from
   outside, as the world's `disturb` makes it with the step's seed (`change`); and going on
   until nothing comes by itself, no executor's outcome to come and every message answered,
-  while a call that asks the person waits on (`settle`). A session on a scheduler takes the
+  while a call that asks the person waits on (`settle`); and what must hold there (`check`,
+  `Check`): what the step says holds, in words, and a function of the script's own, handed the
+  maker's world as `World.ptr` points at it, the runtime and what the last event showed, which
+  returns null where it holds and the problem in words where it does not, and sends nothing.
+  A failed check is a step that can't be taken, as below. A session on a scheduler takes the
   steps in order from its start, before it chooses anything, each once its last message was
   answered, and the world answers them as it answers any session, through the host, with every
   invariant checked after every event and each message held to what it must lead to. It plays
@@ -1106,7 +1110,7 @@ seed gives (**On a scheduler**, below):
   session chooses as a session of its seed does, and its turns count their places from there.
   `courseScript(gpa, &maker, &script, budget, options)` runs one with `budget` messages after
   it, and `courseScriptTurns` with turns (`test/scripts_test.zig`). A script needs nothing more
-  of a world than a session does.
+  of a world than a session does: a check is the script's, and no hook of the world's.
 
 An **exploration** (`exploreScheduled(gpa, io, &maker, seeds, budget)`) runs sessions through a
 host on a scheduler, round after round, each going on from where an earlier session reached

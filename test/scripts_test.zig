@@ -335,6 +335,47 @@ test "a script whose step can't be taken fails, naming the step and what was sho
     try expect(std.mem.indexOf(u8, why, named) != null);
 }
 
+/// The vault is open on top, and its world changed from outside: a check of a script, which
+/// reads the world and what was shown.
+fn inVault(a: Allocator, world: *anyopaque, _: *Rt, shown: *const Rt.Shown) Allocator.Error!?[]const u8 {
+    const v: *Vault = @ptrCast(@alignCast(world));
+    const top = shown.windows[0].top().?.view;
+    if (top != .Vault) return try std.fmt.allocPrint(a, "{t} is on top", .{top});
+    if (v.changes == 0) return "the world never changed";
+    return null;
+}
+
+test "a script checks what must hold at a step, and one that doesn't fails naming the step and what was shown" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    const check: S.Step = .{ .check = .{ .what = "the vault is open", .problem = inVault } };
+    var steps: [into.steps.len + 1]S.Step = undefined;
+    @memcpy(steps[0..into.steps.len], into.steps);
+    steps[into.steps.len] = check;
+    const checked: S.Script = .{ .name = "into the vault, checked", .seed = into.seed, .steps = &steps };
+    // A check sends nothing.
+    try expectEqual(into.messages(), checked.messages());
+    const course = try S.courseScript(gpa, &plain, &checked, 0, .{});
+    defer course.deinit();
+    if (course.problem) |p| return unexpected(p);
+    // The same course as the script without the check.
+    const unchecked = try S.courseScript(gpa, &plain, &into, 0, .{});
+    defer unchecked.deinit();
+    try expect(course.eql(&unchecked));
+
+    const at_door: S.Script = .{
+        .name = "checks at the door",
+        .steps = &.{ .{ .send = .{ .action = .knock } }, check },
+    };
+    const failed = try S.courseScript(gpa, &plain, &at_door, 0, .{});
+    defer failed.deinit();
+    const problem = failed.problem orelse return error.TestExpectedViolation;
+    try expectEqualStrings(
+        "the script \"checks at the door\" can't take its step 2 of 2, check that the vault is open: " ++
+            "Door is on top; shown: Door offers quit dial knock",
+        problem,
+    );
+}
+
 test "a script fails an effect with an error, and its route shows the view of the error" {
     if (!Scheduled.supported) return error.SkipZigTest;
     var steps: [into.steps.len + 2]S.Step = undefined;

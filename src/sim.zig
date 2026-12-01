@@ -1464,10 +1464,10 @@ pub fn Simulation(comptime M: type) type {
             seed: u64 = 0,
             steps: []const Step,
 
-            /// How many messages its steps send at most: each but `settle` and `hold`.
+            /// How many messages its steps send at most: each but `settle`, `hold` and `check`.
             pub fn messages(script: *const Script) usize {
                 var n: usize = 0;
-                for (script.steps) |step| n += @intFromBool(step != .settle and step != .hold);
+                for (script.steps) |step| n += @intFromBool(step != .settle and step != .hold and step != .check);
                 return n;
             }
         };
@@ -1498,6 +1498,10 @@ pub fn Simulation(comptime M: type) type {
             /// Goes on until nothing comes by itself: no executor's outcome is to come, and every
             /// message of the session's was answered. A call that waits for the person waits on.
             settle,
+            /// What must hold here: a check the script supplies, of the world, the runtime and
+            /// what the last event showed. One that fails, once no executor's outcome is to
+            /// come, fails the session as a step that can't be taken does. It sends nothing.
+            check: Check,
 
             pub fn format(step: Step, w: *std.Io.Writer) std.Io.Writer.Error!void {
                 switch (step) {
@@ -1521,8 +1525,23 @@ pub fn Simulation(comptime M: type) type {
                     .hold => |effect| if (comptime has_effects) try w.print("hold {t}", .{effect}) else unreachable,
                     .change => |seed| try w.print("change from outside, seed {d}", .{seed}),
                     .settle => try w.writeAll("settle"),
+                    .check => |x| try w.print("check that {s}", .{x.what}),
                 }
             }
+        };
+
+        /// What must hold where a script takes the step (`Step.check`).
+        pub const Check = struct {
+            /// What must hold, as a failure names it: "the window is open".
+            what: []const u8,
+            /// Null where it holds; else what is otherwise, in words allocated in the arena it is
+            /// handed. `world` is what the world wraps (`World.ptr`): the maker's own type.
+            problem: *const fn (
+                arena: Allocator,
+                world: *anyopaque,
+                rt: *Rt,
+                shown: *const Shown,
+            ) Allocator.Error!?[]const u8,
         };
 
         /// An action a script sends, and the payload it sends, or null for one of the
@@ -6385,6 +6404,9 @@ pub fn Simulation(comptime M: type) type {
             script_index: ?u32 = null,
             /// The step of the script it takes next.
             step: usize = 0,
+            /// What the maker's world wraps (`World.ptr`), which a check of the script reads: on
+            /// a scheduler the simulator's world is a wrapper of it.
+            world: *anyopaque,
             /// It took every step of its script, and its last was answered.
             scripted: bool = false,
 
@@ -6402,11 +6424,13 @@ pub fn Simulation(comptime M: type) type {
             };
 
             /// `sim.options.swarm` is one `refuseSwarm` lets through.
-            fn init(sim: *Simulator, io: std.Io, budget: usize) Session {
+            /// `world` is what the maker's world wraps.
+            fn init(sim: *Simulator, io: std.Io, budget: usize, world: *anyopaque) Session {
                 return .{
                     .sim = sim,
                     .io = io,
                     .budget = budget,
+                    .world = world,
                     .features_seed = sim.seed,
                     .arena = .init(sim.gpa),
                     .last_arena = .init(sim.gpa),
@@ -6863,6 +6887,7 @@ pub fn Simulation(comptime M: type) type {
                         .effect => |x| if (comptime has_effects) try s.scriptEffect(x) else unreachable,
                         .hold => |effect| if (comptime has_effects) try s.scriptHold(effect) else unreachable,
                         .change => |seed| if (try s.sim.change(seed)) null else "the world did not change",
+                        .check => |x| try s.scriptCheck(x),
                     };
                     if (s.over) return;
                     if (missing) |why| {
@@ -6871,6 +6896,14 @@ pub fn Simulation(comptime M: type) type {
                     }
                     s.step += 1;
                 }
+            }
+
+            /// What is otherwise where the script's check `x` does not hold, null where it does:
+            /// it reads the world, the runtime and what the last event showed.
+            fn scriptCheck(s: *Session, x: Check) Allocator.Error!?[]const u8 {
+                const sim = s.sim;
+                const shown = s.last orelse return "nothing was shown yet";
+                return x.problem(sim.scratch.allocator(), s.world, sim.rt, shown);
             }
 
             /// The step the script takes next can't be taken, for `why`: a violation that names
@@ -7973,7 +8006,7 @@ pub fn Simulation(comptime M: type) type {
             defer sim.deinit();
             // A point the maker names as one no round can reach is a violation where it is reached.
             sim.never = comptime namedBy(@TypeOf(maker.*));
-            var session: Session = .init(&sim, io, budget);
+            var session: Session = .init(&sim, io, budget, core.world.ptr);
             defer session.deinit();
             // Which effects are the shell's is drawn from a generator of its own, so the
             // session's other choices are those of a session whose executors run every effect.
