@@ -559,8 +559,11 @@ A view can name what it rests on. When that is gone, the machine leaves the view
 - `otherwise` is `.back`, `.home` or a view without required params. A main view names a view.
 - The runtime checks the top view before every `Shown` event: after an action, a result, a
   `notify`. If `holds` is false it goes to `otherwise` and checks again, so a view whose
-  requirement doesn't hold is never shown; opening one leads straight to its `otherwise`.
+  requirement doesn't hold is never on top; opening one leads straight to its `otherwise`.
 - Only the top view is checked. A view lower in the stack is checked when it is on top again.
+  Until then it stays under the views over it, and each `Shown` carries its view model, which the
+  app core builds from a model that may no longer hold what the view rests on (section 3.4). A
+  view that opens over it and rests on the same ground says so in a `requires` of its own.
 - Nothing moves while the machine waits for a blocking call; the check runs when it ends.
 - Nothing moves in a window that closes, nor while the app decides to quit or quits (section 10):
   the views stay as they are, though a call that ended meanwhile took what one rests on. Once a
