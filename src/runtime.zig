@@ -134,6 +134,17 @@ pub const Quit = enum(u32) {
     waiting = 2,
 };
 
+/// What covers an open view of a window's stack.
+pub const Covered = enum(u32) {
+    /// Nothing: it is the top view, which takes the input.
+    none = 0,
+    /// Foldouts, popovers and menus alone: an action it offers is taken, the runtime closing
+    /// them first in the same message.
+    transient = 1,
+    /// A dialog: it takes nothing until the dialog closes.
+    dialog = 2,
+};
+
 /// Why a message was refused.
 pub const RejectedReason = enum(u32) {
     /// The message arrived before `start`, or it is an action or a task and
@@ -638,12 +649,27 @@ pub fn Runtime(comptime M: type) type {
 
         /// An open view as a `Shown` event has it: which view, its kind, its
         /// params and its view model, which the app core built for this
-        /// event. `params` are the runtime's, not a copy.
+        /// event, and what it offers now by its own rules. `params` are the
+        /// runtime's, not a copy. `actions` are the actions its view offers
+        /// now, its own, the global ones it takes and the app's, each by its
+        /// `when` read with the view's params, the error it holds and what the
+        /// app core gives an action of it; a call in flight keeps an action
+        /// out of every entry alike. `withheld` are its actions not offered
+        /// for a reason of their condition, each with its words; no action is
+        /// in both. `form` is its view's form, as `validate` says it now, if
+        /// it has one. `covered` says what is over it: a shell draws each
+        /// view's controls from its entry whatever covers it, and an action of
+        /// an entry `transient` covers is taken, the runtime closing the views
+        /// over it first.
         pub const OpenView = struct {
             view: M.View,
             kind: m.Kind,
             params: M.ViewParams,
             view_model: M.ViewModel,
+            actions: []const M.Action = &.{},
+            withheld: []const Withheld = &.{},
+            form: ?Form = null,
+            covered: Covered = .none,
 
             /// The view model, if the view is `of`.
             pub fn modelOf(open: *const OpenView, comptime of: M.View) ?M.ViewModelOf(of) {
@@ -673,29 +699,27 @@ pub fn Runtime(comptime M: type) type {
         /// its params, and what it shows. `stack` is its open views, the
         /// bottom one first and the top one last, empty while a blocking call
         /// of its own runs before its first view: render each from its entry,
-        /// and enable exactly `actions`, those of the top view, the global
-        /// ones and the app's; with no view open, the action that closes and
-        /// the app's. `withheld` are the actions of the top view not offered
-        /// for a reason of their condition, each with its words; no action is
-        /// in both. An action whose condition names no reasons or can't hold
-        /// in the view, one a call keeps out and a submit whose form is not
-        /// valid are in neither. `revision` changes whenever its view stack
-        /// changes; the shell passes it back with `send`, `edit` and `slice`.
-        /// `error` is the runtime's, not a copy. `form` is the form of the top
-        /// view, if it has one. `closing` says that a close waits for its
-        /// calls to end: it offers no action but the one that quits. `front` counts the windows the
-        /// app opened or brought to the front up to its last time: a shell
-        /// brings forward, in the order of their numbers, the windows whose
-        /// number grew since it drew them.
+        /// its controls by what the entry offers and withholds. `actions` are
+        /// what a send to the window takes now: those the top view offers, and
+        /// those a view under it offers that only transient views cover and
+        /// the top view doesn't take; with no view open, the action that
+        /// closes and the app's. An action whose condition names no reasons
+        /// or can't hold in the view, one a call keeps out and a submit whose
+        /// form is not valid are offered and withheld by no entry. `revision`
+        /// changes whenever its view stack changes; the shell passes it back
+        /// with `send`, `edit` and `slice`. `error` is the runtime's, not a
+        /// copy. `closing` says that a close waits for its calls to end: it
+        /// offers no action but the one that quits. `front` counts the
+        /// windows the app opened or brought to the front up to its last
+        /// time: a shell brings forward, in the order of their numbers, the
+        /// windows whose number grew since it drew them.
         pub const OpenWindow = struct {
             id: u64,
             kind: M.WindowKind,
             params: M.Window,
             stack: []const OpenView,
             @"error": ?ErrorInfo,
-            form: ?Form,
             actions: []const M.Action,
-            withheld: []const Withheld,
             revision: u64,
             closing: bool,
             front: u64,
@@ -789,8 +813,9 @@ pub fn Runtime(comptime M: type) type {
 
         /// The event of a machine of one kind, which names no windows, as a
         /// driver of its one window reads it, such as a test that sends one
-        /// message after another: its window's stack, error, form, actions
-        /// and revision as the shown event, and `waiting` where the window
+        /// message after another: its window's stack, error, actions and
+        /// revision as the shown event, the form and what is withheld of its
+        /// top view as its entry says, and `waiting` where the window
         /// has no view while a blocking call runs, as at a start that waits.
         /// `window` is the id of the one window: the start opens it, and it
         /// never closes.
@@ -866,12 +891,13 @@ pub fn Runtime(comptime M: type) type {
                     const w = s.window(main_window).?;
                     if (w.stack.len == 0) return .waiting;
                     const out = must(rt.shown_arena.allocator().create(One.Shown));
+                    const on_top = &w.stack[w.stack.len - 1];
                     out.* = .{
                         .stack = w.stack,
                         .@"error" = w.@"error",
-                        .form = w.form,
+                        .form = on_top.form,
                         .actions = w.actions,
-                        .withheld = w.withheld,
+                        .withheld = on_top.withheld,
                         .running = s.running,
                         .revision = w.revision,
                         .quit = s.quit,
@@ -1712,15 +1738,16 @@ pub fn Runtime(comptime M: type) type {
             }
         };
 
-        /// What the app core gives the actions of the top view of a window, or the app's
-        /// actions in none, which a `when` reads.
+        /// What the app core gives the actions of an open view of a window, the one at `at` of
+        /// its stack, or the app's actions in none, which a `when` reads.
         const GivenCx = struct {
             rt: *Self,
             /// Null where no window is: what the app's actions are given.
             w: ?*Window,
+            at: usize = 0,
 
             pub fn of(x: GivenCx, comptime view: ?M.View, comptime action: M.Action) M.GivenOf(view, action) {
-                return x.rt.givenIn(x.w, view, action);
+                return x.rt.givenIn(x.w, x.at, view, action);
             }
         };
 
@@ -2013,6 +2040,8 @@ pub fn Runtime(comptime M: type) type {
         /// as the fields of a context: those of `M.GivenOf(view, action)`, null where it gives
         /// a null.
         const Given = struct {
+            /// The place in the stack of the view it was asked for, 0 for the app.
+            at: usize,
             view: ?M.View,
             action: M.Action,
             context: M.Context,
@@ -2097,7 +2126,7 @@ pub fn Runtime(comptime M: type) type {
 
         /// What a window has: its id and its params, its stack of open views
         /// and the revision that counts its changes, the error it shows and
-        /// its slot of blocking and detached calls, the form of its top view
+        /// its slot of blocking and detached calls, the forms of its open views
         /// with the edits and refusals of each form, its live state and the
         /// answers of the projections read in it, whether a close waits for
         /// its calls, and when it last came to the front.
@@ -2114,9 +2143,10 @@ pub fn Runtime(comptime M: type) type {
             stack: Stack = .{},
             /// Counts the changes of the view stack.
             revision: u64 = 0,
-            /// The form of the top view as `validate` said it last, in
-            /// `form_arena`. Null when it is to be asked again, as the live state is.
-            form: ?Form = null,
+            /// The forms of its open views as `validate` said them last, each in `form_arena`;
+            /// asked again once `forms_stand` is false, as the live state is.
+            forms: std.ArrayList(*Form) = .empty,
+            forms_stand: bool = false,
             form_arena: ArenaAllocator,
             /// How many edits of each form the runtime has received in the session.
             edits: [form_names.len]u64 = @splat(0),
@@ -2131,8 +2161,9 @@ pub fn Runtime(comptime M: type) type {
             /// `answered_arena`. Forgotten with the live state.
             answered: std.ArrayList(Answered) = .empty,
             answered_arena: ArenaAllocator,
-            /// What the app core gave the actions of its top view while the live state
-            /// stands, in `answered_arena`. Forgotten with the live state.
+            /// What the app core gave the actions of its open views while the live state
+            /// stands, by their place in the stack, in `answered_arena`. Forgotten with the
+            /// live state.
             given: std.ArrayList(Given) = .empty,
 
             /// The window as a hook is handed it.
@@ -2369,12 +2400,32 @@ pub fn Runtime(comptime M: type) type {
             comptime action: M.Action,
         ) M.GivenOf(view, action) {
             const w: ?*Window = if (view == null) null else rt.openWindow(window.?).?;
-            return rt.givenIn(w, view, action);
+            const at = if (w) |open| open.stack.len - 1 else 0;
+            return rt.givenIn(w, at, view, action);
         }
 
-        fn givenIn(rt: *Self, in: ?*Window, comptime view: ?M.View, comptime action: M.Action) M.GivenOf(view, action) {
+        /// What the app core gives `action` where `view`, the open view at `index` of the stack
+        /// of the open window `window`, takes it, with that view's params, as `givenOf` says it
+        /// of the top view.
+        pub fn givenAt(
+            rt: *Self,
+            window: u64,
+            index: usize,
+            comptime view: M.View,
+            comptime action: M.Action,
+        ) M.GivenOf(view, action) {
+            return rt.givenIn(rt.openWindow(window).?, index, view, action);
+        }
+
+        fn givenIn(
+            rt: *Self,
+            in: ?*Window,
+            at: usize,
+            comptime view: ?M.View,
+            comptime action: M.Action,
+        ) M.GivenOf(view, action) {
             const G = M.GivenOf(view, action);
-            const context = rt.givenContext(in, view, action);
+            const context = rt.givenContext(in, at, view, action);
             var out: G = undefined;
             inline for (@typeInfo(G).@"struct".field_names, @typeInfo(G).@"struct".field_types) |name, F| {
                 // A field it gives as a `T` is never null.
@@ -2383,36 +2434,46 @@ pub fn Runtime(comptime M: type) type {
             return out;
         }
 
-        /// What the app core gives `action` where `view` takes it in `in`, or the app's action
-        /// in none for a null `view`, as the fields of a context: kept, or asked and kept.
-        fn givenContext(rt: *Self, in: ?*Window, view: ?M.View, action: M.Action) M.Context {
+        /// What the app core gives `action` where `view`, the view at `at` of the stack of `in`,
+        /// takes it, with that view's params, or the app's action in none for a null `view`, as
+        /// the fields of a context: kept per place in the stack, or asked and kept.
+        fn givenContext(rt: *Self, in: ?*Window, at: usize, view: ?M.View, action: M.Action) M.Context {
+            const in_stack = if (view == null) 0 else at;
             const kept = if (in) |w| &w.given else &rt.app_given;
-            for (kept.items) |g| if (sameView(g.view, view) and g.action == action) return g.context;
+            for (kept.items) |g| {
+                if (g.at == in_stack and sameView(g.view, view) and g.action == action) return g.context;
+            }
             const arena = if (in) |w| &w.answered_arena else &rt.app_answered_arena;
             const a = arena.allocator();
-            // Only the top view of a window asks for what its actions are given.
             const params: ?M.ViewParams = if (view) |v| blk: {
-                const frame = in.?.top().?;
-                assert(frame.view == v);
+                const frame = in.?.stack.held[at].frame;
+                assert(at < in.?.stack.len and frame.view == v);
                 break :blk frame.params;
             } else null;
             const window: ?M.WindowRef = if (in) |w| w.ref() else null;
             const context = rt.app.vtable.given(a, rt.app.ptr, window, view, action, params, rt.running(a));
-            must(kept.append(a, .{ .view = view, .action = action, .context = context }));
+            must(kept.append(a, .{ .at = in_stack, .view = view, .action = action, .context = context }));
             return context;
         }
 
-        /// The fields of what the app core gives the action `info` of `view`, the top view of
-        /// `in`, or the app's in none, set in `context`, each copied to the message's scratch
-        /// memory: a field it gives as null too, as the action's `when` read it. The answer is
-        /// the one its availability read, while the live state stands.
-        fn mergeGiven(rt: *Self, context: *M.Context, in: ?*Window, view: ?M.View, info: *const m.Accepted) void {
+        /// The fields of what the app core gives the action `info` of `view`, the view at `at`
+        /// of the stack of `in`, or the app's in none, set in `context`, each copied to the
+        /// message's scratch memory: a field it gives as null too, as the action's `when` read
+        /// it. The answer is the one its availability read, while the live state stands.
+        fn mergeGiven(
+            rt: *Self,
+            context: *M.Context,
+            in: ?*Window,
+            at: usize,
+            view: ?M.View,
+            info: *const m.Accepted,
+        ) void {
             if (comptime !M.has_given) return;
             @setEvalBranchQuota(1_000_000);
             const action = toEnum(M.Action, info.def.action);
-            const at: ?M.View = if (info.app) null else view;
-            inline for (M.given_places) |p| if (sameView(at, p.view) and action == p.action) {
-                const given_context = rt.givenContext(if (info.app) null else in, p.view, p.action);
+            const of: ?M.View = if (info.app) null else view;
+            inline for (M.given_places) |p| if (sameView(of, p.view) and action == p.action) {
+                const given_context = rt.givenContext(if (info.app) null else in, at, p.view, p.action);
                 const a = rt.scratch.allocator();
                 inline for (@typeInfo(p.type).@"struct".field_names) |name| {
                     @field(context, name) = typed.clone(a, @field(given_context, name));
@@ -3159,26 +3220,48 @@ pub fn Runtime(comptime M: type) type {
             return null;
         }
 
-        /// The actions available in the window `window`, as a `shown` event
-        /// lists them, or with no window for null: the app's offered there.
-        /// None for a window that is not open.
+        /// The actions available in the window `window`, what a send to it
+        /// takes, as a `shown` event lists them, or with no window for null:
+        /// the app's offered there. None for a window that is not open.
         pub fn availableActions(rt: *Self, window: ?u64) []const M.Action {
             _ = rt.query.reset(.retain_capacity);
             rt.changed();
-            const id = window orelse return rt.offerApp(rt.query.allocator());
+            const a = rt.query.allocator();
+            const id = window orelse return rt.offerApp(a);
             const w = rt.openWindow(id) orelse return &.{};
-            return rt.offer(w, rt.query.allocator(), false).actions;
+            return rt.takenIn(w, rt.offersOf(w, a, false), a);
+        }
+
+        /// The actions the open view at `index` of the stack of the window
+        /// `window` offers, as its entry of a `shown` event lists them. Valid
+        /// until the next query or message.
+        pub fn offeredAt(rt: *Self, window: u64, index: usize) []const M.Action {
+            _ = rt.query.reset(.retain_capacity);
+            rt.changed();
+            const w = rt.openWindow(window).?;
+            assert(index < w.stack.len);
+            return rt.offerAt(w, index, rt.query.allocator(), false).actions;
+        }
+
+        /// The actions of the open view at `index` of the stack of the window
+        /// `window` withheld for a reason of their condition, each with the
+        /// words of the app core's `whyNot`, as its entry of a `shown` event
+        /// lists them. Valid until the next query or message.
+        pub fn withheldAt(rt: *Self, window: u64, index: usize) []const Withheld {
+            _ = rt.query.reset(.retain_capacity);
+            rt.changed();
+            const w = rt.openWindow(window).?;
+            assert(index < w.stack.len);
+            return rt.offerAt(w, index, rt.query.allocator(), true).withheld;
         }
 
         /// The actions of the top view of the window `window` withheld for a
-        /// reason of their condition, each with the words of the app core's
-        /// `whyNot`, as a `shown` event lists them. Valid until the next query
-        /// or message.
+        /// reason of their condition, as `withheldAt` says them of it; none
+        /// with no view open. Valid until the next query or message.
         pub fn withheld(rt: *Self, window: u64) []const Withheld {
-            _ = rt.query.reset(.retain_capacity);
-            rt.changed();
-            const w = rt.openWindow(window) orelse return &.{};
-            return rt.offer(w, rt.query.allocator(), true).withheld;
+            const depth_now = rt.depth(window);
+            if (depth_now == 0) return &.{};
+            return rt.withheldAt(window, depth_now - 1);
         }
 
         pub fn isAvailable(rt: *Self, window: ?u64, action: M.Action) bool {
@@ -3435,42 +3518,54 @@ pub fn Runtime(comptime M: type) type {
 
         /// An action sent to the window `w`: one of its own, of its top view
         /// or global, or the app's, which acts in no window. With no view
-        /// open, it takes the action that closes and the app's.
+        /// open, it takes the action that closes and the app's. One the top
+        /// view doesn't take is taken by the view nearest the top under it
+        /// that only transient views cover and offers it (`takerUnder`): the
+        /// views over it close first, each as `.back` closes a view.
         fn sendInner(rt: *Self, w: *Window, action: M.Action, payload: M.Payload, revision: ?u64) Broken!Event {
             const a = rt.scratch.allocator();
             const message: Message = .{ .send = action };
             if (w.closing) return rt.sendClosing(w, action, payload, revision);
-            const frame = w.top();
-            const found = if (frame) |f| findAction(f.view, action) else findWithNoView(action);
+            const on_top = w.top();
+            var found = if (on_top) |f| findAction(f.view, action) else findWithNoView(action);
             if (found) |info| if (info.app) return rt.sendAppInner(w, info, payload);
             if (rt.stale(w, message, revision)) |ev| return ev;
-            if (frame == null and found == null) return reject(message, .busy, "no view is open yet");
+            if (on_top == null and found == null) return reject(message, .busy, "no view is open yet");
+            // The place in the stack of the view that takes the action.
+            var at: ?usize = if (on_top == null) null else w.stack.len - 1;
+            if (found == null and on_top != null) if (rt.takerUnder(w, action)) |under| {
+                at = under;
+                found = findAction(w.stack.held[under].frame.view, action);
+            };
             // The view the call a quit runs first asks with takes its actions over any call.
             if (w.slot.busy(found) and !rt.quitAsksIn(w)) return reject(message, .busy, rt.waitingFor(&w.slot));
             const info = found orelse
-                return reject(message, .no_such_action, print(a, "{t} has no action {t}", .{ frame.?.view, action }));
-            const refused = rt.refusal(w, info, rt.liveState());
+                return reject(message, .no_such_action, print(a, "{t} has no action {t}", .{ on_top.?.view, action }));
+            const refused = rt.refusalAt(w, at, info, rt.liveState());
             if (refused) |why| switch (why) {
                 .busy => return reject(message, .busy, rt.waitingFor(&w.slot)),
                 .not_available => |reason| return reject(message, .not_available, withheldFor(a, reason)),
                 .form => {},
             };
             if (wrongPayload(a, info, payload)) |ev| return ev;
-            if (refused != null and refused.? == .form) return rt.refuseSubmit(w, frame.?.view);
+            const frame: ?Frame = if (at) |i| w.stack.held[i].frame else null;
 
             // The action is the window's own, and with no view open it is the one that closes.
             assert(!info.app and (!w.slot.busy(info) or rt.quitAsksIn(w)));
             if (frame == null) assert(info.def.do == .close);
-            w.slot.clearError();
-            // The window's params, then the top view's, then what the action is
-            // given, its constants and the payload. It points into the params,
-            // which outlive this message even if the view or the window closes,
-            // and into the message's copy of what the action is given.
+            // The window's params, then the view's, then what the action is given, its
+            // constants and the payload. It points into the params, which outlive this message
+            // even if the view or the window closes, and into the message's copy of what the
+            // action is given, the answer its availability read before a view closed.
             var context = windowContext(w);
             if (frame) |f| {
                 typed.merge(&context, f.params);
-                rt.mergeGiven(&context, w, f.view, info);
+                rt.mergeGiven(&context, w, at.?, f.view, info);
             }
+            // The transient views over the view that takes it close.
+            if (at) |i| while (w.stack.len > i + 1) rt.pop(w);
+            if (refused != null and refused.? == .form) return rt.refuseSubmit(w, frame.?.view);
+            w.slot.clearError();
             typed.merge(&context, M.actionConstants(.of(info), info.place));
             typed.merge(&context, payload);
             const form: ?M.Form = if (info.def.valid_form)
@@ -3493,7 +3588,8 @@ pub fn Runtime(comptime M: type) type {
             if (info.app) return rt.sendAppInner(null, info, payload);
             if (rt.stale(w, message, revision)) |ev| return ev;
             // No call of the window keeps the quit out: its condition alone does.
-            if (rt.refusal(w, info, rt.liveState())) |why| switch (why) {
+            const at: ?usize = if (w.stack.len == 0) null else w.stack.len - 1;
+            if (rt.refusalAt(w, at, info, rt.liveState())) |why| switch (why) {
                 .not_available => |reason| return reject(message, .not_available, withheldFor(a, reason)),
                 .busy, .form => return reject(message, .busy, "the window is closing"),
             };
@@ -3589,7 +3685,7 @@ pub fn Runtime(comptime M: type) type {
             if (wrongPayload(a, info, payload)) |ev| return ev;
             rt.app_slot.clearError();
             var context: M.Context = .{};
-            rt.mergeGiven(&context, null, null, info);
+            rt.mergeGiven(&context, null, 0, null, info);
             typed.merge(&context, M.actionConstants(.app, info.place));
             typed.merge(&context, payload);
             if (info.def.do == .quit) return rt.quit(to);
@@ -4895,7 +4991,7 @@ pub fn Runtime(comptime M: type) type {
                 index -= 1;
                 const frame = w.stack.held[index].frame;
                 if (viewDef(frame.view).requires == null) continue;
-                if (!M.conditions.requires(frame.view, rt.viewCx(w, frame, rt.liveState()))) return index;
+                if (!M.conditions.requires(frame.view, rt.viewCx(w, index, rt.liveState()))) return index;
             }
             return null;
         }
@@ -5004,24 +5100,27 @@ pub fn Runtime(comptime M: type) type {
             const windows_shown = must(a.alloc(OpenWindow, rt.opened.items.len));
             for (windows_shown, rt.opened.items) |*out, w| {
                 const ref = w.ref();
-                // Every open view shows what the model says now: its view model is built with each event.
+                // Every open view shows what the model says now: its view model is built with each
+                // event, and what it offers.
                 const stack = must(a.alloc(OpenView, w.stack.len));
-                for (stack, w.stack.views()) |*open, fb| open.* = .{
+                const offers = rt.offersOf(w, a, true);
+                for (stack, w.stack.views(), offers, 0..) |*open, fb, offered, i| open.* = .{
                     .view = fb.frame.view,
                     .kind = viewDef(fb.frame.view).kind,
                     .params = fb.frame.params,
                     .view_model = rt.app.vtable.viewModel(a, rt.app.ptr, ref, fb.frame, in_flight),
+                    .actions = offered.actions,
+                    .withheld = offered.withheld,
+                    .form = if (rt.formAt(w, fb.frame)) |f| typed.clone(a, f.*) else null,
+                    .covered = coveredAt(w, i),
                 };
-                const offered = rt.offer(w, a, true);
                 out.* = .{
                     .id = w.id,
                     .kind = w.kind(),
                     .params = w.window,
                     .stack = stack,
                     .@"error" = w.slot.shown(),
-                    .form = if (rt.topForm(w)) |f| typed.clone(a, f.*) else null,
-                    .actions = offered.actions,
-                    .withheld = offered.withheld,
+                    .actions = rt.takenIn(w, offers, a),
                     .revision = w.revision,
                     .closing = w.closing,
                     .front = w.front,
@@ -5074,23 +5173,97 @@ pub fn Runtime(comptime M: type) type {
 
         // ---- availability ----
 
-        /// The actions of the top view that are offered, and those withheld
-        /// for a reason of their condition, each with its words.
+        /// The actions an open view offers, and those withheld for a reason of their condition,
+        /// each with its words.
         const Offer = struct { actions: []const M.Action, withheld: []const Withheld };
 
-        /// What the window `w` offers now, in `a`: the actions of its top view,
-        /// global and the app's among them, or with no view the action that
-        /// closes and the app's; while a close waits, the action that quits
-        /// alone, where its condition holds. The actions withheld only
-        /// `with_withheld`, since each asks the app core for its words.
-        fn offer(rt: *Self, w: *Window, a: Allocator, with_withheld: bool) Offer {
+        /// What each open view of `w` offers now, in `a`, the bottom one first (`offerAt`).
+        fn offersOf(rt: *Self, w: *Window, a: Allocator, with_withheld: bool) []const Offer {
+            const out = must(a.alloc(Offer, w.stack.len));
+            for (out, 0..) |*o, i| o.* = rt.offerAt(w, i, a, with_withheld);
+            return out;
+        }
+
+        /// What a send to `w` takes now, in `a`, from what its open views offer, `offers`: what
+        /// its top view offers, then what each view under it that only transient views cover
+        /// offers where the top view doesn't take the action, nearest the top first, each once
+        /// (`takerUnder`); with no view open, the action that closes and the app's, and while a
+        /// close waits the action that quits alone, where its condition holds.
+        fn takenIn(rt: *Self, w: *Window, offers: []const Offer, a: Allocator) []const M.Action {
             var actions: std.ArrayList(M.Action) = .empty;
-            // While the app decides to quit, the view the call a quit runs first asks with offers
-            // its own actions, but the one that quits and the one that closes.
-            if (rt.status == .deciding and rt.quitAsksIn(w)) {
+            if (w.stack.len == 0) {
+                if (rt.status != .running) return &.{};
                 const live = rt.liveState();
-                for (viewDef(w.top().?.view).accepts) |*info| {
-                    if (info.app or quitsOrCloses(info) or rt.refusal(w, info, live) != null) continue;
+                if (w.closing) {
+                    if (comptime M.quit_action) |action| if (quitIn(w, action)) |info| {
+                        if (rt.refusalAt(w, null, info, live) == null) must(actions.append(a, action));
+                    };
+                    return actions.items;
+                }
+                for (closer_accepted) |*info| must(actions.append(a, toEnum(M.Action, info.def.action)));
+                for (tables.app) |*info| if (rt.appRefusal(info, live) == null) {
+                    must(actions.append(a, toEnum(M.Action, info.def.action)));
+                };
+                return actions.items;
+            }
+            const top_index = w.stack.len - 1;
+            must(actions.appendSlice(a, offers[top_index].actions));
+            const on_top = w.stack.held[top_index].frame.view;
+            var i = top_index;
+            while (i > 0 and viewDef(w.stack.held[i].frame.view).kind.rank() != 0) {
+                i -= 1;
+                for (offers[i].actions) |action| {
+                    if (findAction(on_top, action) != null) continue;
+                    if (std.mem.indexOfScalar(M.Action, actions.items, action) != null) continue;
+                    must(actions.append(a, action));
+                }
+            }
+            return actions.items;
+        }
+
+        /// The place in the stack of `w` of the view that takes `action`, which its top view
+        /// doesn't take: the view nearest the top under it that only transient views cover and
+        /// that offers it, or whose form alone refuses it; else the nearest such view that takes
+        /// it, which refuses it; null where none takes it.
+        fn takerUnder(rt: *Self, w: *Window, action: M.Action) ?usize {
+            const live = rt.liveState();
+            var nearest: ?usize = null;
+            var i = w.stack.len - 1;
+            while (i > 0 and viewDef(w.stack.held[i].frame.view).kind.rank() != 0) {
+                i -= 1;
+                const info = findAction(w.stack.held[i].frame.view, action) orelse continue;
+                const refused = rt.refusalAt(w, i, info, live) orelse return i;
+                if (refused == .form) return i;
+                nearest = nearest orelse i;
+            }
+            return nearest;
+        }
+
+        /// What covers the view at `index` of the stack of `w`.
+        fn coveredAt(w: *const Window, index: usize) Covered {
+            if (index + 1 == w.stack.len) return .none;
+            for (w.stack.views()[index + 1 ..]) |fb| {
+                if (viewDef(fb.frame.view).kind == .dialog) return .dialog;
+            }
+            return .transient;
+        }
+
+        /// What the view at `index` of the stack of `w` offers now, in `a`: its actions, global
+        /// and the app's among them, each as `refusalAt` says, and those withheld for a reason
+        /// of their condition only `with_withheld`, since each asks the app core for its words.
+        /// While the app decides to quit, the view the call a quit runs first asks with on top
+        /// offers its own actions but the one that quits and the one that closes, and no other
+        /// view offers any; while a close waits, none does: the window takes the action that
+        /// quits alone (`takenIn`).
+        fn offerAt(rt: *Self, w: *Window, index: usize, a: Allocator, with_withheld: bool) Offer {
+            var actions: std.ArrayList(M.Action) = .empty;
+            const frame = w.stack.held[index].frame;
+            const on_top = index + 1 == w.stack.len;
+            if (rt.status == .deciding) {
+                if (!on_top or !rt.quitAsksIn(w)) return .{ .actions = &.{}, .withheld = &.{} };
+                const live = rt.liveState();
+                for (viewDef(frame.view).accepts) |*info| {
+                    if (info.app or quitsOrCloses(info) or rt.refusalAt(w, index, info, live) != null) continue;
                     must(actions.append(a, toEnum(M.Action, info.def.action)));
                 }
                 return .{ .actions = actions.items, .withheld = &.{} };
@@ -5098,22 +5271,16 @@ pub fn Runtime(comptime M: type) type {
             if (rt.status != .running) return .{ .actions = &.{}, .withheld = &.{} };
             const live = rt.liveState();
             if (w.closing) {
+                if (!on_top) return .{ .actions = &.{}, .withheld = &.{} };
                 if (comptime M.quit_action) |action| if (quitIn(w, action)) |info| {
-                    if (rt.refusal(w, info, live) == null) must(actions.append(a, action));
+                    if (rt.refusalAt(w, index, info, live) == null) must(actions.append(a, action));
                 };
                 return .{ .actions = actions.items, .withheld = &.{} };
             }
-            const frame = w.top() orelse {
-                for (closer_accepted) |*info| must(actions.append(a, toEnum(M.Action, info.def.action)));
-                for (tables.app) |*info| if (rt.appRefusal(info, live) == null) {
-                    must(actions.append(a, toEnum(M.Action, info.def.action)));
-                };
-                return .{ .actions = actions.items, .withheld = &.{} };
-            };
             var held: std.ArrayList(Withheld) = .empty;
             for (viewDef(frame.view).accepts) |*info| {
                 const action = toEnum(M.Action, info.def.action);
-                const refused = rt.refusal(w, info, live) orelse {
+                const refused = rt.refusalAt(w, index, info, live) orelse {
                     must(actions.append(a, action));
                     continue;
                 };
@@ -5170,13 +5337,19 @@ pub fn Runtime(comptime M: type) type {
             return print(rt.scratch.allocator(), "waiting for {t}", .{slot.pending.?.request.call.op});
         }
 
-        /// Why an action `w` takes, of its top view or the one that closes with
-        /// no view open, can't run now, or null if it can. An app action is
-        /// the app's to refuse. A call that keeps it out comes first, then,
-        /// for one that cancels the calls of an operation, that the window has
-        /// none to cancel, as not available with no reason, then its `when`,
-        /// then its form.
-        fn refusal(rt: *Self, w: *Window, info: *const m.Accepted, live: *const State) ?Refusal(M.Reason) {
+        /// Why an action `w` takes, of its view at `index` of its stack or, for a null `index`,
+        /// the one that closes with no view open, can't run now, or null if it can. An app action
+        /// is the app's to refuse. A call that keeps it out comes first, then, for one that
+        /// cancels the calls of an operation, that the window has none to cancel, as not
+        /// available with no reason, then its `when`, read with the view's own params, error and
+        /// what it is given, then its form.
+        fn refusalAt(
+            rt: *Self,
+            w: *Window,
+            index: ?usize,
+            info: *const m.Accepted,
+            live: *const State,
+        ) ?Refusal(M.Reason) {
             if (info.app) {
                 if (rt.app_slot.busy(info)) return .busy;
                 const why = rt.appRefusal(info, live) orelse return null;
@@ -5187,14 +5360,14 @@ pub fn Runtime(comptime M: type) type {
             if (info.def.do.cancels()) |op| if (!rt.hasCallToCancel(w.id, toEnum(M.Operation, op)))
                 return .{ .not_available = null };
             // With no view open, the action that closes is taken whatever its `when`.
-            const frame = w.top() orelse return null;
-            switch (M.conditions.verdict(.of(info), info.place, rt.viewCx(w, frame, live))) {
+            const at = index orelse return null;
+            switch (M.conditions.verdict(.of(info), info.place, rt.viewCx(w, at, live))) {
                 .yes => {},
                 .no => |why| return .{ .not_available = why },
             }
             if (info.def.valid_form) {
                 // The checks allow `valid_form` only in a view with a form.
-                const form = rt.topForm(w).?;
+                const form = rt.formAt(w, w.stack.held[at].frame).?;
                 if (!form.valid) return .form;
             }
             return null;
@@ -5213,26 +5386,32 @@ pub fn Runtime(comptime M: type) type {
             return rt.snapshot();
         }
 
-        /// The form of the top view of `w` as the app core's `validate` says
-        /// it now, or null if the top view has none. Asked once, and again
-        /// after `changed`. Valid until then.
-        fn topForm(rt: *Self, w: *Window) ?*const Form {
+        /// The form of the open view of `frame` in `w` as the app core's `validate` says it
+        /// now, or null if the view has none. Asked once per form, and again after `changed`.
+        /// Valid until then.
+        fn formAt(rt: *Self, w: *Window, frame: Frame) ?*const Form {
             if (comptime form_names.len == 0) return null;
-            const frame = w.top() orelse return null;
             const index = viewDef(frame.view).form orelse return null;
             const form = toEnum(M.Form, index);
-            if (w.form) |*held| if (held.form() == form) {
+            if (!w.forms_stand) {
+                w.forms = .empty;
+                _ = w.form_arena.reset(.retain_capacity);
+                w.forms_stand = true;
+            }
+            for (w.forms.items) |held| if (held.form() == form) {
                 held.edits = w.edits[index];
                 held.refused = w.refused[index];
                 return held;
             };
-            _ = w.form_arena.reset(.retain_capacity);
-            const checked = rt.app.vtable.validate(w.form_arena.allocator(), rt.app.ptr, w.ref(), form);
+            const a = w.form_arena.allocator();
+            const checked = rt.app.vtable.validate(a, rt.app.ptr, w.ref(), form);
             const valid = switch (checked) {
                 inline else => |c| c.valid(),
             };
-            w.form = .{ .valid = valid, .edits = w.edits[index], .refused = w.refused[index], .checked = checked };
-            return &w.form.?;
+            const held = must(a.create(Form));
+            held.* = .{ .valid = valid, .edits = w.edits[index], .refused = w.refused[index], .checked = checked };
+            must(w.forms.append(a, held));
+            return held;
         }
 
         /// The rejection of a message sent for an older view stack of `w`.
@@ -5330,9 +5509,11 @@ pub fn Runtime(comptime M: type) type {
             return .{ .state = rt.liveState(), .view = view, .window = .{ .rt = rt, .w = w } };
         }
 
-        /// What a `when` and a `requires` of `frame`, the top view of `w`, read, with the live
-        /// state `live`.
-        fn viewCx(rt: *Self, w: *Window, frame: Frame, live: *const State) ViewCx {
+        /// What a `when` and a `requires` of the view at `index` of the stack of `w` read, with
+        /// the live state `live`: its own params and error, and what the app core gives its
+        /// actions.
+        fn viewCx(rt: *Self, w: *Window, index: usize, live: *const State) ViewCx {
+            const frame = w.stack.held[index].frame;
             return .{
                 .state = live,
                 .view = frame.view,
@@ -5340,7 +5521,7 @@ pub fn Runtime(comptime M: type) type {
                 .@"error" = frame.errorInfo(),
                 .answers = .{ .rt = rt, .w = w },
                 .window = .{ .rt = rt, .w = w },
-                .given = .{ .rt = rt, .w = w },
+                .given = .{ .rt = rt, .w = w, .at = index },
             };
         }
 
@@ -5365,7 +5546,7 @@ pub fn Runtime(comptime M: type) type {
             rt.app_given = .empty;
             _ = rt.app_answered_arena.reset(.retain_capacity);
             for (rt.opened.items) |w| {
-                w.form = null;
+                w.forms_stand = false;
                 w.state = null;
                 w.answered = .empty;
                 w.given = .empty;

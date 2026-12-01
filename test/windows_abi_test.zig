@@ -353,7 +353,7 @@ test "the C header reads the model of the app's error, which no window shows" {
 /// The edits of the form of the window `id` in the event `next` returned last.
 fn edits(log: *Log, id: h.w_window_id) !u64 {
     const window, _ = try log.window(id);
-    return window.form.*.edits;
+    return h.w_top(window).*.form.*.edits;
 }
 
 test "an edit the C ABI can't read counts in the form of its window, and not in the one in front" {

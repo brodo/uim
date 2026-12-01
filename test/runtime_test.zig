@@ -1098,8 +1098,11 @@ test "a shown event has an entry with the view model of each open view, which fo
     try expectEqual(null, changed.stack[0].modelOf(.Pop));
     // A message costs a view model for each open view, the bottom one first.
     try std.testing.expectEqualSlices(rt_view_models.View, &.{ .Home, .Pop }, s.seen.modeled.items);
-    // The actions are the top view's.
-    try expectEqualSlices(changed.actions, &.{.close});
+    // The window takes the top view's actions, and those of the main view only the popover
+    // covers, which each entry says of its view.
+    try expectEqualSlices(changed.stack[1].actions, &.{.close});
+    try expectEqualSlices(changed.stack[0].actions, &.{ .open, .pop });
+    try expectEqualSlices(changed.actions, &.{ .close, .open, .pop });
 
     // Under a dialog without a model, as under the popover.
     _ = s.send(.close, {});

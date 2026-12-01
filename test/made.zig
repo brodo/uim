@@ -1,5 +1,6 @@
 //! A core as the simulator's maker makes it (`uim.sim.Simulation(M)`, `simulateHosted`): the
-//! test's app core and world, its runtime, not started, and its world, which `destroy` frees. A
+//! test's app core and world, its runtime, not started, and its world, which `destroy` frees,
+//! with what the app core's `deinit` frees where it has one. A
 //! test whose app core is also its world, and holds neither its runtime nor its world, keeps
 //! only its hooks and its maker, whose `make` returns `Made(M, Core).create(a, .{ … })`.
 
@@ -28,6 +29,7 @@ pub fn Made(comptime M: type, comptime Core: type) type {
 
         pub fn destroy(m: *Self) void {
             m.runtime.destroy();
+            if (comptime @hasDecl(Core, "deinit")) m.core.deinit();
             m.gpa.destroy(m);
         }
 

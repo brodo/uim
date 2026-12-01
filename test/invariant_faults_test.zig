@@ -235,7 +235,7 @@ test "a window's: a dialog the app core never lets the person leave" {
 
 test "the offer's: an app core whose state changes with no message offers what it showed withheld" {
     const history = start ++ [_]S.HistoryEntry{ change, check };
-    try caught(M, .offers_unseen, history, "go is not offered, and no call of its window keeps it out");
+    try caught(M, .offers_unseen, history, "go is not offered by Home, and no call of its window keeps it out");
 }
 
 test "the model's dialogs: such a core holds the condition a dialog opens on, and it is not open" {

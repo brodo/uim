@@ -122,10 +122,11 @@ with the same steps ([getting-started.md](getting-started.md), section 4).
 ## 6. Views
 
 - [ ] **The stack.** A window's `stack` is its open views, the bottom one first and the top one
-  last, each with its id, its kind and its view model; only the top one takes input
+  last, each with its id, its kind, its view model, what it offers and what covers it
   (ui-machine-format.md, section 3). Draw a main view as the window's content, a dialog as a
   sheet or a modal, a foldout, a popover and a menu as the platform draws them; draw a view under
-  another from its own entry, as it stays on screen.
+  another from its own entry, its controls too, as it stays on screen. A view under a menu or a
+  popover stays drawn as it is, a sheet among them: close nothing the event still lists.
 - [ ] **Read a view model with the typed functions**, `app_shown_<View>(window)` wherever the view
   is in the stack, `app_model_<View>(open)` for one entry, and `app_model_as_<Type>(open)` to draw
   every view of one type with one piece of code. Params as `app_params_<View>(window)`.
@@ -142,12 +143,20 @@ with the same steps ([getting-started.md](getting-started.md), section 4).
 
 ## 7. Sending actions
 
-- [ ] **Offer exactly `actions`**: the window's `actions` are the ones the top view, its global
-  actions and the app's take now; draw each control enabled where its action is there, disabled
-  where it is not (ui-machine-format.md, section 3.1).
-- [ ] **Say why**: an entry of `withheld` is an action kept out for a reason, with `why`, the
-  reason in the app's words: show it as the help of the disabled control. Compare `reason_id`
-  with nothing.
+- [ ] **Draw each view's controls from its entry**: an entry's `actions` are the ones its view,
+  its global actions and the app's offer now, by its own rules; draw each control of the view
+  enabled where its action is there, disabled where it is not, whatever covers the view
+  (ui-machine-format.md, section 3.1). Keep no actions of an older event for a view that is not
+  on top: its entry says them now.
+- [ ] **Say why**: an entry of an entry's `withheld` is an action kept out for a reason, with
+  `why`, the reason in the app's words: show it as the help of the disabled control. Compare
+  `reason_id` with nothing.
+- [ ] **A click under a menu or a popover is sent**: a view whose entry is `covered` by
+  `APP_COVERED_TRANSIENT` takes the actions it offers, and the core closes the views over it
+  first, in the same message. Where the platform lets the click through, as a macOS popover does,
+  send the action to the window; where it stops it, as a modal menu does, the click is not sent.
+  A view `covered` by `APP_COVERED_DIALOG` takes nothing until the dialog closes: the platform's
+  sheet or modal keeps the clicks from it. The window's `actions` are what a send to it takes now.
 - [ ] **Send** with `app_send_<action>(core, window, revision, &payload)`, the payload as the
   struct of the action's type, or without one; `window` the id of the window the person acted in,
   and `revision` that window's in the event the shell drew. A message sent for a picture that
@@ -159,7 +168,8 @@ with the same steps ([getting-started.md](getting-started.md), section 4).
 
 ## 8. Forms
 
-- [ ] **A form is the top view's**, `window->form`, with its fields as `app_form_<Form>(window)`,
+- [ ] **A form is its view's**, the `form` of the view's entry, with its fields as
+  `app_form_<Form>(window)`, which reads them from the entry nearest the top that has the form,
   and per field an error and a hint, `app_<Form>_error(form, field)` and `app_<Form>_hint`, `NULL`
   for none (ui-machine-format.md, section 8). Show the error of a field that has one; a quiet
   field, not valid with nothing to say yet, has none.

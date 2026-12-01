@@ -322,7 +322,7 @@ const World = struct {
     }
 
     pub fn check(w: *World, _: *const S.Simulator, shown: *const Rt.Shown, _: *sim.Problems) !void {
-        for (shown.windows) |*open| if (open.withheld.len != 0) {
+        for (shown.windows) |*open| if (open.top()) |top| if (top.withheld.len != 0) {
             w.withheld.* += 1;
         };
     }
@@ -391,16 +391,18 @@ test "the check of a log's line hashes what is withheld and its words" {
         &.{.{ .action = .enter, .reason = M.reasonOf(.canEnter, .shut), .why = "closed" }},
     };
     var checks: [3]Log.Check = undefined;
-    for (&events, &windows, &checks, withheld) |*e, *w, *check, held| {
+    var stacks: [3][1]Rt.OpenView = undefined;
+    for (&events, &windows, &checks, &stacks, withheld) |*e, *w, *check, *stack, held| {
+        stack[0] = home;
+        stack[0].actions = &.{.save};
+        stack[0].withheld = held;
         w.* = .{
             .id = 1,
             .kind = .main,
             .params = .{ .main = {} },
-            .stack = &.{home},
+            .stack = stack,
             .@"error" = null,
-            .form = null,
             .actions = &.{.save},
-            .withheld = held,
             .revision = 1,
             .closing = false,
             .front = 1,

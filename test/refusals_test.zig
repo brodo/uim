@@ -174,10 +174,12 @@ test "the runtime's picture is what it shows, after a refusal too, but a refused
     // A refused edit counts in its form, and changes nothing else.
     try expectRefused(.stale, rt.edit(main, .{ .Title = .{ .title = "a" } }, revision + 1));
     const counted = rt.picture(a);
-    try expectEqual(first.windows[0].form.?.edits + 1, counted.windows[0].form.?.edits);
+    try expectEqual(first.windows[0].top().?.form.?.edits + 1, counted.windows[0].top().?.form.?.edits);
     var uncounted = uim.typed.clone(a, counted.*);
     const windows = try a.dupe(Rt.OpenWindow, uncounted.windows);
-    windows[0].form.?.edits -= 1;
+    const stack = try a.dupe(Rt.OpenView, windows[0].stack);
+    stack[stack.len - 1].form.?.edits -= 1;
+    windows[0].stack = stack;
     uncounted.windows = windows;
     try expect(uim.typed.eql(first, uncounted));
     // The next shown event shows what the picture showed.

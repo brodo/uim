@@ -346,8 +346,8 @@ operation; a `.cancelOf` goes on as its target does.
   So is the global action whose `do` is `.close`, the one that closes a window, of which a machine
   has one at most (section 3.5). Every view also accepts the app's actions, where neither its own
   nor a global one it takes has the name
-- `form`: The name of one of the machine's `forms`. While the view is on top, every `Shown`
-  carries the form (section 8)
+- `form`: The name of one of the machine's `forms`. While the view is open, every `Shown`
+  carries the form in the view's entry (section 8)
 - `params`: The type of the params the view holds (section 3.2). Without it the view holds none
 - `view_model`: The type of the view model (section 3.4). Without it the view has none
 - `lists`: The long lists of the view model that `slice` reads, each with the type of its items
@@ -431,9 +431,10 @@ the params of its view (section 8).
 - `name`: Required
 - `do`: Required. The target to go to
 - `when`: The name of a condition (section 6). The action is **available** only while it holds.
-  It may read the live state, the top view and the top view's params. Where it can't hold, as
-  where it reads a param the view doesn't hold, the action is never available. Where a
-  condition with reasons gives `.no`, the action is withheld for the reason (below)
+  It may read the live state, the view and the view's params, wherever the view is in the
+  stack. Where it can't hold, as where it reads a param the view doesn't hold, the action is
+  never available. Where a condition with reasons gives `.no`, the action is withheld for the
+  reason (below)
 - `valid_form`: `true` means the action submits the form of this view and needs it to be
   valid: every field is (section 8)
 - `payload`: The type of the action's payload, a struct. Without `payload`, the action takes no
@@ -452,24 +453,30 @@ the params of its view (section 8).
 - `then`: Only allowed when `do` is an operation, or a `.replace` of one. Replaces that
   operation's `then` for this action, e.g. a link in Settings that opens a browser but keeps Settings open
 
-**Availability** depends only on the action's definition and the current state. An action is
-available if four things hold, and a fifth for one whose `do` is a `.cancelOf`:
-1. The top view, or `global` for a global view, defines it.
-2. Its `when` holds, if it has one.
+**Availability** depends only on the action's definition and the current state. An open view
+offers an action if four things hold, and a fifth for one whose `do` is a `.cancelOf`:
+1. The view, or `global` for a global view, defines it.
+2. Its `when` holds, if it has one, read with the view's own params, the error it holds and
+   what the app core gives an action of it.
 3. Its form is valid, if it has `valid_form`.
-4. No call in flight keeps it out (section 5.2).
+4. No call in flight keeps it out (section 5.2): it keeps an action out of every open view alike.
 5. A call of the operation it cancels is in flight in the window, or in no window for an app
    action, and not cancelling, nor of a window a close waits for.
 
-Availability never depends on the payload. Shells grey out unavailable actions by the `actions`
-of the window in the `Shown` event; a test asks the runtime, `Runtime(M).isAvailable(window,
-action)`.
+Each entry of a window's stack in the `Shown` event carries the `actions` its view offers now,
+whatever is over it, and `covered`: `none` for the top view, `transient` where only foldouts,
+popovers and menus are over it, `dialog` where a dialog is. An action is **available** in a
+window, and in its `actions`, where the top view offers it, or where the top view takes no
+action of the name and a view under it that only transient views cover offers it. Availability
+never depends on the payload. Shells draw each view's controls by the `actions` of its entry; a
+test asks the runtime, `Runtime(M).isAvailable(window, action)` for the window's, and
+`offeredAt(window, index)` for an entry's.
 
-**Withheld for a reason.** An action of the top view, its own or a global one the view accepts,
+**Withheld for a reason.** An action of an open view, its own or a global one the view accepts,
 whose `when` names a condition with reasons (section 6) that gives `.no` is *withheld*: the
-`Shown` event lists it in `withheld` with the reason and `why`, the reason in the app's words,
-which the app core's `whyNot` hook says for the action. A shell shows `why` as the help of the
-disabled control. No action is both available and withheld.
+view's entry in the `Shown` event lists it in `withheld` with the reason and `why`, the reason
+in the app's words, which the app core's `whyNot` hook says for the action. A shell shows `why`
+as the help of the disabled control. No action is both offered and withheld.
 Every other action that is not available is in neither list, and nothing says why: one whose
 condition names no reasons, or can't hold in the view; one a call in flight keeps out, which
 `running` says, whatever its condition gives; one that cancels the calls of an operation with
@@ -489,6 +496,16 @@ condition holds, whose fields' errors and hints say why.
    against the action, not against the view.
 2. Otherwise the current error is cleared, the action's context is made (section 3.2), and the
    runtime resolves `do` until a view is shown, the session ends, or the machine fails.
+
+**Under transient views.** An action the top view of a window doesn't take is taken by the view
+nearest the top under it that only foldouts, popovers and menus cover and that offers it: the
+runtime closes the views over it, each as `.back` closes a view, and takes the action there, in
+the same message, checked against the revision the shell drew. So a click on a button under a
+popover closes the popover and does what was clicked, as a platform that lets the click through
+draws it. The top view's action wins where both take one name; a view under a dialog takes
+nothing. Its context is made with that view's params and what the app core gives an action of
+it, as its `when` read them before the views over it closed. A submit there whose form is not
+valid closes them too, and the form refuses it.
 
 ### 3.2 Params
 
@@ -1634,7 +1651,7 @@ has received, and how many submits of it were refused.
    edit that leaves the field alone sends.
 3. **Validating:** the app core's `validate(form)` returns the fields as it holds them, with an
    error and a hint per field (null for none) and the fields that are quiet. The runtime asks
-   for the form of the top view when the view opens, after an edit, before an action with
+   for the form of each open view when the view opens, after an edit, before an action with
    `valid_form`, and whenever the model may have changed since: the facts a rule reads, such as
    the names already taken, can change while a dialog is open. It keeps the answer until a hook
    that can change the model runs.
@@ -1645,7 +1662,8 @@ has received, and how many submits of it were refused.
    field is not valid apart from what it shows: a required field that is empty and was never
    edited is quiet, and its form can't be submitted while its error says nothing yet.
    `Checked(form).quieten(field)` makes a field with an error quiet; `state(field)` reads it.
-5. **Showing:** every `Shown` of a view with a form carries the form: what `validate` said,
+5. **Showing:** every `Shown` of a view with a form carries the form in the view's entry,
+   wherever the view is in the stack: what `validate` said,
    `valid`, `edits`, the number of edits of that form the runtime has received in the window
    while the session runs, whatever it made of them: applied, stale, for a form no open view
    has, or unreadable over the C ABI, which counts in the window the edit was sent to; an edit
@@ -1661,7 +1679,8 @@ has received, and how many submits of it were refused.
    busy, its `when` holds and its payload is of its type), is refused by the form, not rejected.
    Nothing runs and the current error stays; the form's `refused` counts it, the app core's
    `onRefused(form)` hears of it, and the top view is shown again with what the app core made
-   of it, such as the errors of its quiet fields.
+   of it, such as the errors of its quiet fields. Sent to a view under transient views, it
+   closes them first (section 3.1).
 8. **Re-checking:** the operation behind a submit validates again as it builds its request, and
    so does one that a confirmation leads to. If that check fails it returns `Form.Invalid`,
    which is routed to `.stay`: the dialog stays open, the input is kept, and the error is shown.
@@ -1980,7 +1999,8 @@ deepest stack of each kind (`deepest(kind)`). The list follows what the runtime 
 every way what the tables don't say:
 
 - **Actions.** Every action the top view accepts is taken, but the app's, which act in no
-  window. While a detached call holds the slot of the window, the actions that could start a
+  window, and every action of a view that only transient views cover, from the stack with the
+  views over it closed. While a detached call holds the slot of the window, the actions that could start a
   blocking or detached operation are not (section 5.2); while a blocking call holds it, none is,
   but while it asks (below).
 - **Conditions.** A condition holds or doesn't: every case of a route and its `otherwise` are
@@ -2043,14 +2063,17 @@ These are the events the runtime produces:
   A window opened, closed or came to the front, a view opened or closed, was shown again, or the
   data of an open view changed. `windows` has an entry for each open window, in the order they
   opened, none at all a normal state (section 3.5): its id, its kind, its params, its stack,
-  error, form, actions, withheld and revision, whether it is `closing`, and `front`. Its `stack`
-  has an entry for each open view, the bottom one first and the top one last, empty only while
-  a blocking call of the window runs before its first view: its view, its kind, its params and
-  its view model (section 3.4). Render each from its entry and `form` (section 8), and enable
-  exactly `actions`: the form and the actions are the top view's, its global ones and the app's;
-  with no view open, the action that closes and the app's. `withheld` are the actions of the top
-  view not available for a reason of their condition, each with its reason and `why`, its words
-  (section 3.1); none of them is in `actions`. `top()` is the last entry, `find(view)` and
+  error, actions and revision, whether it is `closing`, and `front`. Its `stack` has an entry
+  for each open view, the bottom one first and the top one last, empty only while a blocking
+  call of the window runs before its first view: its view, its kind, its params, its view model
+  (section 3.4), and what it offers: `actions`, those its view offers now, its own, its global
+  ones and the app's, `withheld`, those not offered for a reason of their condition, each with
+  its reason and `why`, its words (section 3.1), none of them among its `actions`, its `form`
+  (section 8), and `covered`, what is over it. Render each view, its controls among it, from its
+  entry. The window's `actions` are what a send to it takes now: what the top view offers, and
+  what a view under it that only transient views cover offers where the top view takes no action
+  of the name; with no view open, the action that closes and the app's. `top()` is the last
+  entry, `find(view)` and
   `modelOf(view)` find a view's entry wherever it is in the stack. `revision` changes whenever
   the window's view stack changes. `app_actions` are the app's actions offered with no window,
   and `error` the app's error that no window shows: that of a call made in no window whose error
@@ -2098,7 +2121,8 @@ These are the events the runtime produces:
     action is refused, a second quit among them, and so are an edit, a `notify`, a `cancel` and a
     start of a task, but, while the app decides, the actions of the view the call a quit runs
     first asks with, the edits of its form and a `cancel` of that call
-  - `no_such_action`: the top view has no such action
+  - `no_such_action`: the top view has no such action, nor a view under it that only transient
+    views cover
   - `not_available`: the `when` of the action or the task doesn't hold, and for a withheld
     action `detail` names the condition and the reason; a `start_task` with a window for a task
     of the app, or with none or one of another kind for a task of a kind; from a host, also a

@@ -32,6 +32,7 @@ static void draw(screen *s, const shelf_event *event) {
     const shelf_running *call = shelf_blocking(event, window->id);
     const shelf_ShelfModel *model = shelf_shown_Shelf(window);
     const shelf_BookFields *fields = shelf_form_NewBook(window);
+    const shelf_open_view *top = shelf_top(window);
     size_t i;
     s->window = window->id;
     s->revision = window->revision;
@@ -40,7 +41,7 @@ static void draw(screen *s, const shelf_event *event) {
         printf("\xE2\x80\xA6 %s\n", call->doing);
         return;
     }
-    if (shelf_top(window) == NULL) return;
+    if (top == NULL) return;
     if (model) {
         printf("Shelf\n");
         if (model->books_len == 0) printf("  (no book)\n");
@@ -49,7 +50,7 @@ static void draw(screen *s, const shelf_event *event) {
         if (model->has_problem) printf("  ! %s\n", model->problem);
     }
     if (fields) {
-        const char *error = shelf_NewBook_error(window->form, SHELF_NewBook_title);
+        const char *error = shelf_NewBook_error(top->form, SHELF_NewBook_title);
         printf("New book\n  %s: \"%s\"", shelf_NewBook_label(SHELF_NewBook_title),
                fields->has_title ? fields->title : "");
         if (error) printf(" (%s)", error);
@@ -58,8 +59,8 @@ static void draw(screen *s, const shelf_event *event) {
     printf("  offers:");
     for (i = 0; i < window->actions_len; i++) printf(" %s", shelf_action_name(window->actions[i]));
     printf("\n");
-    for (i = 0; i < window->withheld_len; i++)
-        printf("  %s: %s\n", shelf_action_name(window->withheld[i].action_id), window->withheld[i].why);
+    for (i = 0; i < top->withheld_len; i++)
+        printf("  %s: %s\n", shelf_action_name(top->withheld[i].action_id), top->withheld[i].why);
 }
 
 /* Called on the core thread with each event, which is the shell's until it releases it. A shell

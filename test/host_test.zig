@@ -2397,12 +2397,9 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(params + word, @offsetOf(abi.Window, "stack"));
     try expectEqual(params + 2 * word, @offsetOf(abi.Window, "stack_len"));
     try expectEqual(params + 3 * word, @offsetOf(abi.Window, "error"));
-    try expectEqual(params + 4 * word, @offsetOf(abi.Window, "form"));
-    try expectEqual(params + 5 * word, @offsetOf(abi.Window, "actions"));
-    try expectEqual(params + 6 * word, @offsetOf(abi.Window, "actions_len"));
-    try expectEqual(params + 7 * word, @offsetOf(abi.Window, "withheld"));
-    try expectEqual(params + 8 * word, @offsetOf(abi.Window, "withheld_len"));
-    const revision = std.mem.alignForward(usize, params + 9 * word, 8);
+    try expectEqual(params + 4 * word, @offsetOf(abi.Window, "actions"));
+    try expectEqual(params + 5 * word, @offsetOf(abi.Window, "actions_len"));
+    const revision = std.mem.alignForward(usize, params + 6 * word, 8);
     try expectEqual(revision, @offsetOf(abi.Window, "revision"));
     try expectEqual(revision + 8, @offsetOf(abi.Window, "front"));
     try expectEqual(revision + 16, @offsetOf(abi.Window, "closing"));
@@ -2418,8 +2415,20 @@ test "the event structs are laid out as C lays them out" {
     try expectEqual(
         .{ 0, 4, 8, 8 + word, 8 + 2 * word },
         .{
-            @offsetOf(abi.OpenView, "view_id"),    @offsetOf(abi.OpenView, "kind"), @offsetOf(abi.OpenView, "params"),
-            @offsetOf(abi.OpenView, "view_model"), @sizeOf(abi.OpenView),
+            @offsetOf(abi.OpenView, "view_id"),
+            @offsetOf(abi.OpenView, "kind"),
+            @offsetOf(abi.OpenView, "params"),
+            @offsetOf(abi.OpenView, "view_model"),
+            @offsetOf(abi.OpenView, "actions"),
+        },
+    );
+    // What the view offers, its form and what covers it.
+    try expectEqual(
+        .{ 8 + 3 * word, 8 + 4 * word, 8 + 5 * word, 8 + 6 * word, 8 + 7 * word, 8 + 8 * word },
+        .{
+            @offsetOf(abi.OpenView, "actions_len"),  @offsetOf(abi.OpenView, "withheld"),
+            @offsetOf(abi.OpenView, "withheld_len"), @offsetOf(abi.OpenView, "form"),
+            @offsetOf(abi.OpenView, "covered"),      @sizeOf(abi.OpenView),
         },
     );
 
@@ -2529,9 +2538,7 @@ fn oneWindow(
         .params = .{ .main = {} },
         .stack = stack,
         .@"error" = err,
-        .form = null,
         .actions = actions,
-        .withheld = &.{},
         .revision = revision,
         .closing = false,
         .front = 1,
@@ -2654,7 +2661,7 @@ test "a shown event as a struct: strings, arrays, and what can be absent" {
     defer abi.releaseEvent(again);
     try expect(event != again);
     const bare_window = again.shown.?.window(main).?;
-    try expectEqual(null, bare_window.form);
+    try expectEqual(null, bare_window.top().?.form);
     try expectEqual(home, bare_window.top().?.view_id);
     try expectEqual(abi.Kind.menu, bare_window.top().?.kind);
     try expectEqual(null, bare_window.find(err_view));

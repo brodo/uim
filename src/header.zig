@@ -584,10 +584,13 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
     inline for (d.forms) |f| {
         const name = comptime ident(@tagName(f.name));
         if (comptime pointer(S, f.type)) |P| try h.fixed(
-            "/* The fields of the form of a window, if it is " ++ @tagName(f.name) ++ ", or NULL. */\n" ++
+            "/* The fields of the form " ++ @tagName(f.name) ++ " of a window: of the open view nearest the\n" ++
+                " * top that has it, or NULL where none has. */\n" ++
                 "static inline const " ++ P ++ " *$p_form_" ++ name ++ "(const $p_window *window) {\n" ++
-                "    return window && window->form && window->form->form_id == $P_FORM_" ++
-                name ++ "\n        ? (const " ++ P ++ " *)window->form->fields : NULL;\n}\n\n",
+                "    for (size_t i = window ? window->stack_len : 0; i > 0; i--) {\n" ++
+                "        const $p_form *form = window->stack[i - 1].form;\n" ++
+                "        if (form && form->form_id == $P_FORM_" ++ name ++ ") return (const " ++ P ++
+                " *)form->fields;\n    }\n    return NULL;\n}\n\n",
         );
         if (@typeInfo(f.type).@"struct".field_names.len != 0) inline for (.{ "error", "hint" }) |note| {
             try h.fixed("/* The " ++ note ++ " of a field of the form, if it is " ++ @tagName(f.name) ++
@@ -1336,6 +1339,11 @@ const fixed_types =
     \\ * calls that run to end. */
     \\typedef enum $p_quit { $P_QUIT_NONE = 0, $P_QUIT_DECIDING = 1, $P_QUIT_WAITING = 2 } $p_quit;
     \\
+    \\/* What covers an open view: nothing, as the top view; transient views
+    \\ * alone, foldouts, popovers and menus, whose actions a send to the window
+    \\ * takes, the core closing them first; or a dialog, which takes the input. */
+    \\typedef enum $p_covered { $P_COVERED_NONE = 0, $P_COVERED_TRANSIENT = 1, $P_COVERED_DIALOG = 2 } $p_covered;
+    \\
     \\typedef struct $p_error_info {
     \\    $p_error_id error_id;
     \\    const char *cause;
@@ -1368,7 +1376,7 @@ const fixed_types =
     \\    $p_view_id asking; /* if `has_asking`: the view it asks with, open over its window */
     \\} $p_running;
     \\
-    \\/* The form of the top view: whether it is valid, its fields ($p_form_<Form>
+    \\/* The form of an open view: whether it is valid, its fields ($p_form_<Form>
     \\ * reads them), an error and a hint per field, NULL for none, which
     \\ * $p_<Form>_error and $p_<Form>_hint read, and `edits`: how many edits of
     \\ * the form the core received in this window while the session runs, those
@@ -1391,17 +1399,7 @@ const fixed_types =
     \\    size_t fields_len; /* the length of `errors` and `hints` */
     \\} $p_form;
     \\
-    \\/* An open view of a shown event: which view, its kind, its params and its
-    \\ * view model, which $p_model_<View>, $p_model_as_<Type> and
-    \\ * $p_view_params_<View> read. */
-    \\typedef struct $p_open_view {
-    \\    $p_view_id view_id;
-    \\    $p_kind kind;
-    \\    const void *params;
-    \\    const void *view_model;
-    \\} $p_open_view;
-    \\
-    \\/* An action of the top view that is not offered, for a reason of the
+    \\/* An action of an open view that is not offered, for a reason of the
     \\ * condition of its `when`: `why` is the reason in the app's words, which
     \\ * a shell shows as the help of the disabled control. A shell compares
     \\ * `reason_id` with nothing; $p_reason_name names it, for logging. */
@@ -1411,18 +1409,42 @@ const fixed_types =
     \\    const char *why;
     \\} $p_withheld;
     \\
+    \\/* An open view of a shown event: which view, its kind, its params and its
+    \\ * view model, which $p_model_<View>, $p_model_as_<Type> and
+    \\ * $p_view_params_<View> read, and what it offers now by its own rules.
+    \\ * Draw its controls from its entry, whatever covers it: enable those of
+    \\ * `actions`, and say why each of `withheld` is not. An action in neither
+    \\ * is not offered, and nothing says why: a call in flight keeps it out of
+    \\ * every entry, its form is not valid, or its condition names no reasons or
+    \\ * can't hold in the view. `form` is its view's form, or NULL. `covered`
+    \\ * says what is over it: under $P_COVERED_TRANSIENT, send an action of
+    \\ * the view where the platform lets the click through, and the core closes
+    \\ * the views over it first; under $P_COVERED_DIALOG the window takes no
+    \\ * click. */
+    \\typedef struct $p_open_view {
+    \\    $p_view_id view_id;
+    \\    $p_kind kind;
+    \\    const void *params;
+    \\    const void *view_model;
+    \\    const $p_action_id *actions; /* the actions its view offers now */
+    \\    size_t actions_len;
+    \\    const $p_withheld *withheld; /* the actions withheld for a reason, each with its words */
+    \\    size_t withheld_len;
+    \\    const $p_form *form; /* the form of its view, or NULL */
+    \\    $p_covered covered;
+    \\} $p_open_view;
+    \\
     \\/* An open window: its id, its kind and its params ($p_window_params_<Kind>
     \\ * reads them), and what it shows. `stack` holds an entry for each open
     \\ * view, the bottom one first and the top one last, and is empty while a
     \\ * blocking call of the window's own runs before its first view: draw each
     \\ * from its entry ($p_top gives the top one, $p_shown_<View> and
-    \\ * $p_shown_as_<Type> read a view model wherever it is in the stack),
-    \\ * enable exactly `actions`, those of the top view, the global ones and the
-    \\ * app's, or with no view open the one that closes and the app's, say why
-    \\ * each of `withheld` is not, and pass `id` and `revision` back with each
-    \\ * message to the window. An action in neither is not offered, and nothing
-    \\ * says why: a call in flight keeps it out, its form is not valid, or its
-    \\ * condition names no reasons or can't hold in the view. `front` counts the
+    \\ * $p_shown_as_<Type> read a view model wherever it is in the stack), and
+    \\ * pass `id` and `revision` back with each message to the window.
+    \\ * `actions` are what a send to the window takes now: those its top view
+    \\ * offers, and those a view under it that only transient views cover
+    \\ * offers, where the top view takes no action of the name; with no view
+    \\ * open, the one that closes and the app's. `front` counts the
     \\ * windows the app opened or brought to the front up to this one's last
     \\ * time: bring forward, in the order of their numbers, the windows whose
     \\ * number grew since they were drawn. `closing` is 1 while a close waits
@@ -1436,11 +1458,8 @@ const fixed_types =
     \\    const $p_open_view *stack; /* the open views, the top one last */
     \\    size_t stack_len;
     \\    const $p_error_info *error; /* the error that led to the top view, or NULL */
-    \\    const $p_form *form; /* the form of the top view, or NULL */
-    \\    const $p_action_id *actions; /* the available actions */
+    \\    const $p_action_id *actions; /* what a send to the window takes now */
     \\    size_t actions_len;
-    \\    const $p_withheld *withheld; /* the actions withheld for a reason, each with its words */
-    \\    size_t withheld_len;
     \\    uint64_t revision;
     \\    uint64_t front;
     \\    uint8_t closing;
@@ -1762,17 +1781,18 @@ const fixed_names = [_][]const u8{
     "event_fn",             "effect_fn",  "range",          "rejected_reason", "form",       "effect",      "line_fn",
     "run",                  "run_fn",     "open_view",      "blocking",        "top",        "find_view",   "withheld",
     "sender",               "answers",    "effect_stop_fn", "window",          "window_id",  "find_window", "quit",
-    "rejected_reason_name",
+    "rejected_reason_name", "covered",
 } ++ [_][]const u8{ "create_failure", "create_failure_kind" } ++ abi.function_names;
 
 const fixed_constants = [_][]const u8{
-    "EVENT_SHOWN",           "EVENT_REJECTED",  "EVENT_FINISHED",  "EVENT_FAILED",       "KIND_MAIN",
-    "KIND_DIALOG",           "KIND_FOLDOUT",    "KIND_POPOVER",    "KIND_MENU",          "MODE_BLOCKING",
-    "MODE_DETACHED",         "MODE_CONCURRENT", "FAILED_INTERNAL", "FAILED_NO_VIEW",     "FAILED_LOOP",
-    "FAILED_NO_ERROR_ROUTE", "MESSAGE_START",   "MESSAGE_SEND",    "MESSAGE_EDIT",       "MESSAGE_NOTIFY",
-    "MESSAGE_PROGRESS",      "MESSAGE_RESOLVE", "MESSAGE_CANCEL",  "MESSAGE_START_TASK", "MESSAGE_POST",
-    "MESSAGE_POST_TASK",     "MESSAGE_END_RUN", "SENDER_SHELL",    "SENDER_EXECUTOR",    "SENDER_RUNNER",
-    "UIM_H",                 "ZERO",            "QUIT_NONE",       "QUIT_DECIDING",      "QUIT_WAITING",
+    "EVENT_SHOWN",           "EVENT_REJECTED",    "EVENT_FINISHED",  "EVENT_FAILED",       "KIND_MAIN",
+    "KIND_DIALOG",           "KIND_FOLDOUT",      "KIND_POPOVER",    "KIND_MENU",          "MODE_BLOCKING",
+    "MODE_DETACHED",         "MODE_CONCURRENT",   "FAILED_INTERNAL", "FAILED_NO_VIEW",     "FAILED_LOOP",
+    "FAILED_NO_ERROR_ROUTE", "MESSAGE_START",     "MESSAGE_SEND",    "MESSAGE_EDIT",       "MESSAGE_NOTIFY",
+    "MESSAGE_PROGRESS",      "MESSAGE_RESOLVE",   "MESSAGE_CANCEL",  "MESSAGE_START_TASK", "MESSAGE_POST",
+    "MESSAGE_POST_TASK",     "MESSAGE_END_RUN",   "SENDER_SHELL",    "SENDER_EXECUTOR",    "SENDER_RUNNER",
+    "UIM_H",                 "ZERO",              "QUIT_NONE",       "QUIT_DECIDING",      "QUIT_WAITING",
+    "COVERED_NONE",          "COVERED_TRANSIENT", "COVERED_DIALOG",
 } ++ rejected_constants ++ create_failure_constants;
 
 /// `CREATE_FAILURE_<KIND>` for every kind of `abi.CreateFailureKind`.

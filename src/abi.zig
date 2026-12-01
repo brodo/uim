@@ -199,8 +199,12 @@ pub const Answers = extern struct {
     id: u64,
 };
 
+/// What covers an open view: nothing, transient views alone, or a dialog.
+pub const Covered = rt_mod.Covered;
+
 /// An open view of a shown event: which view, its kind, its params and its
-/// view model.
+/// view model, and what it offers now by its own rules. A shell draws each
+/// view's controls from its entry, whatever covers it.
 pub const OpenView = extern struct {
     /// The index of the view in the machine. It says what `params` and
     /// `view_model` point to.
@@ -208,12 +212,27 @@ pub const OpenView = extern struct {
     kind: Kind,
     params: Shaped,
     view_model: Shaped,
+    /// The ids of the actions its view offers now: its own, the global ones
+    /// it takes and the app's, each by its condition read with the view's
+    /// params; a call in flight keeps an action out of every entry alike.
+    actions: [*]const u32,
+    actions_len: usize,
+    /// The actions of its view withheld for a reason of their condition,
+    /// each with the reason in the app's words.
+    withheld: [*]const Withheld,
+    withheld_len: usize,
+    /// The form of its view, or null if it has none.
+    form: ?*const Form,
+    /// What is over it: nothing for the top view, transient views alone,
+    /// whose actions a send to the window takes, the runtime closing them
+    /// first, or a dialog, which takes the input.
+    covered: Covered,
 };
 
 /// An open window of a shown event: its id, which the messages to it name,
 /// its kind and its params, and what it shows. The shell renders each open
-/// view of `stack` from its entry, enables exactly `actions`, and passes
-/// `revision` back with `send`, `edit` and `slice` to the window.
+/// view of `stack` from its entry, its controls by what the entry offers,
+/// and passes `revision` back with `send`, `edit` and `slice` to the window.
 pub const Window = extern struct {
     /// Given by the core as the window opens, and never given again; never 0.
     id: u64,
@@ -227,17 +246,12 @@ pub const Window = extern struct {
     stack_len: usize,
     /// The error that led to the top view, or null.
     @"error": ?*const ErrorInfo,
-    /// The form of the top view, or null if it has none.
-    form: ?*const Form,
-    /// The ids of the actions that are available in the window: those of
-    /// its top view, its global ones and the app's; with no view open, the
-    /// action that closes and the app's.
+    /// The ids of the actions a send to the window takes now: those its top
+    /// view offers, and those a view under it that only transient views
+    /// cover offers where the top view takes no action of the name; with no
+    /// view open, the action that closes and the app's.
     actions: [*]const u32,
     actions_len: usize,
-    /// The actions of the top view withheld for a reason of their
-    /// condition, each with the reason in the app's words.
-    withheld: [*]const Withheld,
-    withheld_len: usize,
     revision: u64,
     /// How many windows the app opened or brought to the front up to this
     /// one's last time: a shell brings forward, in the order of their
@@ -598,34 +612,43 @@ pub fn writeEvent(
 /// The C struct of the open window `w` of a `shown` event, in `a`.
 fn writeWindow(comptime M: type, a: Allocator, w: *const rt_mod.Runtime(M).OpenWindow) Allocator.Error!Window {
     const stack = try a.alloc(OpenView, w.stack.len);
-    for (stack, w.stack) |*out, open| out.* = .{
-        .view_id = @backingInt(open.view),
-        .kind = switch (open.kind) {
-            .main => .main,
-            .dialog => .dialog,
-            .foldout => .foldout,
-            .popover => .popover,
-            .menu => .menu,
-        },
-        .params = try cabi.writeCase(a, open.params),
-        .view_model = try cabi.writeCase(a, open.view_model),
-    };
+    for (stack, w.stack) |*out, *open| {
+        const actions = try writeActions(a, open.actions);
+        const withheld = try a.alloc(Withheld, open.withheld.len);
+        for (withheld, open.withheld) |*held_out, held| held_out.* = .{
+            .action_id = @backingInt(held.action),
+            .reason_id = M.reasonId(held.reason),
+            .why = try text(a, held.why),
+        };
+        const form: ?*const Form = if (open.form) |*f| blk: {
+            const written = try a.create(Form);
+            written.* = try writeForm(M, a, f);
+            break :blk written;
+        } else null;
+        out.* = .{
+            .view_id = @backingInt(open.view),
+            .kind = switch (open.kind) {
+                .main => .main,
+                .dialog => .dialog,
+                .foldout => .foldout,
+                .popover => .popover,
+                .menu => .menu,
+            },
+            .params = try cabi.writeCase(a, open.params),
+            .view_model = try cabi.writeCase(a, open.view_model),
+            .actions = actions.ptr,
+            .actions_len = actions.len,
+            .withheld = withheld.ptr,
+            .withheld_len = withheld.len,
+            .form = form,
+            .covered = open.covered,
+        };
+    }
     const actions = try writeActions(a, w.actions);
-    const withheld = try a.alloc(Withheld, w.withheld.len);
-    for (withheld, w.withheld) |*out, held| out.* = .{
-        .action_id = @backingInt(held.action),
-        .reason_id = M.reasonId(held.reason),
-        .why = try text(a, held.why),
-    };
     const error_info: ?*const ErrorInfo = if (w.@"error") |e| blk: {
         const info = try a.create(ErrorInfo);
         info.* = .{ .error_id = @backingInt(e.name), .cause = try text(a, e.cause) };
         break :blk info;
-    } else null;
-    const form: ?*const Form = if (w.form) |*f| blk: {
-        const out = try a.create(Form);
-        out.* = try writeForm(M, a, f);
-        break :blk out;
     } else null;
     return .{
         .id = w.id,
@@ -634,11 +657,8 @@ fn writeWindow(comptime M: type, a: Allocator, w: *const rt_mod.Runtime(M).OpenW
         .stack = stack.ptr,
         .stack_len = stack.len,
         .@"error" = error_info,
-        .form = form,
         .actions = actions.ptr,
         .actions_len = actions.len,
-        .withheld = withheld.ptr,
-        .withheld_len = withheld.len,
         .revision = w.revision,
         .front = w.front,
         .closing = @intFromBool(w.closing),

@@ -324,7 +324,7 @@ A core serves every window of the app: one machine and one session, which opens 
 document and many at once, each of a kind the machine names
 ([format](ui-machine-format.md), section 3.5). The runtime keeps what each window has in a
 `Window`: its id and its params, its stack of views, an array of the machine's `max_depth`, and
-its revision, the error it shows, the form of its top view with the edits and refusals of each
+its revision, the error it shows, the forms of its open views with the edits and refusals of each
 form, its slot of blocking and detached calls, its live state and the answers of the
 projections read in it, and whether a close waits for its calls. The rest is the app's: its
 live state and the answers of the projections read in no window, its own slot of the calls made
@@ -362,25 +362,28 @@ window (`Runtime(M).One`).
     event, for each open view with its own params. A view under a dialog, a popover or a menu
     stays on screen, and a shell draws it from its entry, so it shows what the model says now. A
     message costs a view model for each open view; a stack is a main view and the few views
-    over it. Each `Shown` event also carries `actions`, the available actions of the top view
-    and the global ones, so shells enable controls without evaluating any rules: a view under
-    another takes no input until what is over it closes. And it carries `withheld`, the actions
-    of the top view whose condition names its reasons and gives one, each with the reason and
-    its words, which the app core's `whyNot` hook says for the action: a shell shows them as the
-    help of the disabled control, and the rule that withholds an action and the words that say
-    why live in one place.
-    An action kept out by a call in flight, a submit whose form is not valid and one whose
-    condition names no reasons are in neither list.
+    over it. Each entry also carries what its view offers now by its own rules, `actions`, its
+    own, the global ones and the app's, read with its own params, and `withheld`, those whose
+    condition names its reasons and gives one, each with the reason and its words, which the app
+    core's `whyNot` hook says for the action; its `form`; and `covered`, what is over it. So a
+    shell draws every view's controls without evaluating any rules, the view under a popover as
+    the view on top, and the rule that withholds an action and the words that say why live in
+    one place. An action kept out by a call in flight, a submit whose form is not valid and one
+    whose condition names no reasons are in neither list. A view under a dialog takes no input
+    until the dialog closes; an action of a view that only foldouts, popovers and menus cover is
+    taken, the runtime closing them first in the same message, so a click under a popover does
+    what was clicked. The window's `actions` are what a send to it takes now. A message costs
+    the conditions of every open view's actions, as it costs their view models.
 - The values of a form
   - Owner: core. The app core keeps them in a `uim.FormStore(M)`, which the library builds from
     the machine's forms. A form opens with the params of its view: `openFor(view, params)` sets
     each field that has the name of a param. The app core presets the rest from its model and
     may set them; its `validate` hook returns them with an error and a hint per field, and the
     fields that are quiet: not valid, with nothing to show yet. The runtime keeps what
-    `validate` said of the form of the top view, decides from it whether the form is valid,
+    `validate` said of the form of each open view, decides from it whether the form is valid,
     counts the edits it receives and the submits the form refused, and sends it with each
-    `Shown` ([format](ui-machine-format.md), section 8). When to say nothing yet, such as before
-    a field is edited, is the app core's to decide. The label of a field never changes: the
+    `Shown`, in the entry of the view that has it ([format](ui-machine-format.md), section 8).
+    When to say nothing yet, such as before a field is edited, is the app core's to decide. The label of a field never changes: the
     fields type declares it, and no event carries it. The store overwrites the bytes of each
     `uim.Secret` it held before it frees them, when the form closes, is set again or the store is
     deinitialized; the copies the runtime, the C ABI and an executor make are not overwritten
@@ -988,8 +991,9 @@ seed gives (**On a scheduler**, below):
     once more, a quit and a close that waited, a turn that waited, and a window opened, closed
     and reopened;
   - as the runtime tells its recorder what a message led to (`Tally`): a view, a form valid and
-    a reason an action is withheld for, of each window of a shown event; an action taken in a
-    window whose top view offered it as the message came, by the last shown event; a task
+    a reason an action is withheld for, of each open view of a shown event; an action taken in
+    the view that took it, the top one or one only transient views covered, which offered it as
+    the message came, by the last shown event; a task
     started; a notification taken, sent or posted by a run; a report refused as stale, for the
     effect its step asked for; and the end of a run that was on as the message came;
   - as an effect is run: asked for, and ended with a result or an error, on the executor's
@@ -1072,7 +1076,7 @@ seed gives (**On a scheduler**, below):
 - **Scripts.** A place a session comes to only by a rare conjunction of choices is named by
   seeds, which any change of the machine or the world sends another way. A script
   (`Simulation(M).Script`) names the steps of a session by what they are, with the machine's
-  enums and types: an action sent where the top view of a window offers it, with its payload or
+  enums and types: an action sent where a window takes it, with its payload or
   one of the simulator's maker of values (`send`); an edit of an open form with its fields
   (`edit`), or with a value of the maker for each (`fill`); an effect a call asked for, ended
   with what the world's `execute` gives, aimed at a case of the world's `Aim`, which the world
@@ -1125,8 +1129,9 @@ not compile, and a test asks first and is skipped:
   most `uim.compile.tried_values` combinations; conditions that read the same have one. So a
   state that no message ended in before is kept though it made no point reachable yet, and so
   is one where a menu first ended on an item of a new answer. What is available and what an
-  input holds is read from the runtime as the session comes to the place, with the actions of
-  the top view of each window, which a round that goes on from there chooses among.
+  input holds is read from the runtime as the session comes to the place, with the actions each
+  window takes, each of the view that takes it, which a round that goes on from there chooses
+  among.
 - **The end of a script.** The maker may declare scripts, `pub const scripts = [_]S.Script{ …
   }`, which `exploreScheduled` reads at compile time. Before its other rounds, an exploration
   runs each script as a round of its own that sends no message after it, and keeps the place of
@@ -1334,9 +1339,11 @@ The invariants live in two places:
 - Generic, for every machine
   - Where: The simulator (`Simulator.generic`)
   - Examples: An available action is never rejected, and is never one whose condition can't
-    hold in its view. `withheld` is exactly the actions of the top view whose condition gives
-    `.no` with a reason, each with that reason, but those a call in flight keeps out; none of
-    them is available, and each reason is one the condition can give in the view. An action
+    hold in the view that takes it. Each entry of a stack offers what its view offers by its own
+    rules, read with its own params: what it offers once the views over it close. Its
+    `withheld` is exactly the actions of its view whose condition gives `.no` with a reason,
+    each with that reason, but those a call in flight keeps out; none of them is offered, and
+    each reason is one the condition can give in the view. Its `covered` is what is over it. An action
     that cancels the calls of an operation is available only where `running` holds a call of it
     to cancel. The machine never fails and no call ends in `Internal`: the runtime tells its probe the error each call
     ended with, by the error route it follows, and the simulator, the probe while it runs,
@@ -1364,8 +1371,9 @@ The invariants live in two places:
     `uim.stacks` does not hold and a session reaches fails the machine in the runtime, which
     is a violation with a history that replays to it.
     Per window, and named by its kind and its id where a problem is one
-    of a window: its actions are its top view's, its global ones and the app's, or with no view
-    the action that closes and the app's; an action no call of its window keeps out, nor the
+    of a window: its actions are what its top view offers and what a view under it that only
+    transient views cover offers where the top view takes no action of the name, or with no
+    view the action that closes and the app's; an action no call of its window keeps out, nor the
     app's slot for one of the app's, whose condition holds and whose form is valid, is offered,
     whatever another window runs; a blocking call keeps out every action of its window but the
     one that quits, the one that closes and the app's, and while it asks only what a detached
@@ -1439,8 +1447,8 @@ on, so a replay refuses a log of another machine and says where it takes another
   of sources, 16 hex digits each; and after it, where the message met a `.reopenWith`,
   `reopened`, the params each gave its window, in their order, each a case of `M.Window`. A line
   without `reopened` met none. The event's hash takes in every entry of a shown event's
-  stack, so a message that changed only what a view under the top one shows differs in it,
-  and the actions withheld with their reasons and words, and whether a quit waits. The digest
+  stack, what it offers and withholds with their reasons and words among it, so a message that
+  changed only what a view under the top one shows differs in it, and whether a quit waits. The digest
   takes in the reasons of the conditions, the actions each view accepts, the quit among them,
   the turns, with the one each effect takes, the kinds of windows, the app's actions and the
   targets of the windows. The event's hash takes in every window.
@@ -1889,22 +1897,29 @@ typedef struct app_event {
     const app_failed *failed;
 } app_event;
 
-// An open view: app_model_<View> reads `view_model` as its struct, app_view_params_<View>
-// `params`.
-typedef struct app_open_view {
-    app_view_id view_id;           // which view
-    app_kind kind;                 // APP_KIND_MAIN, _DIALOG, _FOLDOUT, _POPOVER, _MENU
-    const void *params;
-    const void *view_model;
-} app_open_view;
-
-// An action of the top view withheld for a reason of its condition: `why` is the reason in the
+// An action of an open view withheld for a reason of its condition: `why` is the reason in the
 // app's words, the help of the disabled control. A shell compares `reason_id` with nothing.
 typedef struct app_withheld {
     app_action_id action_id;
     app_reason_id reason_id;
     const char *why;
 } app_withheld;
+
+// An open view: app_model_<View> reads `view_model` as its struct, app_view_params_<View>
+// `params`. A shell draws its controls from it, whatever covers it.
+typedef struct app_open_view {
+    app_view_id view_id;           // which view
+    app_kind kind;                 // APP_KIND_MAIN, _DIALOG, _FOLDOUT, _POPOVER, _MENU
+    const void *params;
+    const void *view_model;
+    const app_action_id *actions;  // what its view offers now, by its own rules: its own, the
+    size_t actions_len;            // global ones and the app's
+    const app_withheld *withheld;  // its actions withheld for a reason, none of them offered
+    size_t withheld_len;
+    const app_form *form;          // the form of its view, or NULL
+    app_covered covered;           // APP_COVERED_NONE on top, _TRANSIENT under foldouts, popovers
+                                   // and menus alone, whose actions a send takes, _DIALOG
+} app_open_view;
 
 // A window by the id the core gave it as it opened, never given again; 0 is no window: the app.
 typedef uint64_t app_window_id;
@@ -1920,11 +1935,10 @@ typedef struct app_window {
                                    // and app_params_<View> params wherever the view is in the stack
     const app_error_info *error;   // {error_id, cause} of the error that led to the top view, or NULL
                                    // where none did or its route was quiet
-    const app_form *form;          // the form of the top view, or NULL
-    const app_action_id *actions;  // the available actions: of the top view, the global ones and
-    size_t actions_len;            // the app's; with no view, the one that closes and the app's
-    const app_withheld *withheld;  // the actions withheld for a reason, none of them available
-    size_t withheld_len;
+    const app_action_id *actions;  // what a send to it takes now: what the top view offers, and
+    size_t actions_len;            // what a view only transient views cover offers where the top
+                                   // view takes no action of the name; with no view, the one that
+                                   // closes and the app's
     uint64_t revision;             // passed back with each message to the window
     uint64_t front;                // the windows opened or brought to the front up to its last time
     uint8_t closing;               // 1 while a close waits for its calls: it offers the quit alone
@@ -1952,7 +1966,7 @@ typedef struct app_shown {
                                    // answered no where it grew since, yes at APP_EVENT_FINISHED
 } app_shown;
 
-// The form of the top view: app_form_<Form> reads `fields` as its struct; `errors` and `hints`
+// The form of an open view: app_form_<Form> reads `fields` as its struct; `errors` and `hints`
 // hold one text per field, NULL for none, which app_<Form>_error and app_<Form>_hint read. A
 // field that is not valid with nothing to show yet has no error; `valid` is 0 all the same.
 typedef struct app_form {
@@ -2231,8 +2245,8 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
   `app_items_<list>`, `app_run_<Source>`, the request of a run, and `app_app_error_model`.
 - **The windows.** The `windows` of a shown event are every open window, in the order they
   opened, each an `app_window` with its id, its kind, its params, its stack of views, the error
-  and the form of its top view, its actions and those withheld, its `revision`, its `front` and
-  whether it is `closing`.
+  of its top view, the actions a send to it takes, its `revision`, its `front` and whether it is
+  `closing`.
   `app_find_window(event, id)` finds one by its id, `app_window_params_<Kind>(window)` reads the
   params of a window of a kind that has them, and `app_blocking(event, window)` the call the
   window waits for, or the app for 0. The event holds `app_actions`, the app's actions offered
@@ -2248,12 +2262,16 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
   the event, and names it in every message.
 - **The open views.** The `stack` of a window has an entry for each open view, the bottom
   one first and the top one last, each an `app_open_view` with its view's id, its kind, its
-  params and its view model.
-  `app_top(window)` gives the top one, which takes the input; `app_find_view(window, view)` the
+  params, its view model, the actions its view offers and withholds, its form and what covers
+  it: `APP_COVERED_NONE` for the top one, which takes the input, `APP_COVERED_TRANSIENT` under
+  foldouts, popovers and menus alone, whose actions a send to the window takes, the core closing
+  those first, and `APP_COVERED_DIALOG` under a dialog. A shell draws each view's controls from
+  its entry, and sends a click under a popover where the platform lets it through.
+  `app_top(window)` gives the top one; `app_find_view(window, view)` the
   entry of a view wherever it is, the one nearest the top if the view is open twice.
   `app_shown_<View>(window)`, `app_params_<View>(window)` and `app_form_<Form>(window)` read the
   view model and the params of the view's entry wherever it is in the stack, and the fields of
-  the form of the top view, `NULL` while it is not open, so a shell
+  the form of the entry nearest the top that has it, `NULL` while none is open, so a shell
   that draws the main view under a popover reads its model from the same window as the
   popover's. `app_model_<View>(open)` and `app_view_params_<View>(open)` read one entry,
   `NULL` for an entry of another view.
@@ -2308,7 +2326,8 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
   `<condition>.<reason>`. C++ refuses an id of another
   kind, Swift imports each as a type of its own, and a C compiler warns on a mix. An id out of
   range refuses the message. Events carry ids too: the view of each entry of the stack and the actions of a
-  shown event, the action and the reason of each of its `withheld`, its form, and the operation,
+  shown event and of each entry, the action and the reason of each of an entry's `withheld`, its
+  form, and the operation,
   the effect and the task of a call in flight; and a run its source. `app_<kind>_name(id)`
   names an id, for logging, and `app_rejected_reason_name(reason)` the reason of a refusal. A run's id is the runtime's,
   as a call's is, which `app_post`, `app_post_task` and `app_end_run` take, and so is a window's,
@@ -2389,7 +2408,7 @@ static inline const char *app_SortOrder_help(app_SortOrder value);  /* and one p
   formatted by the app core and carried by a view model; the header has no template. What
   a call in flight is doing, and its progress, are in its entry in `running`, the same for
   every view, so a busy overlay reads no view model. Why an action is withheld is the `why`
-  of its entry in `withheld`, worded by the app core for the action; a shell words no reason
+  of its entry in the `withheld` of its view's entry, worded by the app core for the action; a shell words no reason
   from its id.
 - **Memory.** An event, an effect and a run a callback is passed, and the range `app_slice`
   returns, are each one allocation with everything they point to, and belong to the shell

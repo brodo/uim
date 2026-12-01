@@ -18,7 +18,8 @@
 //! - Every action the top view accepts is taken, but the app's, which act in
 //!   no window, and, while a detached call holds the slot, those that could
 //!   start a blocking or detached operation. While a blocking call holds it,
-//!   none is, but while it asks (below).
+//!   none is, but while it asks (below). So is every action of a view that only
+//!   transient views cover, from the stack with the views over it closed.
 //! - A condition holds or doesn't: every case of a route and its `otherwise`
 //!   are taken, and the `requires` of each open view fails, which leaves the
 //!   view where it is, the views over it staying.
@@ -449,6 +450,17 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
                     }
                     e.go(at, info.def.do, e.thenOf(info.def.then), none);
                 };
+                // So is one of a view that only transient views cover, the views over it closed.
+                var covered = at.len - 1;
+                while (resumes == 0 and covered > 0 and t.views[e.stack[covered]].kind.rank() != 0) {
+                    covered -= 1;
+                    var under = at;
+                    under.len = covered + 1;
+                    for (t.views[e.stack[covered]].accepts) |info| {
+                        if (info.app or info.def.question != null or (slot.op != none and info.exclusive)) continue;
+                        e.go(under, info.def.do, e.thenOf(info.def.then), none);
+                    }
+                }
                 // The `requires` of each open view fails, and the view is left where it is.
                 for (0..at.len) |j| if (t.views[e.stack[j]].requires != null) e.leave(at, j);
                 // At the end of a message, a dialog the model opens opens over the stack where no

@@ -309,10 +309,12 @@ test "the app core is asked once per action while the live state stands, and aga
     try expectEqual(8, asked);
     try expectEqualStrings("n2", rt.givenOf(.Notes, .@"note.delete").id.?);
     try expectEqual(8, asked);
-    // A send of Create, whose `when` reads nothing, asks for it once, as its context takes it.
+    // A send of Create, whose `when` reads nothing, asks for it once, as its context takes it;
+    // the dialog it opens changes the model, and the event asks again for the four of Notes,
+    // whose entry says what it offers under the dialog, with its params.
     asked = 0;
     _ = try shown(rt.send(.@"note.create", {}, null));
-    try expectEqual(1, asked);
+    try expectEqual(5, asked);
 }
 
 // ---- the trial that proves a param there ----

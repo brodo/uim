@@ -543,8 +543,8 @@ What a wait returns lives until the next.
 
 The shell draws each event it is handed and keeps what its commands need: the window's id and
 revision, and the form of the top view. Every event is a whole picture: each open view with its
-view model, the actions offered, those withheld with their words, the form, and the calls in
-flight with what they are doing:
+view model, the actions it offers, those it withholds with their words and its form, the
+actions the window takes, and the calls in flight with what they are doing:
 
 <!-- shelf: shell.zig draw -->
 ```zig
@@ -578,8 +578,8 @@ flight with what they are doing:
         s.window = window.id;
         s.revision = window.revision;
         if (shown.blocking(window.id)) |call| return s.print("… {s}\n", .{call.doing});
-        if (window.top() == null) return;
-        s.form = if (window.form) |f| f.form() else null;
+        const top = window.top() orelse return;
+        s.form = if (top.form) |f| f.form() else null;
         if (window.modelOf(.Shelf)) |model| {
             s.print("Shelf\n", .{});
             if (model.books.len == 0) s.print("  (no book)\n", .{});
@@ -588,7 +588,7 @@ flight with what they are doing:
             }
             if (model.problem) |problem| s.print("  ! {s}\n", .{problem});
         }
-        if (window.form) |f| switch (f.checked) {
+        if (top.form) |f| switch (f.checked) {
             .NewBook => |checked| {
                 s.print("New book\n", .{});
                 inline for (comptime std.enums.values(M.FieldOf(.NewBook))) |field| {
@@ -602,7 +602,7 @@ flight with what they are doing:
         s.print("  offers:", .{});
         for (window.actions) |action| s.print(" {t}", .{action});
         s.print("\n", .{});
-        for (window.withheld) |w| s.print("  {t}: {s}\n", .{ w.action, w.why });
+        for (top.withheld) |w| s.print("  {t}: {s}\n", .{ w.action, w.why });
     }
 ```
 
@@ -874,6 +874,7 @@ static void draw(screen *s, const shelf_event *event) {
     const shelf_running *call = shelf_blocking(event, window->id);
     const shelf_ShelfModel *model = shelf_shown_Shelf(window);
     const shelf_BookFields *fields = shelf_form_NewBook(window);
+    const shelf_open_view *top = shelf_top(window);
     size_t i;
     s->window = window->id;
     s->revision = window->revision;
@@ -882,7 +883,7 @@ static void draw(screen *s, const shelf_event *event) {
         printf("\xE2\x80\xA6 %s\n", call->doing);
         return;
     }
-    if (shelf_top(window) == NULL) return;
+    if (top == NULL) return;
     if (model) {
         printf("Shelf\n");
         if (model->books_len == 0) printf("  (no book)\n");
@@ -891,7 +892,7 @@ static void draw(screen *s, const shelf_event *event) {
         if (model->has_problem) printf("  ! %s\n", model->problem);
     }
     if (fields) {
-        const char *error = shelf_NewBook_error(window->form, SHELF_NewBook_title);
+        const char *error = shelf_NewBook_error(top->form, SHELF_NewBook_title);
         printf("New book\n  %s: \"%s\"", shelf_NewBook_label(SHELF_NewBook_title),
                fields->has_title ? fields->title : "");
         if (error) printf(" (%s)", error);
@@ -900,8 +901,8 @@ static void draw(screen *s, const shelf_event *event) {
     printf("  offers:");
     for (i = 0; i < window->actions_len; i++) printf(" %s", shelf_action_name(window->actions[i]));
     printf("\n");
-    for (i = 0; i < window->withheld_len; i++)
-        printf("  %s: %s\n", shelf_action_name(window->withheld[i].action_id), window->withheld[i].why);
+    for (i = 0; i < top->withheld_len; i++)
+        printf("  %s: %s\n", shelf_action_name(top->withheld[i].action_id), top->withheld[i].why);
 }
 
 /* Called on the core thread with each event, which is the shell's until it releases it. A shell

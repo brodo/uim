@@ -14,15 +14,17 @@ static void on_event(void *ctx, const t_event *event) {
     const t_window_id id = window ? window->id : 0;
     const t_Model *home = t_shown_Home(window);
     const t_RenameFields *rename = t_form_Rename(window);
-    if (home && window->form == NULL) t_send_plain(core, id, window->revision);
+    // The top view's entry: its form, what it offers and withholds, and what covers it.
+    const t_open_view *top = t_top(window);
+    if (home && top && top->form == NULL && top->covered == T_COVERED_NONE) t_send_plain(core, id, window->revision);
     if (rename && rename->has_name) t_edit_Rename_name(core, id, window->revision, rename->name);
     /* A secret field is the library's struct of its text, which a shell draws hidden. */
     if (rename && rename->has_password) {
         const t_Secret &password = rename->password;
         if (password.text[0] != '\0') t_edit_Rename_password(core, id, window->revision, &password);
     }
-    if (window && t_Rename_error(window->form, T_Rename_name)) t_edit_Rename_keep(core, id, window->revision, 1);
-    (void)t_Rename_hint(window ? window->form : NULL, T_Rename_keep);
+    if (top && t_Rename_error(top->form, T_Rename_name)) t_edit_Rename_keep(core, id, window->revision, 1);
+    (void)t_Rename_hint(top ? top->form : NULL, T_Rename_keep);
     /* The label of a field: a constant of the form, NULL for a value that is no field. */
     if (rename) (void)t_Rename_label(T_Rename_name)[0];
     /* Another word of a field, by the same rule. */
@@ -48,9 +50,9 @@ static void on_event(void *ctx, const t_event *event) {
     }
     /* An action withheld for a reason: its words are the help of its disabled control; the id of the
      * reason is compared with nothing, and named for a log. */
-    if (window) {
-        for (size_t i = 0; i < window->withheld_len; i++) {
-            const t_withheld &withheld = window->withheld[i];
+    if (top) {
+        for (size_t i = 0; i < top->withheld_len; i++) {
+            const t_withheld &withheld = top->withheld[i];
             if (withheld.action_id == T_ACTION_count) (void)withheld.why[0];
             (void)t_reason_name(withheld.reason_id);
         }

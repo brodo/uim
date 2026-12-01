@@ -168,8 +168,16 @@ fn windowWith(stack: *[2]Rt.OpenView, path: []const u8) Rt.OpenWindow {
             .kind = .dialog,
             .params = .{ .Detail = .{ .path = path } },
             .view_model = .{ .Detail = .{} },
+            .actions = &.{.close},
+            .form = .{ .valid = false, .edits = 3, .refused = 1, .checked = .{ .Rename = .{
+                .fields = .{ .name = "a.txt", .keep = true },
+                .errors = .{ .name = "Taken" },
+                .hints = .{ .keep = "It stays" },
+                .quiet = .{ .keep = true },
+            } } },
         },
     };
+    stack[0].covered = .dialog;
     return .{
         .id = main,
         .kind = .main,
@@ -177,16 +185,9 @@ fn windowWith(stack: *[2]Rt.OpenView, path: []const u8) Rt.OpenWindow {
         .stack = stack,
         .@"error" = null,
         .actions = &.{.close},
-        .withheld = &.{},
         .revision = 2,
         .closing = false,
         .front = 1,
-        .form = .{ .valid = false, .edits = 3, .refused = 1, .checked = .{ .Rename = .{
-            .fields = .{ .name = "a.txt", .keep = true },
-            .errors = .{ .name = "Taken" },
-            .hints = .{ .keep = "It stays" },
-            .quiet = .{ .keep = true },
-        } } },
     };
 }
 
@@ -240,8 +241,15 @@ test "an event holds copies of its params and its form, and the typed functions 
     try expectEqual(h.t_shown_Detail(c), h.t_shown_as_Model(c));
     try expectEqual(h.t_model_as_Model(top), h.t_shown_as_Model(c));
     try expect(h.t_shown_as_Tally(c) == null and h.t_model_as_Tally(top) == null);
-    const form: *const h.t_form = c.form;
+    // The form is Detail's, in its entry, which the reader of the form finds; what each entry
+    // offers and what covers it.
+    try expect(c.stack[0].form == null);
+    const form: *const h.t_form = top.form;
     try expectEqual(@as(c_uint, h.T_FORM_Rename), form.form_id);
+    try expectEqual(@as(?*const h.t_RenameFields, @ptrCast(@alignCast(form.fields))), h.t_form_Rename(c));
+    try expectEqual(.{ 1, @as(c_uint, h.T_ACTION_close) }, .{ top.actions_len, top.actions[0] });
+    const covered = .{ @as(c_uint, h.T_COVERED_DIALOG), @as(c_uint, h.T_COVERED_NONE) };
+    try expectEqual(covered, .{ c.stack[0].covered, top.covered });
     try expectEqual(.{ 0, 3, 1, 3 }, .{ form.valid, form.edits, form.refused, form.fields_len });
     try expectEqualStrings("Taken", std.mem.span(h.t_Rename_error(form, h.T_Rename_name)));
     try expect(h.t_Rename_error(form, h.T_Rename_keep) == null); // quiet: not valid, nothing to show
@@ -257,8 +265,7 @@ test "an event holds copies of its params and its form, and the typed functions 
 
 test "the typed functions read the view model of a window by its type, whichever view it is" {
     var stack: [2]Rt.OpenView = undefined;
-    var first = windowWith(&stack, "a");
-    first.form = null;
+    const first = windowWith(&stack, "a");
     const home: Rt.OpenView = stack[0];
     var failed = first;
     failed.stack = &.{
@@ -546,8 +553,9 @@ test "a shown event carries the actions withheld for a reason, each with its ids
     defer rt.destroy();
     var ev = rt.start();
     var event: *const h.t_event = @ptrCast(try abi.writeEvent(g, std.testing.allocator, ev, sent_first));
-    // In the order of the actions of Home: copy, then count, each for the lock.
-    var shown: *const h.t_window = h.t_find_window(event, main);
+    // In the order of the actions of Home: copy, then count, each for the lock, in its entry.
+    var window: *const h.t_window = h.t_find_window(event, main);
+    var shown: *const h.t_open_view = h.t_top(window);
     try expectEqual(2, shown.withheld_len);
     try expectEqual(@as(c_uint, h.T_ACTION_copy), shown.withheld[0].action_id);
     try expectEqual(@as(c_uint, h.T_REASON_canCopy_locked), shown.withheld[0].reason_id);
@@ -563,7 +571,8 @@ test "a shown event carries the actions withheld for a reason, each with its ids
     ev = rt.refresh();
     event = @ptrCast(try abi.writeEvent(g, std.testing.allocator, ev, sent_first));
     defer abi.releaseEvent(@ptrCast(event));
-    shown = h.t_find_window(event, main);
+    window = h.t_find_window(event, main);
+    shown = h.t_top(window);
     try expectEqual(1, shown.withheld_len);
     try expectEqual(@as(c_uint, h.T_REASON_canCount_empty), shown.withheld[0].reason_id);
     try expectEqualStrings("Empty: nothing to count", std.mem.span(shown.withheld[0].why));
@@ -1150,7 +1159,7 @@ fn describeEvent(w: *Io.Writer, event: *const h.t_event) Io.Writer.Error!void {
             // The view model by its type, which names no view: every view the session opens has a Model.
             const model: *const h.t_Model = h.t_shown_as_Model(shown) orelse @panic("a view without a Model");
             try w.print(" model={s}", .{if (model.has_last != 0) std.mem.span(model.last) else "null"});
-            if (@as(?*const h.t_form, shown.form)) |form| {
+            if (@as(?*const h.t_form, top.form)) |form| {
                 const fields: *const h.t_RenameFields = h.t_form_Rename(shown) orelse @panic("not the form Rename");
                 try w.print(" form={s} valid={d} edits={d} name={s} keep={d}", .{
                     h.t_form_name(form.form_id),

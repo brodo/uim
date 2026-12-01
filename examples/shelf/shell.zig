@@ -94,8 +94,8 @@ const Screen = struct {
         s.window = window.id;
         s.revision = window.revision;
         if (shown.blocking(window.id)) |call| return s.print("… {s}\n", .{call.doing});
-        if (window.top() == null) return;
-        s.form = if (window.form) |f| f.form() else null;
+        const top = window.top() orelse return;
+        s.form = if (top.form) |f| f.form() else null;
         if (window.modelOf(.Shelf)) |model| {
             s.print("Shelf\n", .{});
             if (model.books.len == 0) s.print("  (no book)\n", .{});
@@ -104,7 +104,7 @@ const Screen = struct {
             }
             if (model.problem) |problem| s.print("  ! {s}\n", .{problem});
         }
-        if (window.form) |f| switch (f.checked) {
+        if (top.form) |f| switch (f.checked) {
             .NewBook => |checked| {
                 s.print("New book\n", .{});
                 inline for (comptime std.enums.values(M.FieldOf(.NewBook))) |field| {
@@ -118,7 +118,7 @@ const Screen = struct {
         s.print("  offers:", .{});
         for (window.actions) |action| s.print(" {t}", .{action});
         s.print("\n", .{});
-        for (window.withheld) |w| s.print("  {t}: {s}\n", .{ w.action, w.why });
+        for (top.withheld) |w| s.print("  {t}: {s}\n", .{ w.action, w.why });
     }
     // doc:end
 

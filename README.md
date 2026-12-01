@@ -101,8 +101,10 @@ The API of each part is described at the top of its file and on its declarations
   asked for them (`turns`, `Effect.turn`), the runs of the sources, turned on and off after
   each message by their condition and the requests the app core gives (`takeSources`), whose
   messages name
-  their run, the windows of a machine, each of a kind it names, with its own stack, error, form
-  and slot of calls, opened, brought to the front, reopened, with the params of the context or
+  their run, the windows of a machine, each of a kind it names, with its own stack, each open
+  view saying what it offers, its form and what covers it, a view under a dialog left where it
+  is when what it rests on goes and an action of one under a popover taken, its error and slot
+  of calls, opened, brought to the front, reopened, with the params of the context or
   those a call found (`.reopenWith`, `reopens`), and closed by the targets of the
   windows, the app's actions and calls in no window, and the event of the one window of a
   machine that names none, which a test that drives it reads (`One`), and

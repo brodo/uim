@@ -717,9 +717,7 @@ test "the check of a message hashes every open view: one that differs only under
             .params = .{ .main = {} },
             .stack = stack,
             .@"error" = null,
-            .form = null,
             .actions = &.{ .run, .close },
-            .withheld = &.{},
             .revision = 2,
             .closing = false,
             .front = 1,
@@ -826,7 +824,7 @@ const Windowed = struct {
 
     /// The edits of the note of the window `id` in `event`, a `shown` one.
     fn edits(event: Rt.Event, id: u64) u64 {
-        return event.shown.window(id).?.form.?.edits;
+        return event.shown.window(id).?.top().?.form.?.edits;
     }
 
     /// The windows of a and b, each at its view, b in front: their ids, 1 and 2.

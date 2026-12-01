@@ -66,9 +66,10 @@ test "a shelf that could not be read is written over by nothing, and is read aga
     const w = &failed.windows[0];
     try expectEqualStrings("The shelf could not be read: AccessDenied.", w.modelOf(.Shelf).?.problem.?);
     try expect(std.mem.indexOfScalar(M.Action, w.actions, .reload) != null);
-    try expectEqual(2, w.withheld.len);
-    try expectEqual(.add, w.withheld[0].action);
-    try expectEqualStrings("The shelf is not read yet.", w.withheld[0].why);
+    const withheld = w.top().?.withheld;
+    try expectEqual(2, withheld.len);
+    try expectEqual(.add, withheld[0].action);
+    try expectEqualStrings("The shelf is not read yet.", withheld[0].why);
 
     const again = rt.send(window, .reload, {}, null).shown;
     try expect(again.blocking(window) != null);
@@ -87,13 +88,14 @@ test "a submit of a title not typed yet is refused by the form, which then says 
     _ = rt.resolve(read.call.id, read.step, .{ .result = .{ .@"Shelf.Read" = .{ .books = &.{} } } });
     _ = rt.send(window, .add, {}, null);
     const refused = rt.send(window, .@"dialog.submit", {}, null).shown;
-    const form = refused.windows[0].form.?;
+    const form = refused.windows[0].top().?.form.?;
     try expectEqual(1, form.refused);
     try expectEqual(.quiet, form.state(.NewBook, .title).?);
     try expectEqual(0, rt.takeStarted().len);
 
     const typed = rt.edit(window, .{ .NewBook = .{ .title = "two\nlines" } }, null).shown;
-    try expectEqualStrings("A book has a title of one line.", typed.windows[0].form.?.checked.NewBook.errors.title.?);
+    const title = typed.windows[0].top().?.form.?.checked.NewBook.errors.title.?;
+    try expectEqualStrings("A book has a title of one line.", title);
 }
 
 test "the store writes a line per book, and reads them back" {

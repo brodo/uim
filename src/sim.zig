@@ -341,6 +341,7 @@ pub fn Simulation(comptime M: type) type {
         const Shown = Rt.Shown;
         const Event = Rt.Event;
         const OpenWindow = Rt.OpenWindow;
+        const OpenView = Rt.OpenView;
         const tables: m.Tables = M.machine;
         const kind_count = @typeInfo(M.WindowKind).@"enum".field_names.len;
 
@@ -1311,13 +1312,15 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
-        /// What the app core gives the actions of the top view of an open window, which a
-        /// condition the simulator tries reads.
+        /// What the app core gives the actions of an open view of an open window, the top one
+        /// where `at` is null, which a condition the simulator tries reads.
         const Given = struct {
             rt: *Rt,
             window: u64,
+            at: ?usize = null,
 
             pub fn of(x: Given, comptime view: ?M.View, comptime action: M.Action) M.GivenOf(view, action) {
+                if (view) |v| if (x.at) |i| return x.rt.givenAt(x.window, i, v, action);
                 return x.rt.givenOf(x.window, view, action);
             }
         };
@@ -2087,14 +2090,14 @@ pub fn Simulation(comptime M: type) type {
                 return h == .resolve and h.resolve.failed == .Cancelled;
             }
 
-            /// The point of `action` sent to the window `window` while `last` is shown: the top
-            /// view of the window offers it. Null for one sent to the app, to a window that is
-            /// not open or shows no view, and for one the window does not offer.
+            /// The point of `action` sent to the window `window` while `last` is shown: the view
+            /// of the window that takes it (`takerIn`) offers it. Null for one sent to the app, to
+            /// a window that is not open or shows no view, and for one the window does not offer.
             fn sentIn(last: ?*const Shown, window: ?u64, action: M.Action) ?Point {
                 const w = (last orelse return null).window(window orelse return null) orelse return null;
-                const top = w.top() orelse return null;
                 if (!contains(w.actions, action)) return null;
-                return .{ .action = .{ .view = top.view, .action = action } };
+                const taker = takerIn(w, action) orelse return null;
+                return .{ .action = .{ .view = taker.view, .action = action } };
             }
         };
 
@@ -2200,16 +2203,16 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
-            /// What each window of `shown` shows: its views, the form of its top view valid and
-            /// the reasons its top view withholds actions for.
+            /// What each window of `shown` shows: its views, the form of each valid and the
+            /// reasons each withholds actions for.
             fn shownIn(shown: *const Shown, sink: anytype) void {
-                for (shown.windows) |*w| {
-                    for (w.stack) |*open| sink.reach(.{ .view = open.view });
-                    if (has_forms) if (w.form) |form| if (form.valid) sink.reach(.{ .valid = form.form() });
-                    if (M.has_reasons) if (w.top()) |top| for (w.withheld) |held| {
-                        sink.reach(.{ .reason = .{ .view = top.view, .reason = held.reason } });
+                for (shown.windows) |*w| for (w.stack) |*open| {
+                    sink.reach(.{ .view = open.view });
+                    if (has_forms) if (open.form) |form| if (form.valid) sink.reach(.{ .valid = form.form() });
+                    if (M.has_reasons) for (open.withheld) |held| {
+                        sink.reach(.{ .reason = .{ .view = open.view, .reason = held.reason } });
                     };
-                }
+                };
             }
         };
 
@@ -2700,19 +2703,22 @@ pub fn Simulation(comptime M: type) type {
                 return null;
             }
 
-            /// In an exploration, does the top view of a window have an available action never
-            /// sent there, or one that ends a question no call of its operation ended so
+            /// In an exploration, does a window have an available action never sent to the view
+            /// that takes it, or one that ends a question no call of its operation ended so
             /// (`endsQuestion`), which the round keeps?
             fn unsentAvailable(sim: *Simulator) Err!bool {
                 if (!sim.exploring()) return false;
+                const last = sim.shownNow();
                 for (sim.rt.windows(sim.scratch.allocator())) |ref| {
-                    const view = (sim.rt.top(ref.id) orelse continue).view;
+                    const top = (sim.rt.top(ref.id) orelse continue).view;
+                    const w = if (last) |s| s.window(ref.id) else null;
                     for (sim.rt.availableActions(ref.id)) |action| {
                         if (!sim.keepsAction(action)) continue;
+                        const view = if (w) |open| if (takerIn(open, action)) |taker| taker.view else top else top;
                         if (!sim.wasReached(.{ .action = .{ .view = view, .action = action } })) return true;
                     }
                 }
-                const shown = sim.shownNow() orelse return false;
+                const shown = last orelse return false;
                 for (shown.windows) |*w| if (askingIn(shown, w)) |op| for (w.actions) |action| {
                     if (sim.keepsAction(action) and sim.endsQuestion(w.top().?.view, action, op)) return true;
                 };
@@ -2727,8 +2733,9 @@ pub fn Simulation(comptime M: type) type {
             fn formToFill(sim: *const Simulator, shown: *const Shown, w: *const OpenWindow) ?M.Form {
                 if (comptime !has_forms) return null;
                 if (!sim.exploring()) return null;
-                const form = w.form orelse return null;
-                const view = (w.top() orelse return null).view;
+                const top = w.top() orelse return null;
+                const form = top.form orelse return null;
+                const view = top.view;
                 if (w.closing or form.valid or !sim.unsentNeedsForm(view, askingIn(shown, w))) return null;
                 if (sim.invalid_edits[@backingInt(view)] >= edit_tries) return null;
                 return form.form();
@@ -3347,13 +3354,15 @@ pub fn Simulation(comptime M: type) type {
                 quits: *std.ArrayList(Aimed),
                 places: *std.ArrayList(Offered),
             ) Allocator.Error!void {
-                const view: ?M.View = if (w) |open| if (open.top()) |top| top.view else null else null;
                 const asking: ?M.Operation = if (w) |open| askingIn(shown, open) else null;
                 var others: std.ArrayList(M.Action) = .empty;
                 for (actions) |action| {
                     // A session draws its quit apart from the features.
                     const quit = defOf(w, action).?.do == .quit;
                     if (!quit and !sim.keepsAction(action)) continue;
+                    // The view that takes it: the top one, or one only transient views cover.
+                    const taker: ?*const OpenView = if (w) |open| takerIn(open, action) else null;
+                    const view: ?M.View = if (taker) |t| t.view else null;
                     if (sim.exploring()) if (view) |v| if (sim.wants(v, action, asking)) {
                         try fresh.append(a, .{ .window = w, .action = action });
                         continue;
@@ -3476,7 +3485,10 @@ pub fn Simulation(comptime M: type) type {
                     if (!contains(w.actions, action)) try unavailable.append(a, action);
                 }
                 var own: std.ArrayList(M.Action) = .empty;
-                for (w.actions) |action| if (!findAccepted(view, action).?.app) try own.append(a, action);
+                for (w.actions) |action| {
+                    const taker = takerIn(w, action) orelse continue;
+                    if (!findAccepted(taker.view, action).?.app) try own.append(a, action);
+                }
                 var kinds: std.ArrayList(Misuse) = .empty;
                 if (unavailable.items.len != 0) try kinds.append(a, .unavailable);
                 if (own.items.len != 0) try kinds.append(a, .stale);
@@ -3491,7 +3503,7 @@ pub fn Simulation(comptime M: type) type {
                     .payload => {
                         // No payload for an action that takes one, and another action's for one that takes none.
                         const action = sim.pickFrom(M.Action, w.actions);
-                        if (findAction(view, action).?.payload != 0) return sim.misuse(at, .payload, action, .none);
+                        if (defOf(w, action).?.payload != 0) return sim.misuse(at, .payload, action, .none);
                         inline for (@typeInfo(M.Payload).@"union".field_names) |name| {
                             const T = @FieldType(M.Payload, name);
                             if (T != void)
@@ -3949,12 +3961,17 @@ pub fn Simulation(comptime M: type) type {
                     var left = sim.refused_edits;
                     const windows = try a.dupe(OpenWindow, now.windows);
                     for (windows, before.windows) |*w, b| {
-                        const counted = if (w.form) |*f| f else continue;
-                        const was = b.form orelse continue;
-                        if (counted.form() != was.form() or counted.edits < was.edits) continue;
-                        if (counted.edits - was.edits > left) continue;
-                        left -= counted.edits - was.edits;
-                        counted.edits = was.edits;
+                        if (w.stack.len != b.stack.len) continue;
+                        const stack = try a.dupe(Rt.OpenView, w.stack);
+                        for (stack, b.stack) |*open, was_open| {
+                            const counted = if (open.form) |*f| f else continue;
+                            const was = was_open.form orelse continue;
+                            if (counted.form() != was.form() or counted.edits < was.edits) continue;
+                            if (counted.edits - was.edits > left) continue;
+                            left -= counted.edits - was.edits;
+                            counted.edits = was.edits;
+                        }
+                        w.stack = stack;
                     }
                     now.windows = windows;
                 }
@@ -4470,7 +4487,11 @@ pub fn Simulation(comptime M: type) type {
                     // It takes the action that quits alone.
                     for (w.actions) |action| if (action != M.quit_action)
                         try problems.add("{t} is offered while a close waits", .{action});
-                    if (w.withheld.len != 0) try problems.add("actions are withheld while a close waits", .{});
+                    for (w.stack, 0..) |*open, i| {
+                        if (open.withheld.len != 0) try problems.add("actions are withheld while a close waits", .{});
+                        for (open.actions) |action| if (action != M.quit_action or i + 1 != w.stack.len)
+                            try problems.add("{t} is offered by {t} while a close waits", .{ action, open.view });
+                    }
                     // While a quit waits, the windows stay as the quit left them: one whose close
                     // waited stays, closing, once its last call ended, until the session finishes.
                     if (sim.rt.quitPhase() != .waiting and !windowHasCalls(calls, w.id))
@@ -4496,11 +4517,19 @@ pub fn Simulation(comptime M: type) type {
                 var leaves = false;
                 var acts = false;
                 for (w.actions) |action| {
-                    if (pointIndex(.{ .action = .{ .view = view, .action = action } }) == null)
-                        try problems.add("{t} is available in {t}, where its condition can't hold", .{ action, view });
-                    const info = findAccepted(view, action) orelse continue;
+                    // The view that takes it there, the top one or one only transient views cover.
+                    const taker = takerIn(w, action) orelse {
+                        try problems.add("{t} is available, and no view that takes the input offers it", .{action});
+                        continue;
+                    };
+                    if (pointIndex(.{ .action = .{ .view = taker.view, .action = action } }) == null) {
+                        const cannot = "{t} is available in {t}, where its condition can't hold";
+                        try problems.add(cannot, .{ action, taker.view });
+                    }
+                    const info = findAccepted(taker.view, action) orelse continue;
                     const do = info.def.do;
                     acts = acts or (do != .quit and do != .close and !info.app);
+                    if (taker != top) continue;
                     const to_main = do == .view and tables.views[do.view].kind == .main;
                     // The view a call asks with is left by an answer or a cancel.
                     leaves = leaves or do == .back or do == .home or to_main or info.def.question != null;
@@ -4538,17 +4567,17 @@ pub fn Simulation(comptime M: type) type {
                     }
                 }
 
-                if (has_forms) {
-                    const has_form = viewOf(view).form != null;
-                    if (has_form != (w.form != null))
-                        try problems.add("the event of {t} carries a form that is not the view's", .{view});
-                    if (w.form) |form| if (!form.valid) for (viewOf(view).accepts) |info| {
+                if (has_forms) for (w.stack) |*open| {
+                    const has_form = viewOf(open.view).form != null;
+                    if (has_form != (open.form != null))
+                        try problems.add("the entry of {t} carries a form that is not the view's", .{open.view});
+                    if (open.form) |form| if (!form.valid) for (viewOf(open.view).accepts) |info| {
                         const action: M.Action = @fromBackingInt(@intCast(info.def.action));
-                        const invalid = "{t} is available though its form {t} is not valid";
-                        if (info.def.valid_form and contains(w.actions, action))
-                            try problems.add(invalid, .{ action, form.form() });
+                        const invalid = "{t} is offered by {t} though its form {t} is not valid";
+                        if (info.def.valid_form and contains(open.actions, action))
+                            try problems.add(invalid, .{ action, open.view, form.form() });
                     };
-                }
+                };
             }
 
             /// The error the open view of `frame` holds is one its hooks are handed
@@ -4590,7 +4619,51 @@ pub fn Simulation(comptime M: type) type {
             /// (`M.conditions.reasonsIn`). An action of the app acts in no window: its condition
             /// reads the answers of no window, as the runtime's does.
             fn offerHolds(sim: *Simulator, shown: *const Shown, w: *const OpenWindow, problems: *Problems) Err!void {
-                const frame = sim.rt.top(w.id).?;
+                for (w.stack, 0..) |*open, i| try sim.entryOfferHolds(shown, w, open, i, problems);
+                // A send to the window takes what its top view offers, and what a view under it
+                // that only transient views cover offers where the top view doesn't take it.
+                const top = w.top().?;
+                for (w.actions) |action| {
+                    const taker = takerIn(w, action) orelse continue;
+                    if (!contains(taker.actions, action)) {
+                        const not_offered = "{t} is offered in the window, and {t} doesn't offer it";
+                        try problems.add(not_offered, .{ action, taker.view });
+                    }
+                }
+                for (top.actions) |action| if (!contains(w.actions, action))
+                    try problems.add("{t} is offered by {t} on top, and not in the window", .{ action, top.view });
+                for (w.stack[0 .. w.stack.len - 1]) |*open| {
+                    if (open.covered != .transient) continue;
+                    for (open.actions) |action| {
+                        if (findAccepted(top.view, action) != null or contains(w.actions, action)) continue;
+                        const left_out = "{t} is offered by {t} under transient views, and not in the window";
+                        try problems.add(left_out, .{ action, open.view });
+                    }
+                }
+            }
+
+            /// What the open view `open`, at `index` of the stack of `w`, offers and withholds is
+            /// what its view offers by its own rules, read with its own params, error and what
+            /// the app core gives an action of it: what it offers once the views over it close
+            /// (`offerHolds`). What covers it is what is over it.
+            fn entryOfferHolds(
+                sim: *Simulator,
+                shown: *const Shown,
+                w: *const OpenWindow,
+                open: *const OpenView,
+                index: usize,
+                problems: *Problems,
+            ) Err!void {
+                const frame = sim.rt.frameAt(w.id, index);
+                const on_top = index + 1 == w.stack.len;
+                var covered: rt_mod.Covered = if (on_top) .none else .transient;
+                for (w.stack[index + 1 ..]) |*over| if (over.kind == .dialog) {
+                    covered = .dialog;
+                };
+                if (open.covered != covered) {
+                    const wrong = "{t} is covered by {t}, but its entry says {t}";
+                    try problems.add(wrong, .{ frame.view, covered, open.covered });
+                }
                 const cx = .{
                     .state = sim.rt.state(),
                     .view = @as(?M.View, frame.view),
@@ -4598,7 +4671,7 @@ pub fn Simulation(comptime M: type) type {
                     .@"error" = frame.errorInfo(),
                     .answers = Answers{ .rt = sim.rt, .window = w.id },
                     .window = @as(?WindowCx, .{ .rt = sim.rt, .window = w.id }),
-                    .given = Given{ .rt = sim.rt, .window = w.id },
+                    .given = Given{ .rt = sim.rt, .window = w.id, .at = index },
                 };
                 const app_cx = .{
                     .state = sim.rt.state(),
@@ -4608,29 +4681,33 @@ pub fn Simulation(comptime M: type) type {
                 var matched: usize = 0;
                 for (viewOf(frame.view).accepts) |*info| {
                     const action: M.Action = @fromBackingInt(@intCast(info.def.action));
-                    // A window whose close waits takes the action that quits alone, as its
-                    // condition says, and withholds nothing.
-                    const kept_out = keptOut(shown, w.id, info) or (w.closing and action != M.quit_action);
+                    // A window whose close waits takes the action that quits alone, of its top
+                    // view, as its condition says, and withholds nothing.
+                    const closed_out = w.closing and (action != M.quit_action or !on_top);
+                    const kept_out = keptOut(shown, w.id, info) or closed_out;
                     const verdict = if (info.app)
                         M.conditions.appVerdict(info.place, app_cx)
                     else
                         M.conditions.verdict(.of(info), info.place, cx);
-                    const invalid = info.def.valid_form and !(w.form orelse continue).valid;
-                    if (!kept_out and verdict == .yes and !invalid and !contains(w.actions, action))
-                        try problems.add("{t} is not offered, and no call of its window keeps it out", .{action});
-                    if (nothingToCancel(shown, w.id, info) and contains(w.actions, action))
+                    const invalid = info.def.valid_form and !(open.form orelse continue).valid;
+                    if (!kept_out and verdict == .yes and !invalid and !contains(open.actions, action))
+                        try problems.add("{t} is not offered by {t}, and no call of its window keeps it out", .{
+                            action,
+                            frame.view,
+                        });
+                    if (nothingToCancel(shown, w.id, info) and contains(open.actions, action))
                         try problems.add("{t} is offered, and no call is there for it to cancel", .{action});
                     if (comptime !M.has_reasons) continue;
                     const want: ?M.Reason = switch (verdict) {
                         .yes => null,
                         .no => |why| if (kept_out or w.closing) null else why,
                     };
-                    const entry = for (w.withheld) |*held| {
+                    const entry = for (open.withheld) |*held| {
                         if (held.action == action) break held;
                     } else null;
                     if (entry) |e| {
                         matched += 1;
-                        if (contains(w.actions, action)) try problems.add("{t} is offered and withheld", .{action});
+                        if (contains(open.actions, action)) try problems.add("{t} is offered and withheld", .{action});
                         if (pointIndex(.{ .reason = .{ .view = frame.view, .reason = e.reason } }) == null)
                             try problems.add("{t} is withheld for {s} in {t}, where its condition can't give it", .{
                                 action,
@@ -4641,18 +4718,21 @@ pub fn Simulation(comptime M: type) type {
                     if (want) |r| {
                         const said = if (entry) |e| reasonName(e.reason) else "nothing";
                         if (entry == null or !typed.eql(entry.?.reason, r))
-                            try problems.add("{t} is withheld for {s}, but Shown.withheld says {s}", .{
+                            try problems.add("{t} is withheld for {s}, but the entry's withheld says {s}", .{
                                 action,
                                 reasonName(r),
                                 said,
                             });
                     } else if (entry) |e| try problems.add(
-                        "{t} is in Shown.withheld for {s}, but its condition gives no reason, or a call keeps it out",
+                        "{t} is in the entry's withheld for {s}, but its condition gives no reason, " ++
+                            "or a call keeps it out",
                         .{ action, reasonName(e.reason) },
                     );
                 }
-                if (matched != w.withheld.len)
-                    try problems.add("Shown.withheld holds an action twice, or one {t} doesn't accept", .{frame.view});
+                if (matched != open.withheld.len) {
+                    const twice = "the entry's withheld holds an action twice, or one {t} doesn't accept";
+                    try problems.add(twice, .{frame.view});
+                }
             }
 
             /// While a quit waits, the runtime takes nothing but the reports of its calls: no
@@ -4661,7 +4741,10 @@ pub fn Simulation(comptime M: type) type {
             /// those the quit left.
             fn quittingHolds(sim: *Simulator, shown: *const Shown, problems: *Problems) Err!void {
                 var offers = shown.app_actions.len != 0;
-                for (shown.windows) |*w| offers = offers or w.actions.len != 0 or w.withheld.len != 0;
+                for (shown.windows) |*w| {
+                    offers = offers or w.actions.len != 0;
+                    for (w.stack) |*open| offers = offers or open.actions.len != 0 or open.withheld.len != 0;
+                }
                 if (offers) try problems.add("actions are offered or withheld while a quit waits", .{});
                 if (!sim.rt.hasCalls()) try problems.add("a quit waits, and no call runs", .{});
                 for (shown.running) |r| if (r.cancellable)
@@ -4708,8 +4791,12 @@ pub fn Simulation(comptime M: type) type {
                         c.request.call.id,
                     });
                 for (shown.windows) |*w| {
-                    if (w.withheld.len != 0)
-                        try problems.add("actions are withheld in #{d} " ++ decides, .{w.id});
+                    for (w.stack, 0..) |*open, i| {
+                        if (open.withheld.len != 0)
+                            try problems.add("actions are withheld in #{d} " ++ decides, .{w.id});
+                        if (i + 1 != w.stack.len and open.actions.len != 0)
+                            try problems.add("{t}, under the top view, offers actions " ++ decides, .{open.view});
+                    }
                     const asks = quitAsksIn(shown, w);
                     for (w.actions) |action| {
                         const info = findAccepted(w.top().?.view, action);
@@ -5248,7 +5335,8 @@ pub fn Simulation(comptime M: type) type {
             pub fn writeMissed(c: *const Coverage, w: *std.Io.Writer) std.Io.Writer.Error!void {
                 for (c.missed) |p| {
                     try w.print("    {f},", .{p});
-                    if (c.endsCalls(p)) |stands| try w.print(
+                    // A machine without effects has no stale point.
+                    if (comptime has_effects) if (c.endsCalls(p)) |stands| try w.print(
                         " // {t} is the {s} step of every call that asked for it: `.ends_call = true` on the" ++
                             " effect says so, and an exploration has no stale point of it",
                         .{ p.stale, if (stands == .only_step) "only" else "last" },
@@ -5523,12 +5611,15 @@ pub fn Simulation(comptime M: type) type {
                     const top = rt.top(ref.id) orelse continue;
                     end.shows = true;
                     const here = try a.dupe(M.Action, rt.availableActions(ref.id));
-                    ex.saw(top.view, here);
+                    // Each in the view that takes it there.
+                    const views = try a.alloc(M.View, here.len);
+                    for (views, here) |*view, action| view.* = takerNow(rt, ref.id, action);
+                    ex.saw(views, here);
                     var values: [inputs.len]u32 = undefined;
                     valuesOf(rt, ref.id, top, &values);
                     ex.sawValues(&values);
-                    for (here) |action| {
-                        const i = pointIndex(.{ .action = .{ .view = top.view, .action = action } }) orelse continue;
+                    for (here, views) |action, view| {
+                        const i = pointIndex(.{ .action = .{ .view = view, .action = action } }) orelse continue;
                         try available.append(a, @intCast(i));
                     }
                 }
@@ -5542,11 +5633,12 @@ pub fn Simulation(comptime M: type) type {
                 return ex.kept[@backingInt(Why.reached)];
             }
 
-            /// A message ended with `view` the top one and `available` available there.
-            fn saw(ex: *Explorer, view: M.View, available: []const M.Action) void {
+            /// A message ended with `available` available in a window, each taken by the view of
+            /// `views` at its place.
+            fn saw(ex: *Explorer, views: []const M.View, available: []const M.Action) void {
                 if (ex.now == 0) return;
                 const here = ex.first[@backingInt(Why.available)];
-                for (available) |action| {
+                for (available, views) |action, view| {
                     const i = pointIndex(.{ .action = .{ .view = view, .action = action } }) orelse continue;
                     ex.seen[i] +|= 1;
                     if (here[i] == 0) here[i] = ex.now;
@@ -6646,8 +6738,8 @@ pub fn Simulation(comptime M: type) type {
                 const window = mine.edits orelse return;
                 if (!s.sim.exploring() or event != .shown) return;
                 const after = event.shown.window(window) orelse return;
-                const form = after.form orelse return;
                 const top = after.top() orelse return;
+                const form = top.form orelse return;
                 if (!form.valid) s.sim.invalid_edits[@backingInt(top.view)] +|= 1;
             }
 
@@ -6826,8 +6918,8 @@ pub fn Simulation(comptime M: type) type {
                 try w.print("{t} offers", .{top.view});
                 if (open.actions.len == 0) try w.writeAll(" nothing");
                 for (open.actions) |action| try w.print(" {t}", .{action});
-                if (open.withheld.len != 0) try w.writeAll(", withholds");
-                for (open.withheld) |x| try w.print(" {t} ({t})", .{ x.action, x.reason });
+                if (top.withheld.len != 0) try w.writeAll(", withholds");
+                for (top.withheld) |x| try w.print(" {t} ({t})", .{ x.action, x.reason });
             }
 
             /// The window `kind` names, or any for null, the newest first, that `has` holds of.
@@ -8314,10 +8406,46 @@ pub fn Simulation(comptime M: type) type {
             return null;
         }
 
-        /// The action `action` as the window `w` takes it: of its top view, or with no view the
-        /// one that closes or the app's; with no window, the app's.
+        /// The entry of the open window `w` whose view takes `action` sent to it: the top view
+        /// where it takes an action of the name, else the view nearest the top under it that
+        /// only transient views cover and that offers it; null where none does, and with no
+        /// view open.
+        fn takerIn(w: *const OpenWindow, action: M.Action) ?*const OpenView {
+            const top = w.top() orelse return null;
+            if (findAccepted(top.view, action) != null) return top;
+            var i = w.stack.len - 1;
+            while (i > 0) {
+                i -= 1;
+                const open = &w.stack[i];
+                if (open.covered != .transient) return null;
+                if (contains(open.actions, action)) return open;
+            }
+            return null;
+        }
+
+        /// The view of the open window `id` of `rt` that takes `action`, available there: its top
+        /// view where it takes an action of the name, else the view nearest the top under it that
+        /// only transient views cover and that offers it, as `takerIn` reads an event.
+        fn takerNow(rt: *Rt, id: u64, action: M.Action) M.View {
+            const depth = rt.depth(id);
+            const top = rt.frameAt(id, depth - 1).view;
+            if (findAccepted(top, action) != null) return top;
+            var i = depth - 1;
+            while (i > 0 and viewOf(rt.frameAt(id, i).view).kind.rank() != 0) {
+                i -= 1;
+                if (contains(rt.offeredAt(id, i), action)) return rt.frameAt(id, i).view;
+            }
+            return top;
+        }
+
+        /// The action `action` as the window `w` takes it: of the view that takes it there
+        /// (`takerIn`), else of its top view, or with no view the one that closes or the app's;
+        /// with no window, the app's.
         fn defOf(w: ?*const OpenWindow, action: M.Action) ?*const m.Action {
-            if (w) |open| if (open.top()) |top| return findAction(top.view, action);
+            if (w) |open| if (open.top()) |top| {
+                const taker = takerIn(open, action) orelse top;
+                return findAction(taker.view, action);
+            };
             if (appAction(action)) |def| return def;
             if (w != null) for (tables.global) |*g| if (g.action == @backingInt(action) and g.do == .close) return g;
             return null;
