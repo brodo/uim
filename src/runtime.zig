@@ -1778,10 +1778,11 @@ pub fn Runtime(comptime M: type) type {
             /// An error route of the machine's, by its place among them, for the error a call of
             /// `op` ended with, whose cause is valid while the probe is told.
             machine_error: struct { op: M.Operation, route: m.Index, @"error": OpError },
-            /// A call of the operation that stops, its window closing or the app quitting, ended
-            /// with the error, and follows no route: the error, whose cause is valid while the
-            /// probe is told.
-            stopped_error: struct { op: M.Operation, @"error": OpError },
+            /// A call of the operation that follows no route ended with the error: one that
+            /// stops, its window closing or the app quitting, one of the background, concurrent
+            /// or of a task, one that ends while the app decides to quit, and the call a quit
+            /// runs first. The error, whose cause is valid while the probe is told.
+            unrouted_error: struct { op: M.Operation, @"error": OpError },
             /// A call of the operation ended without an error.
             ended: M.Operation,
             /// A run of the source was turned on.
@@ -3775,15 +3776,23 @@ pub fn Runtime(comptime M: type) type {
             defer if (!keep) rt.freeBox(box);
             box.request.call.task = task;
             switch (rt.prepareCall(box.arena.allocator(), &box.request.call)) {
-                // The app core knows of the error it returned, and a task never navigates.
-                .fail => return .begun,
+                // The app core knows of the error it returned, and a task never navigates: it
+                // follows no route.
+                .fail => |raised| {
+                    rt.unrouted(op, .{ .fail = rt.checkError(op, raised) });
+                    return .begun;
+                },
                 .request => |request_of| {
                     rt.fillRequest(box, request_of);
                     rt.holdInBackground(box);
                     keep = true;
                     rt.changed();
                     // Ended at its first step, it is the app core's like any other outcome of a task.
-                    if (rt.firstStep(box) != .going) rt.drop(box);
+                    const went = rt.firstStep(box);
+                    if (went != .going) {
+                        rt.unrouted(op, went);
+                        rt.drop(box);
+                    }
                     return .begun;
                 },
             }
@@ -3835,6 +3844,8 @@ pub fn Runtime(comptime M: type) type {
         /// that run (`waitForCalls`).
         fn decided(rt: *Self, went: Went) Broken!Event {
             assert(rt.status == .deciding and went != .going);
+            // It follows no route, whether the quit goes on or is withdrawn.
+            if (comptime M.at_quit) |op| rt.unrouted(op, went) else unreachable;
             rt.quit_call = 0;
             if (went == .fail and went.fail.name == .Cancelled) return rt.withdraw();
             rt.status = .running;
@@ -4084,9 +4095,7 @@ pub fn Runtime(comptime M: type) type {
             rt.unlist(box);
             defer rt.freeBox(box);
             if (box.stopping) {
-                // It follows no route: the probe hears here the error it ended with.
-                const op = box.request.call.op;
-                if (went == .fail) rt.probed(.{ .stopped_error = .{ .op = op, .@"error" = went.fail } });
+                rt.unrouted(box.request.call.op, went);
                 return rt.stoppedEnded(box.window);
             }
             if (box.request.call.id == rt.quit_call) {
@@ -4101,8 +4110,17 @@ pub fn Runtime(comptime M: type) type {
             if (over(begun)) return begun.?;
             // While the app decides to quit, a call that ends follows no target: its window
             // shows its views again, as at `.stay`.
-            if (box.request.background() or rt.status == .deciding) return begun orelse rt.snapshot();
+            if (box.request.background() or rt.status == .deciding) {
+                rt.unrouted(box.request.call.op, went);
+                return begun orelse rt.snapshot();
+            }
             return rt.ended(box, went);
+        }
+
+        /// A call of `op` that follows no route ended as `went`: the probe hears here the error
+        /// it ended with, as no route tells it.
+        fn unrouted(rt: *Self, op: M.Operation, went: Went) void {
+            if (went == .fail) rt.probed(.{ .unrouted_error = .{ .op = op, .@"error" = went.fail } });
         }
 
         /// What became of a call that was handed a step.
@@ -4261,7 +4279,7 @@ pub fn Runtime(comptime M: type) type {
                         event = try rt.ended(box, went);
                         // The session is over: the calls that wait stay as they are.
                         if (over(event)) return event;
-                    }
+                    } else rt.unrouted(box.request.call.op, went);
                     continue :outer;
                 }
                 return event;

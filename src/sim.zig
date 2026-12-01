@@ -1361,7 +1361,7 @@ pub fn Simulation(comptime M: type) type {
                 .question => |x| .{ .question = x },
                 .answered => |x| .{ .answered = x },
                 .question_cancelled => |x| .{ .question_cancelled = x },
-                .made, .stepping, .released, .stopped_error => null,
+                .made, .stepping, .released, .unrouted_error => null,
             };
         }
 
@@ -2888,8 +2888,8 @@ pub fn Simulation(comptime M: type) type {
                     .op_error => |x| sim.endedWith(x.@"error"),
                     .kind_error => |x| sim.endedWith(x.@"error"),
                     .machine_error => |x| sim.endedWith(x.@"error"),
-                    // A call that stops follows no route: the probe tells its error apart.
-                    .stopped_error => |x| sim.endedWith(x.@"error"),
+                    // A call that follows no route: the probe tells its error apart.
+                    .unrouted_error => |x| sim.endedWith(x.@"error"),
                     else => {},
                 }
                 sim.told.note(way);

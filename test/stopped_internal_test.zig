@@ -104,8 +104,8 @@ const Heard = struct {
 
     fn took(ptr: *anyopaque, way: Rt.Way) void {
         const h: *Heard = @ptrCast(@alignCast(ptr));
-        if (way != .stopped_error) return;
-        const err = way.stopped_error.@"error";
+        if (way != .unrouted_error) return;
+        const err = way.unrouted_error.@"error";
         h.name = err.name;
         h.len = @min(err.cause.len, h.cause.len);
         @memcpy(h.cause[0..h.len], err.cause[0..h.len]);

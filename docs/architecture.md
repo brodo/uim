@@ -1358,8 +1358,10 @@ The invariants live in two places:
     that cancels the calls of an operation is available only where `running` holds a call of it
     to cancel. The machine never fails and no call ends in `Internal`: the runtime tells its
     probe the error each call ended with, by the error route it follows, or apart
-    (`stopped_error`) for a call that stops at the close of its window or a quit and follows no
-    route, and the simulator, the probe while it runs, reports an `Internal` once, with its
+    (`unrouted_error`) for a call that follows no route: one that stops at the close of its
+    window or a quit, a concurrent call or one of a task, whose first step or `prepare` may end
+    it as it begins, one that ends while the app decides to quit, and the call a quit runs
+    first; and the simulator, the probe while it runs, reports an `Internal` once, with its
     cause, at the check after the message the call ended in, the `finished` among them, whether
     the route shows the error or is quiet; what the event carries is not read for it.
     No call's request changes while the call runs: the runtime tells its probe of each call as

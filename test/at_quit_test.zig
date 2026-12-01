@@ -101,11 +101,12 @@ const Host = uim.Host(M);
 const Log = uim.MessageLog(M);
 
 /// The app core: each call asks for the one effect of its operation; after its write the save
-/// asks where `asks` says so, and `Op.Ask` always asks after its read. `steps` records how each
-/// call of `Op.Save` and `Op.Ask` ended, and whether it stopped. `Op.Discard`'s write discards the
-/// draft.
+/// asks where `asks` says so, in a window, or in none too where `asks_in_no_window` says so, which
+/// fails it with `Internal`; `Op.Ask` always asks after its read. `steps` records how each call of
+/// `Op.Save` and `Op.Ask` ended, and whether it stopped. `Op.Discard`'s write discards the draft.
 const Core = struct {
     asks: bool = false,
+    asks_in_no_window: bool = false,
     drafted: bool = true,
     steps: std.ArrayList(u8) = .empty,
 
@@ -137,7 +138,9 @@ const Core = struct {
             .@"Op.Save" => switch (l) {
                 .Write => |how| {
                     if (how == .failure) return .{ .fail = how.failure };
-                    if (!c.asks) {
+                    // A call of no window has no window to ask in: only the core that goes wrong
+                    // on purpose asks there.
+                    if (!c.asks or (call.window == null and !c.asks_in_no_window)) {
                         c.note(op, "saved", call.stopping);
                         return .done;
                     }
@@ -398,7 +401,7 @@ test "a question another call asks while the app decides opens once the quit is 
 }
 
 test "a question of the save of no window fails it with Internal, and the quit goes on" {
-    var core: Core = .{ .asks = true };
+    var core: Core = .{ .asks = true, .asks_in_no_window = true };
     defer core.deinit();
     const rt = Rt.create(gpa, .of(&core));
     defer rt.destroy();
