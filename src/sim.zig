@@ -1492,9 +1492,10 @@ pub fn Simulation(comptime M: type) type {
             /// call (`effect`) and then holds the next leaves the call parked where a report late
             /// for the step it left reaches the runtime, to be refused as stale.
             hold: Maybe(M.Effect, has_effects),
-            /// The world changes from outside, as its `disturb` changes it with a generator of
-            /// this seed.
-            change: u64,
+            /// The world changes from outside: as its `disturb` changes it with a generator of a
+            /// seed, or as the case of its `Change` the step names, which its `disturbAs` makes
+            /// (`Change`). One that leaves the world as it was can't be taken.
+            change: Change,
             /// Goes on until nothing comes by itself: no executor's outcome is to come, and every
             /// message of the session's was answered. A call that waits for the person waits on.
             settle,
@@ -1523,9 +1524,29 @@ pub fn Simulation(comptime M: type) type {
                         }
                     } else unreachable,
                     .hold => |effect| if (comptime has_effects) try w.print("hold {t}", .{effect}) else unreachable,
-                    .change => |seed| try w.print("change from outside, seed {d}", .{seed}),
+                    .change => |change| try w.print("change from outside, {f}", .{change}),
                     .settle => try w.writeAll("settle"),
                     .check => |x| try w.print("check that {s}", .{x.what}),
+                }
+            }
+        };
+
+        /// A change from outside, as a step of a script and an entry of a history name it: the
+        /// world's `disturb` with a generator of a seed, or a case of the world's `Change` by its
+        /// number, which the world's `disturbAs` makes (`Change.as`, `World.of`).
+        pub const Change = union(enum) {
+            seed: u64,
+            named: u16,
+
+            /// The case `change` of the world's `Change`.
+            pub fn as(change: anytype) Change {
+                return .{ .named = @backingInt(change) };
+            }
+
+            pub fn format(change: Change, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                switch (change) {
+                    .seed => |seed| try w.print("seed {d}", .{seed}),
+                    .named => |n| try w.print("case {d} of the world's Change", .{n}),
                 }
             }
         };
@@ -1727,8 +1748,32 @@ pub fn Simulation(comptime M: type) type {
             /// For each effect, the cases of its `Aim` a session may aim it at, a bit each by
             /// number: none where it declares no `Aim`.
             aims: *const [effect_count]u16 = &no_aims,
+            /// The cases of its `Change`, which a script names: none where it declares no
+            /// `Change`.
+            changes: usize = 0,
 
             const no_aims: [effect_count]u16 = @splat(0);
+
+            /// Whether the world names `change`: a seed for its `disturb`, or a case of its
+            /// `Change`.
+            pub fn names(world: *const World, change: Change) bool {
+                return switch (change) {
+                    .seed => true,
+                    .named => |n| n < world.changes,
+                };
+            }
+
+            /// Changes the world from outside, as `change` says: its `disturb` with a generator
+            /// of the seed, or its `disturbAs` with the case of its `Change`, which it names.
+            fn disturbBy(world: *const World, a: Allocator, change: Change) anyerror!Disturbed {
+                switch (change) {
+                    .seed => |seed| {
+                        var prng: std.Random.DefaultPrng = .init(seed);
+                        return world.vtable.disturb(a, world.ptr, prng.random());
+                    },
+                    .named => |n| return world.vtable.disturb_as(a, world.ptr, n),
+                }
+            }
 
             pub const VTable = struct {
                 execute: *const fn (Allocator, *anyopaque, *const Request, bool, *Aiming) anyerror!Outcome,
@@ -1741,6 +1786,7 @@ pub fn Simulation(comptime M: type) type {
                 ) anyerror!?Candidates,
                 begin: *const fn (*anyopaque, u64) anyerror!void,
                 disturb: *const fn (Allocator, *anyopaque, std.Random) anyerror!Disturbed,
+                disturb_as: *const fn (Allocator, *anyopaque, u16) anyerror!Disturbed,
                 fail: *const fn (Allocator, *anyopaque, *const Request, M.Error) anyerror!?OpError,
                 check: *const fn (*anyopaque, *const Simulator, *const Shown, *Problems) anyerror!void,
                 post: *const fn (Allocator, *anyopaque, Rt.Run, std.Random) anyerror!?Posted,
@@ -1797,6 +1843,13 @@ pub fn Simulation(comptime M: type) type {
             ///   change, with a notification or none, is a step, which a replay makes again, and
             ///   the invariants are checked after it. `random` is the step's own, not the
             ///   world's. Default: `.unchanged`.
+            /// - `Change`, an enum, and `disturbAs(arena, change: Change) !Disturbed`: the changes
+            ///   from outside the world names, which a script's step names by what they are
+            ///   (`Step.change`, `Change.as`), where a seed of `disturb` would only stand for one.
+            ///   `disturbAs` makes the change it is handed, from the world's state and nothing at
+            ///   random, and says as `disturb` does what it did: `.unchanged` where it can't be
+            ///   made now, which the step can't take. A replay hands it the same case. Default:
+            ///   none, and a script names no change but by a seed.
             /// - `check(sim, shown: *const Rt.Shown, problems) !void`: the project's invariants.
             ///   `shown` is the last event, with every open window, none at all among its states,
             ///   and a window with no view while its own blocking call runs; the `stack` of a
@@ -1853,6 +1906,8 @@ pub fn Simulation(comptime M: type) type {
                     if (!@hasDecl(T, "fail") and executor_data_errors.len != 0)
                         @compileError(@typeName(T) ++ " has no `fail` hook, which makes the data of " ++
                             @tagName(executor_data_errors[0]) ++ ", an error of error_data an executor fails with");
+                    if (@hasDecl(T, "Change") != @hasDecl(T, "disturbAs"))
+                        @compileError(@typeName(T) ++ " declares one of `Change` and `disturbAs` without the other");
                 }
                 const Wrap = struct {
                     fn self(p: *anyopaque) *T {
@@ -1896,6 +1951,11 @@ pub fn Simulation(comptime M: type) type {
                     }
                     fn disturb(a: Allocator, p: *anyopaque, random: std.Random) anyerror!Disturbed {
                         return if (@hasDecl(T, "disturb")) self(p).disturb(a, random) else .unchanged;
+                    }
+                    fn disturbAs(a: Allocator, p: *anyopaque, n: u16) anyerror!Disturbed {
+                        if (comptime !@hasDecl(T, "Change")) unreachable;
+                        const change = std.enums.fromInt(T.Change, n) orelse unreachable;
+                        return self(p).disturbAs(a, change);
                     }
                     fn fail(
                         a: Allocator,
@@ -1969,6 +2029,7 @@ pub fn Simulation(comptime M: type) type {
                         .candidates = candidates,
                         .begin = begin,
                         .disturb = disturb,
+                        .disturb_as = disturbAs,
                         .fail = fail,
                         .check = check,
                         .post = post,
@@ -1984,7 +2045,17 @@ pub fn Simulation(comptime M: type) type {
                     .takes_calls = @hasDecl(T, "calls"),
                     .ends_with_data = @hasDecl(T, "ended"),
                     .aims = if (@hasDecl(T, "Aim")) &AimsOf(T).table else &no_aims,
+                    .changes = if (@hasDecl(T, "Change")) comptime changesOf(T.Change) else 0,
                 };
+            }
+
+            /// How many cases of `Change` a script may name: each numbered from 0 up, as its
+            /// cases are numbered where it gives them no values.
+            fn changesOf(comptime Change_: type) usize {
+                const cases = @typeInfo(Change_).@"enum".field_names.len;
+                for (0..cases) |n| if (std.enums.fromInt(Change_, n) == null)
+                    @compileError(@typeName(Change_) ++ " does not number its cases from 0 up");
+                return cases;
             }
 
             /// The aims `T` declares for each effect, a bit each (`of`).
@@ -3002,7 +3073,7 @@ pub fn Simulation(comptime M: type) type {
                         if (comptime !has_tasks) return false;
                         return sim.pickTask(free_tasks[r.uintLessThan(usize, free_tasks.len)]);
                     },
-                    .change => return sim.change(r.int(u32)),
+                    .change => return sim.change(.{ .seed = r.int(u32) }),
                     .post => {
                         if (comptime !has_sources) return false;
                         const runs = sim.rt.runsOn(sim.scratch.allocator());
@@ -4054,17 +4125,19 @@ pub fn Simulation(comptime M: type) type {
                 sim.endedMarked(ev, &sim.told.once_more);
             }
 
-            /// The world changes from outside, as its `disturb` says: a step if it changed, which
-            /// notifies the core if `disturb` says with what. Nothing if it didn't change, or while
-            /// the session shows nothing yet (`waitsUnseen`).
-            fn change(sim: *Simulator, seed: u64) Err!bool {
+            /// The world changes from outside, as its `disturb` says with the seed, or its
+            /// `disturbAs` with the case of its `Change` (`World.disturbBy`): a step if it
+            /// changed, which notifies the core if the hook says with what. Nothing if it didn't
+            /// change, or while the session shows nothing yet (`waitsUnseen`).
+            fn change(sim: *Simulator, by: Change) Err!bool {
                 const a = sim.scratch.allocator();
                 if (waitsUnseen(sim.shownNow() orelse return false)) return false;
                 const s = sim.session.?;
-                var prng: std.Random.DefaultPrng = .init(seed);
-                const disturbed = sim.world.vtable.disturb(a, sim.world.ptr, prng.random()) catch |e|
-                    return sim.hookFailed("disturb", e);
-                if (disturbed != .unchanged) try s.record(.{ .change = seed });
+                const disturbed = sim.world.disturbBy(a, by) catch |e| return switch (by) {
+                    .seed => sim.hookFailed("disturb", e),
+                    .named => sim.hookFailed("disturbAs", e),
+                };
+                if (disturbed != .unchanged) try s.record(.{ .change = by });
                 switch (disturbed) {
                     .unchanged => return false,
                     .changed => {
@@ -6168,8 +6241,9 @@ pub fn Simulation(comptime M: type) type {
             /// The session cancelled the call `id`, and its executor gives the effect at
             /// `step` up: the world's `left` is asked with the seed.
             cancel: struct { id: u64, step: u32, seed: u64 },
-            /// The world's `disturb`, with the seed, changed the world.
-            change: u64,
+            /// The world's `disturb` with a seed, or its `disturbAs` with a case of its `Change`,
+            /// changed the world.
+            change: Change,
             /// The world's `post` was asked what the run `run` posts, with the seed.
             post: struct { run: u64, seed: u64 },
             /// The invariants were checked, on what the last shown event showed, with every
@@ -6198,7 +6272,7 @@ pub fn Simulation(comptime M: type) type {
                     } else unreachable,
                     .fail => |x| try w.print("  fail #{d} at step {d} with {t}", .{ x.id, x.step, x.@"error" }),
                     .cancel => |x| try w.print("  give up #{d} at step {d}", .{ x.id, x.step }),
-                    .change => |seed| try w.print("  change from outside, seed {d}", .{seed}),
+                    .change => |change| try w.print("  change from outside, {f}", .{change}),
                     .post => |p| try w.print("  ask what run #{d} posts, seed {d}", .{ p.run, p.seed }),
                     .check => |c| try w.writeAll(if (c.settled) "  check" else "  check, while a message waits"),
                 }
@@ -6886,7 +6960,12 @@ pub fn Simulation(comptime M: type) type {
                         .fill => |x| if (comptime has_forms) try s.scriptFill(x) else unreachable,
                         .effect => |x| if (comptime has_effects) try s.scriptEffect(x) else unreachable,
                         .hold => |effect| if (comptime has_effects) try s.scriptHold(effect) else unreachable,
-                        .change => |seed| if (try s.sim.change(seed)) null else "the world did not change",
+                        .change => |change| if (!s.sim.world.names(change))
+                            "the world names no such case of its Change"
+                        else if (try s.sim.change(change))
+                            null
+                        else
+                            "the world did not change",
                         .check => |x| try s.scriptCheck(x),
                     };
                     if (s.over) return;
@@ -8192,6 +8271,7 @@ pub fn Simulation(comptime M: type) type {
                     .takes_calls = t.inner.takes_calls,
                     .ends_with_data = t.inner.ends_with_data,
                     .aims = t.inner.aims,
+                    .changes = t.inner.changes,
                 };
             }
 
@@ -8391,10 +8471,11 @@ pub fn Simulation(comptime M: type) type {
                         try sim.askLeft(a, request, failure, x.seed);
                         sim.effectEnded(request.waitsFor().?, .{ .failure = failure });
                     },
-                    .change => |seed| {
-                        var prng: std.Random.DefaultPrng = .init(seed);
-                        const disturbed = world.vtable.disturb(a, world.ptr, prng.random()) catch |e|
-                            return sim.hookFailed("disturb", e);
+                    .change => |change| {
+                        const disturbed = world.disturbBy(a, change) catch |e| return switch (change) {
+                            .seed => sim.hookFailed("disturb", e),
+                            .named => sim.hookFailed("disturbAs", e),
+                        };
                         if (disturbed == .changed) sim.reach(.changed);
                     },
                     .post => |p| {

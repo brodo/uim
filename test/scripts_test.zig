@@ -203,6 +203,21 @@ const Vault = struct {
         return .changed;
     }
 
+    /// The changes from outside a script names: someone spins the dial back, and the clicks in
+    /// a row so far count for nothing.
+    pub const Change = enum { spun_back };
+
+    pub fn disturbAs(v: *Vault, _: Allocator, change: Change) !S.Disturbed {
+        switch (change) {
+            .spun_back => {
+                if (v.clicked == 0) return .unchanged;
+                v.clicked = 0;
+                v.changes += 1;
+                return .changed;
+            },
+        }
+    }
+
     pub fn check(v: *Vault, _: *const S.Simulator, _: *const Rt.Shown, problems: *uim.sim.Problems) !void {
         if (v.planted and v.broken) try problems.add("the vault broke", .{});
     }
@@ -229,7 +244,7 @@ const into: S.Script = .{
         .{ .send = .{ .action = .dial, .payload = .{ .Digit = .{ .digit = 1 } } } },
         .{ .effect = .{ .effect = .Turn, .end = .as(Vault.Aim.click) } },
         .settle,
-        .{ .change = 1 },
+        .{ .change = .{ .seed = 1 } },
         .{ .fill = .{ .form = .Note } },
         .{ .edit = .{ .fields = .{ .Note = .{ .text = "open sesame" } } } },
     },
@@ -374,6 +389,85 @@ test "a script checks what must hold at a step, and one that doesn't fails namin
             "Door is on top; shown: Door offers quit dial knock",
         problem,
     );
+}
+
+/// The door is on top: the vault stayed shut.
+fn atDoor(a: Allocator, _: *anyopaque, _: *Rt, shown: *const Rt.Shown) Allocator.Error!?[]const u8 {
+    const top = shown.windows[0].top().?.view;
+    if (top != .Door) return try std.fmt.allocPrint(a, "{t} is on top", .{top});
+    return null;
+}
+
+/// Three digits of the code dialled, each turn aimed at a click.
+const three_clicks = [_]S.Step{
+    .{ .send = .{ .action = .dial, .payload = .{ .Digit = .{ .digit = 3 } } } },
+    .{ .effect = .{ .effect = .Turn, .end = .as(Vault.Aim.click) } },
+    .{ .send = .{ .action = .dial, .payload = .{ .Digit = .{ .digit = 1 } } } },
+    .{ .effect = .{ .effect = .Turn, .end = .as(Vault.Aim.click) } },
+    .{ .send = .{ .action = .dial, .payload = .{ .Digit = .{ .digit = 4 } } } },
+    .{ .effect = .{ .effect = .Turn, .end = .as(Vault.Aim.click) } },
+    .settle,
+};
+
+/// The last digit of the code dialled, its turn aimed at a click, and the vault held shut.
+const last_click = [_]S.Step{
+    .{ .send = .{ .action = .dial, .payload = .{ .Digit = .{ .digit = 1 } } } },
+    .{ .effect = .{ .effect = .Turn, .end = .as(Vault.Aim.click) } },
+    .settle,
+    .{ .check = .{ .what = "the vault stayed shut", .problem = atDoor } },
+};
+
+test "a script names a change from outside by what it is, and a replay makes it again" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    const spun: S.Script = .{
+        .name = "three clicks, the dial spun back, and the last",
+        .seed = into.seed,
+        .steps = &three_clicks ++ &[_]S.Step{.{ .change = .as(Vault.Change.spun_back) }} ++ &last_click,
+    };
+    const course = try S.courseScript(gpa, &plain, &spun, 0, .{});
+    defer course.deinit();
+    if (course.problem) |p| return unexpected(p);
+    try expect(course.reached.has(.changed));
+    // The history holds the change by its case, and replays to the same end.
+    var named = false;
+    for (course.history) |entry| if (entry == .change) {
+        try expectEqual(S.Change.as(Vault.Change.spun_back), entry.change);
+        named = true;
+    };
+    try expect(named);
+    if (try S.replayHosted(gpa, &plain, course.history)) |v| {
+        defer v.deinit();
+        return unexpected(v.problem);
+    }
+    // Without the change, the last click opens the vault, and the script's check fails.
+    const unspun: S.Script = .{ .name = "four clicks", .seed = into.seed, .steps = &three_clicks ++ &last_click };
+    const opened = try S.courseScript(gpa, &plain, &unspun, 0, .{});
+    defer opened.deinit();
+    const problem = opened.problem orelse return error.TestExpectedViolation;
+    try expect(std.mem.indexOf(u8, problem, "check that the vault stayed shut: Vault is on top") != null);
+}
+
+test "a change a script names that the world can't make now, or doesn't name, is a step that can't be taken" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    const at_once: S.Script = .{ .name = "spins a dial never turned", .steps = &.{
+        .{ .send = .{ .action = .knock } },
+        .{ .change = .as(Vault.Change.spun_back) },
+    } };
+    const course = try S.courseScript(gpa, &plain, &at_once, 0, .{});
+    defer course.deinit();
+    try expectEqualStrings(
+        "the script \"spins a dial never turned\" can't take its step 2 of 2, change from outside, case 0 of " ++
+            "the world's Change: the world did not change; shown: Door offers quit dial knock",
+        course.problem orelse return error.TestExpectedViolation,
+    );
+    const unnamed: S.Script = .{ .name = "names no change", .steps = &.{
+        .{ .send = .{ .action = .knock } },
+        .{ .change = .{ .named = 1 } },
+    } };
+    const none = try S.courseScript(gpa, &plain, &unnamed, 0, .{});
+    defer none.deinit();
+    const why = none.problem orelse return error.TestExpectedViolation;
+    try expect(std.mem.indexOf(u8, why, "the world names no such case of its Change") != null);
 }
 
 test "a script fails an effect with an error, and its route shows the view of the error" {

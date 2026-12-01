@@ -179,10 +179,10 @@ The API of each part is described at the top of its file and on its declarations
   on a scheduler where the seed gives the course (`simulateScheduled`), and where a session turns
   to another seed at each place a list of turns names (`courseTurns`). A script names the steps
   of a session by what they are, an action sent, an edit, an effect ended as aimed or with an
-  error, a change from outside, a wait until the calls have ended and a check of what must hold
-  there, which the world answers and the invariants hold along; a step that can't be taken, or
-  a check that fails, fails the session, naming the step and what was shown (`Script`, `Check`,
-  `courseScript`). Each session leaves out
+  error, a change from outside, by a seed or by a case of the `Change` its world may name, a wait
+  until the calls have ended and a check of what must hold there, which the world answers and
+  the invariants hold along; a step that can't be taken, or a check that fails, fails the
+  session, naming the step and what was shown (`Script`, `Check`, `courseScript`). Each session leaves out
   kinds of message, holding effects in flight and actions of its own, as swarm testing does, and
   one in three keeps them all (`Swarm`). An exploration of such sessions (`exploreScheduled`)
   goes on from the places where a session reached something new, and from the end of each

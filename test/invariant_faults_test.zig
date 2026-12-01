@@ -204,7 +204,7 @@ const start: []const S.HistoryEntry = &.{
     .{ .check = .{ .settled = true } },
 };
 const check: S.HistoryEntry = .{ .check = .{ .settled = true } };
-const change: S.HistoryEntry = .{ .change = 0 };
+const change: S.HistoryEntry = .{ .change = .{ .seed = 0 } };
 
 /// Replays `history` with the fault planted, which ends at `problem`, and without it, which
 /// keeps every invariant.
@@ -312,7 +312,7 @@ test "a decision to quit: the app offers actions in the event a world wrote into
         .{ .check = .{ .settled = true } },
         .{ .message = .{ .input = quit } },
         .{ .check = .{ .settled = true } },
-        .{ .change = 0 },
+        .{ .change = .{ .seed = 0 } },
         .{ .check = .{ .settled = true } },
     };
     try caught(D, .writes_app_actions, history, "the app offers actions while the app decides to quit");

@@ -766,7 +766,9 @@ notebook, or a menu-bar action used while a context menu is open.
   `core_errors` (`Simulation(M).executor_data_errors`), and a world without it there does not
   compile, with an error that names one such error. For a machine that has none, no world needs
   it. An error without data needs nothing: the simulator fails with its name. The others are
-  optional: `disturb` (**Changes from outside**, default `.unchanged`), `post` (**Sources**,
+  optional: `disturb` (**Changes from outside**, default `.unchanged`), `Change` with
+  `disturbAs(arena, change)`, the changes from outside a script names by what they are, each made
+  from the world's state and nothing at random (**Scripts**, default none), `post` (**Sources**,
   default nothing), `ended`, `left` (**What a failure left**), `begin` (**A world that behaves at
   random**), `candidates` (**Payloads**, default a value made from the type), `calls` and
   `check`, the project's invariants, handed the last event with every window.
@@ -1084,7 +1086,9 @@ seed gives (**On a scheduler**, below):
   must give, or failed with an error an executor fails with (`effect`, `Finish`); an effect a
   call asked for held in flight, past the step and past the script, until the session chooses
   to end it as it does any effect of the shell's it holds (`hold`); a change from
-  outside, as the world's `disturb` makes it with the step's seed (`change`); and going on
+  outside (`change`, `Change`), as the world's `disturb` makes it with a seed, or a case of the
+  world's own `Change` by what it is, as its `disturbAs` makes it (`Change.as`), which can't be
+  taken where the world names no such case or the change leaves it as it was; and going on
   until nothing comes by itself, no executor's outcome to come and every message answered,
   while a call that asks the person waits on (`settle`); and what must hold there (`check`,
   `Check`): what the step says holds, in words, and a function of the script's own, handed the
@@ -1110,7 +1114,9 @@ seed gives (**On a scheduler**, below):
   session chooses as a session of its seed does, and its turns count their places from there.
   `courseScript(gpa, &maker, &script, budget, options)` runs one with `budget` messages after
   it, and `courseScriptTurns` with turns (`test/scripts_test.zig`). A script needs nothing more
-  of a world than a session does: a check is the script's, and no hook of the world's.
+  of a world than a session does: a check is the script's, and no hook of the world's; a change
+  named by its case needs the world's `Change` and `disturbAs`, which a world may leave out, as
+  it runs every script that names no change but by a seed.
 
 An **exploration** (`exploreScheduled(gpa, io, &maker, seeds, budget)`) runs sessions through a
 host on a scheduler, round after round, each going on from where an earlier session reached
