@@ -129,6 +129,14 @@ test "the parts of a machine fit" {
     comptime var main_requires = home(&.{});
     main_requires.requires = comptime .{ .holds = .ok, .otherwise = .back };
     try expectProblem(machineOf(&.{main_requires}, &.{}), "views.Home.requires: \"otherwise\" must be a view");
+    // The view a main view's `otherwise` names takes its place at the bottom of the stack.
+    main_requires.requires = comptime .{ .holds = .ok, .otherwise = .to(.Dlg) };
+    const dlg: View = .{ .name = .Dlg, .kind = .dialog, .actions = &.{close} };
+    try expectProblem(
+        machineOf(&.{ main_requires, dlg }, &.{}),
+        "views.Home.requires: \"otherwise\" of a main view must be a main view, which takes its place " ++
+            "under the views over it, but Dlg is a dialog",
+    );
     comptime var forms = machineOf(&.{home(&.{})}, &.{});
     forms.forms = comptime &.{.{ .name = .G, .type = Id }};
     try expectProblem(forms, "forms.G.id: a field of a form is ?T, so that an edit can leave it out");

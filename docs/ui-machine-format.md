@@ -394,9 +394,10 @@ work beside the views makes true:
   quits, nothing opens (section 10).
 - **Its condition** reads the live state, the window's state and the view on top, and no param,
   params, projection or error. Read with the view open, its view is on top.
-- **When it closes.** It `requires` its condition, with `.back`: on top while the condition no
-  longer holds, it closes by itself, so its actions change the model, through an operation,
-  open a view over it, stay, quit or close the window. No action of it goes `.back`, `.home` or
+- **When it closes.** It `requires` its condition, with `.back`: wherever it is while the
+  condition no longer holds, it closes by itself, and a view it opened over itself stays (section
+  3.3). So its actions change the model, through an operation, open a view over it, stay, quit or
+  close the window. No action of it goes `.back`, `.home` or
   `.replace`s, and no target opens it (section 9): it has no `requires` of its own.
 
 **A stack has a bound the machine declares**:
@@ -556,14 +557,27 @@ A view can name what it rests on. When that is gone, the machine leaves the view
 
 - `holds` is the name of a condition (section 6). It may read the live state, the view and its
   params.
-- `otherwise` is `.back`, `.home` or a view without required params. A main view names a view.
-- The runtime checks the top view before every `Shown` event: after an action, a result, a
-  `notify`. If `holds` is false it goes to `otherwise` and checks again, so a view whose
-  requirement doesn't hold is never on top; opening one leads straight to its `otherwise`.
-- Only the top view is checked. A view lower in the stack is checked when it is on top again.
-  Until then it stays under the views over it, and each `Shown` carries its view model, which the
-  app core builds from a model that may no longer hold what the view rests on (section 3.4). A
-  view that opens over it and rests on the same ground says so in a `requires` of its own.
+- `otherwise` is `.back`, `.home` or a view without required params. A main view names a main
+  view.
+- The runtime checks every open view of each window before every `Shown` event: after an action,
+  a result, a `notify`. It goes from the top down, and starts again from the top after each
+  change, so a view whose requirement doesn't hold is never open; opening one leads straight to
+  its `otherwise`. A view under a dialog, a popover or a menu is on screen, and each `Shown`
+  carries its view model (section 3.4), so the app core builds no view model of a view whose
+  ground is gone.
+- **A view is left where it is,** and the views over it stay, as its `otherwise` says:
+  - `.back` takes it out of the stack: the views over it are over the view under it;
+  - `.home` takes it out with every view between it and the main view;
+  - a view of its own kind takes its place: a main view that of the main view at the bottom,
+    under the views over it, and a dialog that of the dialog left;
+  - a main view another view names replaces the whole stack, as a main view opens;
+  - a view of another kind opens as its kind opens over the views under it, once it is out.
+
+  A question of a call (section 3) stays on top whatever is left under it: it rests on its call.
+- **From the top down,** so that a view over another that rests on the same ground, and says so
+  in a `requires` of its own, leaves by its own `otherwise` first: a menu of an item that goes
+  closes before the main view under it gives way.
+- The app core hears `onClose` of each view taken out and `onOpen` of each that takes a place.
 - Nothing moves while the machine waits for a blocking call; the check runs when it ends.
 - Nothing moves in a window that closes, nor while the app decides to quit or quits (section 10):
   the views stay as they are, though a call that ended meanwhile took what one rests on. Once a
@@ -573,7 +587,8 @@ A view can name what it rests on. When that is gone, the machine leaves the view
 
 Use it for views that an outside change can pull the ground from, such as a trash emptied on
 another device. A view the model opens (section 3) `requires` the condition it opens on, with
-`.back`; once the top view is checked, such a view may open, and is checked in turn.
+`.back`, wherever it is; once the open views are checked, such a view may open, and is checked
+in turn.
 
 ### 3.4 View models and lists
 
@@ -1782,7 +1797,8 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   (section 3.5), so no model would be built: `app_error_model: no operation's error stays the
   app's`.
 - A view's `requires.otherwise` isn't `.back`, `.home` or a view; it is `.back` or `.home` on a
-  main view.
+  main view, or a view other than a main view on a main view, which the view it names takes the
+  place of at the bottom of the stack.
 - `valid_form` is used on a view without a form or on a global action, or a field of a form is
   not `?T`.
 - An operation has `subject = true` and the machine names no `subject` type, or has
@@ -1968,7 +1984,10 @@ every way what the tables don't say:
   blocking or detached operation are not (section 5.2); while a blocking call holds it, none is,
   but while it asks (below).
 - **Conditions.** A condition holds or doesn't: every case of a route and its `otherwise` are
-  taken, and the `requires` of the top view fails.
+  taken, and the `requires` of each open view fails, which leaves it where it is (section 3.3).
+  A view left so is no deeper in the stack than it was, but a dialog the model opens that is
+  left from under a view it opened over itself may open again over that view: a stack the
+  listing names is one the machine allows that way.
 - **Operations.** An operation fails where it is reached, with each of its error routes and
   each route of the window's kind and of the machine's it leaves an error to (section 5), and so
   does a blocking or detached one reached while the slot is taken.

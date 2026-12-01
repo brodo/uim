@@ -5,8 +5,8 @@
 //! fetch and a detached call that asks with `Sure`.
 //!
 //! - After a message that makes its condition hold, the dialog opens over whatever is shown: a
-//!   menu closes, a dialog stays under it. It closes once its condition stops holding, and a view
-//!   it opens over itself is left first.
+//!   menu closes, a dialog stays under it. It closes once its condition stops holding, wherever
+//!   it is, and a view it opened over itself stays.
 //! - One at a time, in the machine's order; a condition that reads the view on top waits for
 //!   another view.
 //! - Under a blocking call and under a question it waits, and opens once they end; beside a
@@ -60,10 +60,11 @@ pub const machine: uim.Machine = .{
         } },
         .{ .name = .Menu, .kind = .menu, .actions = &.{.{ .name = .dismiss, .do = .back }} },
         .{ .name = .Detail, .kind = .dialog, .actions = &.{.{ .name = .done, .do = .back }} },
+        .{ .name = .Tip, .kind = .popover, .actions = &.{.{ .name = .dismiss, .do = .back }} },
         .{ .name = .Settings, .kind = .dialog, .actions = &.{.{ .name = .done, .do = .back }} },
         .{ .name = .Alert, .kind = .dialog, .opens = .{ .when = .due }, .actions = &.{
             .{ .name = .reload, .do = .to(.@"Op.Settle") },
-            .{ .name = .more, .do = .to(.Detail) },
+            .{ .name = .more, .do = .to(.Tip) },
         } },
         .{ .name = .Notice, .kind = .dialog, .opens = .{ .when = .reminded }, .actions = &.{
             .{ .name = .ok, .do = .to(.@"Op.Clear") },
@@ -200,17 +201,17 @@ test "it opens over a menu, which closes, and over a dialog, which stays under i
     try expectStack(rt, &.{ .Home, .Detail });
 }
 
-test "it closes once its condition stops holding, after a view it opened over itself" {
+test "it closes once its condition stops holding, wherever it is, and a view it opened over itself stays" {
     var core: Core = .{};
     const rt = started(&core);
     defer rt.destroy();
     _ = rt.notify(.{ .changed = .{} });
     _ = rt.send(.more, {}, null);
-    try expectStack(rt, &.{ .Home, .Alert, .Detail });
-    // Settled while it is under another view, it closes when it is on top again.
+    try expectStack(rt, &.{ .Home, .Alert, .Tip });
+    // Settled while it is under another view, it closes under it.
     core.due = false;
-    _ = rt.send(.done, {}, null);
-    try expectStack(rt, &.{.Home});
+    _ = rt.refresh();
+    try expectStack(rt, &.{ .Home, .Tip });
 }
 
 test "one at a time, in the machine's order" {
@@ -278,9 +279,9 @@ test "beside a detached call it opens; under the call's question it waits" {
 test "the stacks count it over every stack it opens over" {
     comptime var deep = machine;
     deep.max_depth = 3;
-    // Home, Detail, Alert, Detail: the alert over the dialog it opens.
+    // Home, Detail, Alert, Tip: the alert over a dialog, and the popover it opens over itself.
     try expectEqualStrings(
-        "a window of main can hold a stack of 4 views, and the machine's max_depth is 3: Home, Detail, Alert, Detail",
+        "a window of main can hold a stack of 4 views, and the machine's max_depth is 3: Home, Detail, Alert, Tip",
         uim.stacks.problem(uim.Compiled(deep)).?,
     );
     try expectEqual(null, uim.stacks.problem(M));

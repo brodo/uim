@@ -6,6 +6,7 @@
 //! - the offer's: an app core whose state changes with no message, as one that reads the world
 //!   where it should be told of it, offers what it showed withheld;
 //! - the model's dialogs: such a core holds the condition a dialog opens on, and it is not open;
+//! - the ground's: such a core takes what a view under a dialog rests on, and the view stays;
 //! - a quit's: a world that writes into the event it was handed, while a quit waits;
 //! - a decision to quit: the same, while the app decides;
 //! - the turns: a world that writes into the calls it was handed.
@@ -22,10 +23,11 @@ const gpa = std.testing.allocator;
 
 const main = uim.runtime.main_window;
 
-pub const State = struct { ok: bool = false, due: bool = false, leave: bool = true };
+pub const State = struct { ok: bool = false, due: bool = false, leave: bool = true, kept: bool = true };
 
 /// `go` needs `ok`; `Dialog` is left by `back` where `leave` holds; `Alert` opens where `due`
-/// does; `work` runs a call that asks for `Work`, which a quit waits for.
+/// does; `Home` rests on `kept`, and gives way to `Gone`; `work` runs a call that asks for
+/// `Work`, which a quit waits for.
 pub const machine: uim.Machine = .{
     .start = .to(.Home),
     .state = State,
@@ -33,6 +35,7 @@ pub const machine: uim.Machine = .{
         .{ .name = .ok, .reads = &.{.state(.ok)} },
         .{ .name = .due, .reads = &.{.state(.due)} },
         .{ .name = .leave, .reads = &.{.state(.leave)} },
+        .{ .name = .kept, .reads = &.{.state(.kept)} },
     },
     .holds = struct {
         pub fn ok(is: bool) bool {
@@ -44,14 +47,24 @@ pub const machine: uim.Machine = .{
         pub fn leave(is: bool) bool {
             return is;
         }
+        pub fn kept(is: bool) bool {
+            return is;
+        }
     },
     .global = &.{.{ .name = .quit, .do = .quit }},
     .views = &.{
-        .{ .name = .Home, .kind = .main, .global = true, .actions = &.{
-            .{ .name = .open, .do = .to(.Dialog) },
-            .{ .name = .go, .do = .to(.@"Op.Work"), .when = .ok },
-            .{ .name = .work, .do = .to(.@"Op.Work") },
-        } },
+        .{
+            .name = .Home,
+            .kind = .main,
+            .global = true,
+            .requires = .{ .holds = .kept, .otherwise = .to(.Gone) },
+            .actions = &.{
+                .{ .name = .open, .do = .to(.Dialog) },
+                .{ .name = .go, .do = .to(.@"Op.Work"), .when = .ok },
+                .{ .name = .work, .do = .to(.@"Op.Work") },
+            },
+        },
+        .{ .name = .Gone, .kind = .main, .global = true },
         .{ .name = .Dialog, .kind = .dialog, .actions = &.{.{ .name = .back, .do = .back, .when = .leave }} },
         .{ .name = .Alert, .kind = .dialog, .opens = .{ .when = .due }, .actions = &.{
             .{ .name = .settle, .do = .to(.@"Op.Settle") },
@@ -80,6 +93,8 @@ const Fault = enum {
     offers_unseen,
     /// The same of `due`.
     opens_unseen,
+    /// The same of `kept`.
+    ground_unseen,
     /// The world writes into the event it was handed: a change from outside bumps the revision
     /// of the window it showed.
     writes_revision,
@@ -99,11 +114,13 @@ fn CoreOf(comptime N: type) type {
         fault: Fault,
         ok: bool = false,
         due: bool = false,
+        lost: bool = false,
         /// The event the world's check was last handed, which a world that writes into it keeps.
         last: ?*const R.Shown = null,
 
         pub fn state(c: *const Self, _: Allocator, _: []const R.Running) N.State {
-            if (comptime N.State == State) return .{ .ok = c.ok, .due = c.due, .leave = c.fault != .stuck };
+            if (comptime N.State == State)
+                return .{ .ok = c.ok, .due = c.due, .leave = c.fault != .stuck, .kept = !c.lost };
             return .{};
         }
 
@@ -125,6 +142,7 @@ fn CoreOf(comptime N: type) type {
             switch (c.fault) {
                 .offers_unseen => c.ok = true,
                 .opens_unseen => c.due = true,
+                .ground_unseen => c.lost = true,
                 .writes_revision => {
                     const shown: *R.Shown = @constCast(c.last.?);
                     @constCast(&shown.windows[0]).revision +%= 1;
@@ -223,6 +241,11 @@ test "the offer's: an app core whose state changes with no message offers what i
 test "the model's dialogs: such a core holds the condition a dialog opens on, and it is not open" {
     const history = start ++ [_]S.HistoryEntry{ change, check };
     try caught(M, .opens_unseen, history, "Alert is not open, and the condition it opens on holds over Home");
+}
+
+test "the ground's: such a core takes what a view under a dialog rests on, and the view stays" {
+    const history = start ++ [_]S.HistoryEntry{ send(.open), check, change, check };
+    try caught(M, .ground_unseen, history, "Home is open, and its `requires` doesn't hold");
 }
 
 test "a quit's: the views of what a quit waits for change in the event a world wrote into" {

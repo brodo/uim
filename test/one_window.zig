@@ -81,6 +81,9 @@ pub fn OneWindow(comptime M: type) type {
         pub fn depth(s: Self) usize {
             return s.inner.depth(window);
         }
+        pub fn revisionOf(s: Self) ?u64 {
+            return s.inner.revisionOf(window);
+        }
         pub fn frameAt(s: Self, index: usize) R.Frame {
             return s.inner.frameAt(window, index);
         }

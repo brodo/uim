@@ -237,9 +237,17 @@ again when that call ends, so the read after a change is never lost to the read 
 The run hears nothing of what became of a start: what the core does with a fact from outside
 is the machine's.
 
+**A view rests on what its `requires` names.** After each message the runtime checks the
+`requires` of every open view of each window, from the top down, and leaves a view whose condition
+no longer holds where it is, as its `otherwise` says: taken out, or with a view in its place. The
+views over it stay, so a sheet the person types in never closes because what is under it
+changed, and a view over it that rests on the same ground says so in a `requires` of its own and
+leaves first. The check waits while the window waits for a blocking call, while a close waits,
+and while the app decides to quit or quits ([format](ui-machine-format.md), section 3.3).
+
 **A fact of the model may open a dialog.** A view that names `opens`, a condition and the kinds
-of windows, is a dialog no action leads to: after each message, where the runtime checks the top
-view's `requires`, the first such view whose condition holds in a window of its kinds opens over
+of windows, is a dialog no action leads to: after each message, where the runtime checks the
+open views' `requires`, the first such view whose condition holds in a window of its kinds opens over
 whatever the window shows, as a dialog opens, with the window's params, and it closes when the
 condition stops holding, as a `requires` with `.back` leaves a view. It waits while the window
 waits for a blocking call, while a question of a call is on top, while a close waits, while
@@ -493,8 +501,10 @@ window (`Runtime(M).One`).
     asked while its call is cancelled; error routes that fall
     back by where a call runs, a view an error opens holding the error, the app's error and the
     model the app core builds of it, and a task's call, which follows no route; the time an
-    interval posts; and a machine whose conditions and what its call keeps are made of the
-    compiled machine in files that import none (`holds_of`, `keeps_of`)
+    interval posts; a view under others whose ground goes, left where it is by each kind of
+    `otherwise`, under a question of a call that stays on top, and after a view over it that
+    rests on the same ground; and a machine whose conditions and what its call keeps are made
+    of the compiled machine in files that import none (`holds_of`, `keeps_of`)
   - Uses: A toy `App`; the test acts as the host. A machine that names no windows is driven
     through its one window, whose event the test reads (`test/one_window.zig`)
   - Zig: `test/runtime_test.zig`, `test/steps_test.zig`, `test/sources_test.zig`,
@@ -507,17 +517,14 @@ window (`Runtime(M).One`).
     `test/asks_cancelling_test.zig`, `test/fallbacks_test.zig`, `test/view_error_test.zig`,
     `test/app_error_test.zig`, `test/task_errors_test.zig`, `test/time_test.zig`,
     `test/late_types_test.zig`, `test/cancel_of_test.zig`, `test/model_opens_test.zig`,
-    `test/payload_names_test.zig`
+    `test/payload_names_test.zig`, `test/under_test.zig`
 - Spikes
   - What: A way to build a feature out of what the format has beside it, tried on a small
-    machine: a question carried in the progress of a call and opened by a view's `requires`,
-    beside `asks` (`test/asks_test.zig`, `test/model_opens_test.zig`); a dialog about a call that
-    cancels it with the driver's `cancel` and an action that goes back, beside `.cancelOf`
-    (`test/cancel_of_test.zig`); a dialog the model opens done with `requires` alone, beside
-    `opens` (`test/model_opens_test.zig`); and a refused message held to the last picture by a
-    recorder the test writes, beside the simulator's own check (`test/refusals_test.zig`)
-  - Zig: `test/question_spike_test.zig`, `test/cancel_by_action_spike_test.zig`,
-    `test/model_opens_spike_test.zig`, `test/refusals_spike_test.zig`
+    machine: a dialog about a call that cancels it with the driver's `cancel` and an action that
+    goes back, beside `.cancelOf` (`test/cancel_of_test.zig`); and a refused message held to the
+    last picture by a recorder the test writes, beside the simulator's own check
+    (`test/refusals_test.zig`)
+  - Zig: `test/cancel_by_action_spike_test.zig`, `test/refusals_spike_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -1342,7 +1349,9 @@ The invariants live in two places:
     Every view other than a main view can be left, but a dialog the model opens, which is open
     in a window where its condition holds and nothing keeps it out, one at a time and in a kind
     it opens in, and in no other: on top, its condition holds, and with none open, the
-    condition of none of its kinds holds over the view on top. No two writers of one subject hold its turn
+    condition of none of its kinds holds over the view on top. The `requires` of every open
+    view holds, read with its own params and error, but while a blocking call of its window
+    waits, a close waits or a quit is on its way. No two writers of one subject hold its turn
     at once, a writer waits only behind a writer of its subject, and a call that only reads its
     subject never waits. No two effects of one turn are in flight at once, a step waits for its
     turn only behind steps of the turn that asked before it, and every one is handed out once

@@ -556,6 +556,18 @@ fn Checker(comptime compiled: Types) type {
                         "\"otherwise\" must be a view{s}",
                         .{if (v.kind == .main) "" else ", .back or .home"},
                     );
+                    // The view a main view's `otherwise` names takes its place at the bottom,
+                    // under the views over it.
+                    if (v.kind == .main and leads_to_view) for (d.views) |named| {
+                        const name = @tagName(named.name);
+                        if (!std.mem.eql(u8, name, @tagName(r.otherwise.name.?)) or named.kind == .main) continue;
+                        return say(
+                            at ++ ".requires",
+                            "\"otherwise\" of a main view must be a main view, which takes its place " ++
+                                "under the views over it, but {s} is a {s}",
+                            .{ name, @tagName(named.kind) },
+                        );
+                    };
                 }
             }
             for (d.routes) |r| {

@@ -10,8 +10,6 @@
 //!   in the popover, where the last event that had the view on top does not.
 //! - An action of the view under a popover is refused today; the popover closed first, it is
 //!   taken. That is the sequence one message would make.
-//! - A `requires` of a view under a dialog reads from its own entry, and stops holding while the
-//!   dialog is on top; the runtime leaves the view only once it is on top again.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -278,20 +276,4 @@ test "an action of the view under a popover is refused; with the popover closed 
     const taken = rt.send(.save, {}, null);
     try expect(taken == .shown);
     try expectEqual(.Home, rt.top().?.view);
-}
-
-test "a requires of a view under a dialog stops holding, and is left only once the view is on top" {
-    var core: Core = .{};
-    const rt = started(&core);
-    defer rt.destroy();
-    _ = rt.send(.detail, .{ .id = 1 }, null);
-    try expect(M.conditions.requires(.Home, Below.at(rt, &core, 0)));
-    _ = rt.notify(.{ .removed = .{} });
-    // Read from its own entry, Home's ground is gone; it stays under the dialog.
-    try expect(!M.conditions.requires(.Home, Below.at(rt, &core, 0)));
-    try expectEqual(.Detail, rt.top().?.view);
-    try expectEqual(.Home, rt.frameAt(0).view);
-    _ = rt.send(.done, {}, null);
-    try expectEqual(.Empty, rt.top().?.view);
-    try expectEqual(1, rt.depth());
 }

@@ -4429,7 +4429,8 @@ pub fn Simulation(comptime M: type) type {
             /// (`offerHolds`); a blocking call of its own keeps out every action but the one that
             /// quits, the one that closes and the app's; a view other than a main view can be
             /// left, but a dialog the model opens, which is open where its condition holds
-            /// (`modelOpensHold`); the form is the top view's; and a close that waits takes no
+            /// (`modelOpensHold`); the `requires` of every open view holds (`groundHolds`); the
+            /// form is the top view's; and a close that waits takes no
             /// action but the one that quits, and has calls of its window to wait for but while a
             /// quit waits, which leaves the windows as they are.
             fn windowHolds(
@@ -4523,6 +4524,7 @@ pub fn Simulation(comptime M: type) type {
                         try problems.add("{t} is open under {t}: nothing opens over a question", .{ under.view, view });
                 };
                 try sim.modelOpensHold(shown, w, problems);
+                try sim.groundHolds(shown, w, problems);
                 if (sim.rt.quitPhase() == .none) try sim.offerHolds(shown, w, problems);
                 if (sim.rt.quitPhase() == .none and !w.closing) {
                     // A blocking call that asks lets the actions of the view it asks with through.
@@ -4839,6 +4841,25 @@ pub fn Simulation(comptime M: type) type {
                             view,
                             top.view,
                         });
+                }
+            }
+
+            /// The `requires` of every open view of the open window `w` holds, read with its own
+            /// params and error, wherever it is in the stack, where nothing keeps the check out: a
+            /// quit on its way, a close that waits and a blocking call of the window.
+            fn groundHolds(sim: *Simulator, shown: *const Shown, w: *const OpenWindow, problems: *Problems) Err!void {
+                if (sim.rt.quitPhase() != .none or w.closing or shown.blocking(w.id) != null) return;
+                for (0..sim.rt.depth(w.id)) |i| {
+                    const frame = sim.rt.frameAt(w.id, i);
+                    const cx = .{
+                        .state = sim.rt.state(),
+                        .params = frame.params,
+                        .@"error" = frame.errorInfo(),
+                        .answers = Answers{ .rt = sim.rt, .window = w.id },
+                        .window = @as(?WindowCx, .{ .rt = sim.rt, .window = w.id }),
+                    };
+                    if (!M.conditions.requires(frame.view, cx))
+                        try problems.add("{t} is open, and its `requires` doesn't hold", .{frame.view});
                 }
             }
 

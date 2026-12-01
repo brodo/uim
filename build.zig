@@ -33,15 +33,15 @@ pub fn build(b: *std.Build) void {
         "test/once_more_ends_test.zig",         "test/reopen_with_spike_test.zig",  "test/stacks_test.zig",
         "test/waiting_after_failure_test.zig",  "test/swarm_test.zig",              "test/scheduled_test.zig",
         "test/hosted_points_test.zig",          "test/hosted_exploration_test.zig", "test/secret_test.zig",
-        "test/question_spike_test.zig",         "test/asks_test.zig",               "test/asks_end_test.zig",
+        "test/under_test.zig",                  "test/asks_test.zig",               "test/asks_end_test.zig",
         "test/scripts_test.zig",                "test/type_names_spike_test.zig",   "test/at_quit_test.zig",
         "test/given_test.zig",                  "test/asks_cancelling_test.zig",    "test/fallbacks_test.zig",
         "test/view_error_test.zig",             "test/app_error_test.zig",          "test/many_reasons_test.zig",
         "test/task_errors_test.zig",            "test/app_given_sim_test.zig",      "test/late_types_test.zig",
         "test/request_contract_test.zig",       "test/sim_values_test.zig",         "test/refusals_spike_test.zig",
-        "test/cancel_by_action_spike_test.zig", "test/cancel_of_test.zig",          "test/model_opens_spike_test.zig",
-        "test/model_opens_test.zig",            "test/refusals_test.zig",           "test/abi_payload_test.zig",
-        "test/payload_names_test.zig",          "test/invariant_faults_test.zig",   "test/under_spike_test.zig",
+        "test/cancel_by_action_spike_test.zig", "test/cancel_of_test.zig",          "test/model_opens_test.zig",
+        "test/refusals_test.zig",               "test/abi_payload_test.zig",        "test/payload_names_test.zig",
+        "test/invariant_faults_test.zig",       "test/under_spike_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{

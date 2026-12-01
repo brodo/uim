@@ -4831,42 +4831,122 @@ pub fn Runtime(comptime M: type) type {
         /// Closes the top view of `w`. Its params stay until the next message
         /// begins: the context of the action that closed it may point into them.
         fn pop(rt: *Self, w: *Window) void {
-            assert(w.stack.len != 0 and w.stack.len <= M.max_depth);
+            assert(w.stack.len != 0);
+            rt.takeOut(w, w.stack.len - 1);
+        }
+
+        /// Closes the view at `index` of the stack of `w`: the views over it are over the view
+        /// under it. Its params stay until the next message begins, as `pop` keeps them.
+        fn takeOut(rt: *Self, w: *Window, index: usize) void {
+            assert(index < w.stack.len and w.stack.len <= M.max_depth);
+            const fb = w.stack.held[index];
+            const held = &w.stack.held;
+            std.mem.copyForwards(*FrameBox, held[index .. w.stack.len - 1], held[index + 1 .. w.stack.len]);
             w.stack.len -= 1;
-            const fb = w.stack.held[w.stack.len];
             must(rt.closed.append(rt.gpa, fb));
             w.revision += 1;
             rt.app.vtable.onClose(rt.app.ptr, w.ref(), fb.frame);
             rt.changed();
         }
 
-        /// A view with `requires` is only shown while it holds; otherwise the
-        /// machine goes where it says. Only the top view of `w` is checked,
-        /// and not while it waits for a blocking call or a close waits.
+        /// Opens `view` with `params` at `index` of the stack of `w`, in the place of the view
+        /// `takeOut` took from there: the views over that place stay over it.
+        fn putIn(rt: *Self, w: *Window, index: usize, view: M.View, params: M.ViewParams) void {
+            // It takes the place of one view, and stands where a view of its kind stood.
+            assert(index <= w.stack.len and w.stack.len < M.max_depth);
+            assert((index == 0) == (viewDef(view).kind == .main));
+            const fb = must(rt.gpa.create(FrameBox));
+            fb.arena = .init(rt.gpa);
+            fb.frame = .{ .view = view, .params = typed.clone(fb.arena.allocator(), params) };
+            const held = &w.stack.held;
+            std.mem.copyBackwards(*FrameBox, held[index + 1 .. w.stack.len + 1], held[index..w.stack.len]);
+            held[index] = fb;
+            w.stack.len += 1;
+            w.revision += 1;
+            rt.app.vtable.onOpen(rt.app.ptr, w.ref(), fb.frame);
+            rt.changed();
+        }
+
+        /// A view with `requires` is shown only while it holds; otherwise the machine leaves it
+        /// where it is, as its `otherwise` says (`leave`). Every view of `w` is checked, from the
+        /// top down, and again from the top after each change, but not while `w` waits for a
+        /// blocking call or a close waits.
         fn leaveViewsThatLostTheirGround(rt: *Self, w: *Window) Broken!void {
-            const a = rt.scratch.allocator();
             // A view a `requires` leads to holds no error routed before it.
             const routed = rt.routed;
             defer rt.routed = routed;
             rt.routed = null;
             for (0..max_steps) |_| {
-                const frame = w.top() orelse return;
-                const otherwise = viewDef(frame.view).requires orelse return;
                 if (w.slot.waiting() != null or w.closing) return;
-                if (M.conditions.requires(frame.view, rt.viewCx(w, frame, rt.liveState()))) return;
-                if (otherwise != .view and w.stack.len == 1) return rt.broken(print(
-                    a,
-                    "the `requires` of {t} does not hold and no view is below it",
-                    .{frame.view},
-                ));
-                switch (otherwise) {
-                    .back => rt.pop(w),
-                    .home => while (w.stack.len > 1) rt.pop(w),
-                    .view => |v| try rt.show(w, toEnum(M.View, v), windowContext(w)),
-                    else => unreachable, // the checks allow only back, home or a view
-                }
+                try rt.leave(w, rt.groundLost(w) orelse return);
             }
-            return rt.broken(print(a, "more than {d} views in a row whose `requires` does not hold", .{max_steps}));
+            return rt.broken(print(
+                rt.scratch.allocator(),
+                "more than {d} views in a row whose `requires` does not hold",
+                .{max_steps},
+            ));
+        }
+
+        /// The place in the stack of `w` of the view nearest the top whose `requires` does not
+        /// hold, if any.
+        fn groundLost(rt: *Self, w: *Window) ?usize {
+            var index = w.stack.len;
+            while (index > 0) {
+                index -= 1;
+                const frame = w.stack.held[index].frame;
+                if (viewDef(frame.view).requires == null) continue;
+                if (!M.conditions.requires(frame.view, rt.viewCx(w, frame, rt.liveState()))) return index;
+            }
+            return null;
+        }
+
+        /// Leaves the view at `index` of `w`, whose `requires` does not hold, as its `otherwise`
+        /// says, the views over it staying: `.back` takes it out; `.home` takes it out with every
+        /// view between it and the main view; a view it names of its own kind takes its place; a
+        /// main view takes the place of the main view where a main view names it, and of the
+        /// whole stack where another view does; a view of another kind opens as its kind opens
+        /// over the views under it once it is out. A view a call asks with on top stays there.
+        fn leave(rt: *Self, w: *Window, index: usize) Broken!void {
+            const left = w.stack.held[index].frame.view;
+            const otherwise = viewDef(left).requires.?;
+            // The checks allow `.back` and `.home` only of a view other than a main view.
+            if (otherwise != .view and index == 0) return rt.broken(print(
+                rt.scratch.allocator(),
+                "the `requires` of {t} does not hold and no view is below it",
+                .{left},
+            ));
+            switch (otherwise) {
+                .back => rt.takeOut(w, index),
+                .home => {
+                    var at = index;
+                    while (at > 0) : (at -= 1) rt.takeOut(w, at);
+                },
+                .view => |v| {
+                    const view = toEnum(M.View, v);
+                    const kind = viewDef(view).kind;
+                    if (kind == viewDef(left).kind) {
+                        // The checks allow a view without required params alone.
+                        const params = typed.pickCase(M.ViewParams, view, windowContext(w)) orelse return rt.broken(
+                            print(rt.scratch.allocator(), "{t} is opened without a param it requires", .{view}),
+                        );
+                        rt.takeOut(w, index);
+                        return rt.putIn(w, index, view, params);
+                    }
+                    // What opens over the views under it opens under a question on top.
+                    const question: ?*FrameBox = if (index + 1 < w.stack.len and asksWith(w.top().?.view)) q: {
+                        w.stack.len -= 1;
+                        break :q w.stack.held[w.stack.len];
+                    } else null;
+                    defer if (question) |q| {
+                        assert(w.stack.len < M.max_depth);
+                        w.stack.held[w.stack.len] = q;
+                        w.stack.len += 1;
+                    };
+                    if (kind != .main) rt.takeOut(w, index);
+                    try rt.show(w, view, windowContext(w));
+                },
+                else => unreachable, // the checks allow only back, home or a view
+            }
         }
 
         /// The first dialog the model opens (`opens`) of the kind of `w` whose condition holds

@@ -20,7 +20,8 @@
 //!   start a blocking or detached operation. While a blocking call holds it,
 //!   none is, but while it asks (below).
 //! - A condition holds or doesn't: every case of a route and its `otherwise`
-//!   are taken, and the `requires` of the top view fails.
+//!   are taken, and the `requires` of each open view fails, which leaves the
+//!   view where it is, the views over it staying.
 //! - An operation fails where it is reached, `prepare` refusing it, with each
 //!   of its error routes and each route of the window's kind and of the
 //!   machine's it leaves an error to, and so does a blocking or
@@ -255,6 +256,15 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
             return e.stackOf(at - 1);
         }
 
+        /// Is the stack `views`, by its views' indices, the bottom one first, among the stacks a
+        /// window of `kind` can hold?
+        pub fn holds(e: *const Self, kind: usize, views: []const u16) bool {
+            for (0..e.count) |i| {
+                if (e.rows[i][0] == kind and std.mem.eql(u16, e.stackOf(i), views)) return true;
+            }
+            return false;
+        }
+
         /// The views of the state `i`.
         fn stackOf(e: *const Self, i: usize) []const u16 {
             const row = &e.rows[i];
@@ -439,7 +449,8 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
                     }
                     e.go(at, info.def.do, e.thenOf(info.def.then), none);
                 };
-                if (top.requires) |otherwise| e.go(at, otherwise, none, none);
+                // The `requires` of each open view fails, and the view is left where it is.
+                for (0..at.len) |j| if (t.views[e.stack[j]].requires != null) e.leave(at, j);
                 // At the end of a message, a dialog the model opens opens over the stack where no
                 // view of its kind is open, and no question is on top.
                 if (resumes == 0 and !asking and !e.modelOpened(at)) for (t.opened) |o| {
@@ -599,7 +610,7 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
         /// that is one view too deep.
         fn show(e: *Self, at: At, v: u16) void {
             var open: [max_depth + 1]u16 = undefined;
-            const n = e.opened(at, v, &open);
+            const n = e.opened(e.stack[0..at.len], v, &open);
             if (n > max_depth) return e.tooDeep(at.kind, open[0..n]);
             e.arrive(at, open[0..n], null);
         }
@@ -609,15 +620,75 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
         /// the transient views it closed, and nothing deeper.
         fn fits(e: *Self, at: At, v: u16) void {
             var open: [max_depth + 1]u16 = undefined;
-            const n = e.opened(at, v, &open);
+            const n = e.opened(e.stack[0..at.len], v, &open);
             if (n > max_depth) e.tooDeep(at.kind, open[0..n]);
         }
 
-        /// The stack at `at` with `v` opened over it as its kind opens, in `open`: its length.
-        fn opened(e: *const Self, at: At, v: u16, open: *[max_depth + 1]u16) usize {
+        /// The view at `j` of the stack at `at`, whose `requires` fails, is left where it is,
+        /// as the runtime leaves it: `.back` takes it out, `.home` with the views between it and
+        /// the main view; a view its `otherwise` names of its kind takes its place, a main view
+        /// that of the main view or of the whole stack, and one of another kind opens over the
+        /// views under it once it is out. A question on top stays there. No stack it makes is
+        /// deeper than the one it comes from.
+        fn leave(e: *Self, at: At, j: usize) void {
             const t = e.t;
-            var n = at.len;
-            @memcpy(open[0..n], e.stack[0..n]);
+            const stack = e.stack[0..at.len];
+            const left = &t.views[stack[j]];
+            var open: [max_depth + 1]u16 = undefined;
+            var n: usize = 0;
+            // The views under the question on top, where one is over the view left.
+            const top = stack[at.len - 1];
+            const question = j + 1 < at.len and e.asked(top);
+            const under = stack[0 .. at.len - @intFromBool(question)];
+            switch (left.requires.?) {
+                .back => if (j != 0) {
+                    @memcpy(open[0..j], under[0..j]);
+                    @memcpy(open[j .. under.len - 1], under[j + 1 ..]);
+                    n = under.len - 1;
+                } else return,
+                .home => if (j != 0) {
+                    open[0] = under[0];
+                    @memcpy(open[1 .. under.len - j], under[j + 1 ..]);
+                    n = under.len - j;
+                } else return,
+                .view => |v| if (t.views[v].kind == left.kind) {
+                    @memcpy(open[0..under.len], under);
+                    open[j] = v;
+                    n = under.len;
+                } else {
+                    var rest: [max_depth]u16 = undefined;
+                    var r: usize = 0;
+                    // A main view opens over nothing; another opens over the views under it once
+                    // the view left is out.
+                    if (t.views[v].kind != .main) {
+                        @memcpy(rest[0..j], under[0..j]);
+                        @memcpy(rest[j .. under.len - 1], under[j + 1 ..]);
+                        r = under.len - 1;
+                    }
+                    n = e.opened(rest[0..r], v, &open);
+                },
+                // The checks allow only back, home or a view.
+                else => return,
+            }
+            if (question) {
+                open[n] = top;
+                n += 1;
+            }
+            if (n > max_depth) return e.tooDeep(at.kind, open[0..n]);
+            e.arrive(at, open[0..n], null);
+        }
+
+        /// Does an operation ask with the view `v`?
+        fn asked(e: *const Self, v: u16) bool {
+            for (e.t.operations) |op| for (op.asks) |a| if (a == v) return true;
+            return false;
+        }
+
+        /// `base` with `v` opened over it as its kind opens, in `open`: its length.
+        fn opened(e: *const Self, base: []const u16, v: u16, open: *[max_depth + 1]u16) usize {
+            const t = e.t;
+            var n = base.len;
+            @memcpy(open[0..n], base);
             const kind = t.views[v].kind;
             switch (kind) {
                 .main => n = 0,
