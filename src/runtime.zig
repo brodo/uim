@@ -2075,14 +2075,20 @@ pub fn Runtime(comptime M: type) type {
                 return if (p.request.call.mode == .blocking) &p.request else null;
             }
 
+            /// Does the window or the app wait for the blocking call of the slot: one that
+            /// asks nothing? While it asks, it waits for the person (`Shown.blocking`).
+            fn blocks(s: *const Slot) bool {
+                return s.waiting() != null and s.pending.?.asking == null;
+            }
+
             /// Does the call that holds the slot keep the action out? Only the
             /// action that quits and the one that closes get through a blocking
             /// one; beside a detached one, or a blocking one that asks, an
             /// action that could start a blocking or detached operation, or
             /// reopen the window, doesn't.
             fn busy(s: *const Slot, info: ?*const m.Accepted) bool {
-                const p = s.pending orelse return false;
-                if (s.waiting() != null and p.asking == null)
+                if (s.pending == null) return false;
+                if (s.blocks())
                     return info == null or (info.?.def.do != .quit and info.?.def.do != .close);
                 return info != null and info.?.exclusive;
             }
@@ -4966,14 +4972,15 @@ pub fn Runtime(comptime M: type) type {
         /// A view with `requires` is shown only while it holds; otherwise the machine leaves it
         /// where it is, as its `otherwise` says (`leave`). Every view of `w` is checked, from the
         /// top down, and again from the top after each change, but not while `w` waits for a
-        /// blocking call or a close waits.
+        /// blocking call or a close waits. While a blocking call asks, `w` waits for the person,
+        /// and its views are checked under the question.
         fn leaveViewsThatLostTheirGround(rt: *Self, w: *Window) Broken!void {
             // A view a `requires` leads to holds no error routed before it.
             const routed = rt.routed;
             defer rt.routed = routed;
             rt.routed = null;
             for (0..max_steps) |_| {
-                if (w.slot.waiting() != null or w.closing) return;
+                if (w.slot.blocks() or w.closing) return;
                 try rt.leave(w, rt.groundLost(w) orelse return);
             }
             return rt.broken(print(

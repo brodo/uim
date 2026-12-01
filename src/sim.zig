@@ -4933,7 +4933,8 @@ pub fn Simulation(comptime M: type) type {
 
             /// The `requires` of every open view of the open window `w` holds, read with its own
             /// params and error, wherever it is in the stack, where nothing keeps the check out: a
-            /// quit on its way, a close that waits and a blocking call of the window.
+            /// quit on its way, a close that waits and a blocking call of the window that asks
+            /// nothing (`Shown.blocking`).
             fn groundHolds(sim: *Simulator, shown: *const Shown, w: *const OpenWindow, problems: *Problems) Err!void {
                 if (sim.rt.quitPhase() != .none or w.closing or shown.blocking(w.id) != null) return;
                 for (0..sim.rt.depth(w.id)) |i| {

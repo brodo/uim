@@ -595,7 +595,9 @@ A view can name what it rests on. When that is gone, the machine leaves the view
   in a `requires` of its own, leaves by its own `otherwise` first: a menu of an item that goes
   closes before the main view under it gives way.
 - The app core hears `onClose` of each view taken out and `onOpen` of each that takes a place.
-- Nothing moves while the machine waits for a blocking call; the check runs when it ends.
+- Nothing moves while the machine waits for a blocking call; the check runs when it ends, or
+  when it asks: the window then waits for the person, and the views under the question are
+  checked.
 - Nothing moves in a window that closes, nor while the app decides to quit or quits (section 10):
   the views stay as they are, though a call that ended meanwhile took what one rests on. Once a
   quit is withdrawn, the check runs again, and such a view is left then.

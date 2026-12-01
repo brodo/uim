@@ -243,7 +243,9 @@ no longer holds where it is, as its `otherwise` says: taken out, or with a view 
 views over it stay, so a sheet the person types in never closes because what is under it
 changed, and a view over it that rests on the same ground says so in a `requires` of its own and
 leaves first. The check waits while the window waits for a blocking call, while a close waits,
-and while the app decides to quit or quits ([format](ui-machine-format.md), section 3.3).
+and while the app decides to quit or quits ([format](ui-machine-format.md), section 3.3). A
+blocking call that asks the person holds the window for the person, not for itself: the views
+under its question are checked.
 
 **A fact of the model may open a dialog.** A view that names `opens`, a condition and the kinds
 of windows, is a dialog no action leads to: after each message, where the runtime checks the
@@ -1358,7 +1360,7 @@ The invariants live in two places:
     it opens in, and in no other: on top, its condition holds, and with none open, the
     condition of none of its kinds holds over the view on top. The `requires` of every open
     view holds, read with its own params and error, but while a blocking call of its window
-    waits, a close waits or a quit is on its way. No two writers of one subject hold its turn
+    that asks nothing waits, a close waits or a quit is on its way. No two writers of one subject hold its turn
     at once, a writer waits only behind a writer of its subject, and a call that only reads its
     subject never waits. No two effects of one turn are in flight at once, a step waits for its
     turn only behind steps of the turn that asked before it, and every one is handed out once

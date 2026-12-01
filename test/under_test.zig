@@ -5,7 +5,8 @@
 //! staying (ui-machine-format.md, section 3.3). `Home` rests on the item and gives way to
 //! `Empty`; `Detail` goes back when its part goes, `Second` home when its own goes; `Swap` gives
 //! way to `Replacement`, a dialog, and `Lost` to `Empty`, a main view; `Menu` rests on the item
-//! as `Home` does, and goes back. `Op.Work`, detached, asks with `Ask` once its effect ends.
+//! as `Home` does, and goes back. `Op.Work`, detached, asks with `Ask` once its effect ends, as
+//! `Op.Submit` does, a blocking call `Confirm` runs, which goes back once it ends.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -68,9 +69,15 @@ pub const machine: uim.Machine = .{
                 .{ .name = .lost, .do = .to(.Lost) },
                 .{ .name = .menu, .do = .to(.Menu) },
                 .{ .name = .work, .do = .to(.@"Op.Work") },
+                .{ .name = .confirm, .do = .to(.Confirm) },
             },
         },
         .{ .name = .Empty, .kind = .main },
+        .{
+            .name = .Confirm,
+            .kind = .dialog,
+            .actions = &.{ .{ .name = .submit, .do = .to(.@"Op.Submit") }, .{ .name = .done, .do = .back } },
+        },
         .{
             .name = .Detail,
             .kind = .dialog,
@@ -120,16 +127,30 @@ pub const machine: uim.Machine = .{
             .actions = &.{ .{ .name = .yes, .do = .answer }, .{ .name = .no, .do = .cancel } },
         },
     },
-    .operations = &.{.{
-        .name = .@"Op.Work",
-        .mode = .detached,
-        .then = .stay,
-        .cancellable = true,
-        .effects = &.{.Work},
-        .asks = &.{.Ask},
-    }},
+    .operations = &.{
+        .{
+            .name = .@"Op.Work",
+            .mode = .detached,
+            .then = .stay,
+            .cancellable = true,
+            .effects = &.{.Work},
+            .asks = &.{.Ask},
+        },
+        .{
+            .name = .@"Op.Submit",
+            .mode = .blocking,
+            .then = .back,
+            .cancellable = true,
+            .effects = &.{.Work},
+            .asks = &.{.Ask},
+        },
+    },
     .effects = &.{.{ .name = .Work, .result = Done }},
-    .errors = &.{ .{ .name = .Cancelled, .do = .stay, .quiet = true }, .{ .name = .any, .do = .stay } },
+    .errors = &.{
+        .{ .name = .Cancelled, .do = .stay, .quiet = true },
+        .{ .name = .Failed, .do = .stay },
+        .{ .name = .any, .do = .stay },
+    },
 };
 
 pub const M = uim.Compiled(machine);
@@ -168,7 +189,10 @@ const Core = struct {
         const l = last orelse return .{ .Work = {} };
         return switch (l) {
             .asked => .done,
-            .Work => .{ .ask = .{ .Ask = .{ .text = "Go on?" } } },
+            .Work => |ended| switch (ended) {
+                .result => .{ .ask = .{ .Ask = .{ .text = "Go on?" } } },
+                .failure => |e| .{ .fail = e },
+            },
         };
     }
 
@@ -297,6 +321,40 @@ test "a question of a call stays on top where a dialog under it gives way to a m
     try expectStack(rt, &.{ .Home, .Lost, .Ask });
     _ = gone(rt, .lost);
     try expectStack(rt, &.{ .Empty, .Ask });
+}
+
+test "a view under a blocking call stays while it waits, and is left once the call asks" {
+    var core: Core = .{};
+    const rt = try started(&core);
+    defer rt.destroy();
+    _ = rt.send(.confirm, {}, null);
+    _ = rt.send(.submit, {}, null);
+    const submit = rt.takeStarted()[0];
+    // While the window waits for the call, nothing moves.
+    _ = gone(rt, .item);
+    try expectStack(rt, &.{ .Home, .Confirm });
+    // The call asks: the window waits for the person, and the view whose ground went is left
+    // under the dialog and the question.
+    _ = rt.resolve(submit.call.id, submit.step, .{ .result = .{ .Work = .{} } });
+    try expectStack(rt, &.{ .Empty, .Confirm, .Ask });
+    // The answer ends the call, which goes back from the dialog to the main view in its place.
+    _ = rt.send(.yes, {}, null);
+    try expectStack(rt, &.{.Empty});
+}
+
+test "a view under a blocking call is left once the call ends" {
+    var core: Core = .{};
+    const rt = try started(&core);
+    defer rt.destroy();
+    _ = rt.send(.confirm, {}, null);
+    _ = rt.send(.submit, {}, null);
+    const submit = rt.takeStarted()[0];
+    _ = gone(rt, .item);
+    try expectStack(rt, &.{ .Home, .Confirm });
+    // The call fails, and its error leaves the dialog where it is, over the main view in the
+    // place of the one whose ground went.
+    _ = rt.resolve(submit.call.id, submit.step, .{ .failure = .{ .name = .Failed, .cause = "failed" } });
+    try expectStack(rt, &.{ .Empty, .Confirm });
 }
 
 test "a view over another that rests on the same ground leaves first, by its own requires" {
