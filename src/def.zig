@@ -30,6 +30,9 @@ pub const Mode = tables.Mode;
 pub const WhileRunning = tables.WhileRunning;
 pub const Runs = tables.Runs;
 
+/// The most views a window's stack holds where the machine names no `max_depth`.
+pub const default_max_depth: usize = 8;
+
 pub const Machine = struct {
     /// Where the machine starts. With `windows`, it runs in no window and
     /// goes on to a target that opens windows; without, it is where the
@@ -45,7 +48,7 @@ pub const Machine = struct {
     /// The most views the stack of one window holds, its main view counted.
     /// `uim.stacks` lists the stacks a window can hold and refuses a machine
     /// where one is deeper; the runtime keeps a stack in an array of it.
-    max_depth: usize = 8,
+    max_depth: usize = default_max_depth,
     /// The app's actions, offered whatever window is in front and with
     /// none: sent with no window, or to a window where no action of its
     /// own has the name, they act in no window, with a context of what each

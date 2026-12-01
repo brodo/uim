@@ -1422,7 +1422,8 @@ on, so a replay refuses a log of another machine and says where it takes another
   appends each line to a file has a log of every message but one the core crashed in (§6.5).
 - **The text.** Lines of JSON, each ended by a newline. The first names the machine by its
   digest, `M.digest`, a hash made when the machine is compiled of its names, its types and its
-  tables (`src/digest.zig`), and holds the project's settings. Each line after it is a message,
+  tables, and of its `max_depth` where it names one other than the default (`src/digest.zig`),
+  and holds the project's settings. Each line after it is a message,
   in the encoding `std.json.Stringify` gives the machine's Zig types (a case of a union is an
   object of one field named for it, a name of the machine a string, an absent value `null`),
   with its check: a hash of each part of what it led to, the event, the effects and the runs

@@ -315,6 +315,19 @@ test "a machine's digest is made when it is compiled, and differs with its names
     try expect(g.digest != digests[0]);
 }
 
+fn stacking(comptime depth: ?usize) type {
+    const view: uim.def.View = .{ .name = .Home, .kind = .main, .view_model = struct {} };
+    if (depth) |d| return uim.Compiled(.{ .start = .to(.Home), .state = struct {}, .views = &.{view}, .max_depth = d });
+    return uim.Compiled(.{ .start = .to(.Home), .state = struct {}, .views = &.{view} });
+}
+
+test "a machine's digest differs with the depth of its stacks, where it names one other than the default" {
+    const plain = comptime stacking(null).digest;
+    try expectEqual(plain, comptime stacking(uim.def.default_max_depth).digest);
+    try expect(plain != comptime stacking(3).digest);
+    try expect(comptime stacking(3).digest != stacking(4).digest);
+}
+
 /// A machine of windows whose app has actions of its own, one with a `when` and one without, for
 /// `appWhenOf`.
 const AppActions = struct {

@@ -79,11 +79,12 @@ const chain = machineOf(&.{
     dialog(.C, &.{close}),
 });
 
-test "a machine declares max_depth, 8 where it names none, and neither the tables nor the digest hold it" {
+test "a machine declares max_depth, 8 where it names none, which the digest holds where it names another" {
     const M = uim.Compiled(looped);
     try expectEqual(8, M.max_depth);
     try expectEqual(3, within(looped, 3).max_depth);
-    try expectEqual(M.digest, within(looped, 3).digest);
+    try expectEqual(M.digest, within(looped, 8).digest);
+    try std.testing.expect(M.digest != within(looped, 3).digest);
     // A stack holds its main view.
     comptime var none = looped;
     none.max_depth = 0;
