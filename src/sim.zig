@@ -5528,6 +5528,12 @@ pub fn Simulation(comptime M: type) type {
             /// The maker's scripts, and the one the round that runs takes first, by its place.
             scripts: []const Script = &.{},
             round_script: ?u32 = null,
+            /// The number of the round that runs, and the prefix it goes on from, by its place in
+            /// `entries`, null for none.
+            round: usize = 0,
+            following: ?usize = null,
+            /// The courses of this round's places, in the corpus, once an entry of it needs them.
+            round_courses: ?[]const u64 = null,
 
             /// Why a prefix is kept: its last message reached a point, or,
             /// for an action point no round reached, left the action
@@ -5548,7 +5554,13 @@ pub fn Simulation(comptime M: type) type {
             const End = struct {
                 shows: bool = false,
                 available: []const u32 = &.{},
+                /// The course the session came there by (`Session.course`).
+                course: u64 = 0,
             };
+
+            /// Where a round parted from the course of the session of its prefix: the prefix, and
+            /// the first place it came to by another course (`cameTo`).
+            const Parted = struct { prefix: *const Entry, at: usize };
 
             /// A prefix: the turns of a session and the place it names, the action points
             /// available there, whether it ended where no window shows a view and the app
@@ -5581,6 +5593,11 @@ pub fn Simulation(comptime M: type) type {
                 /// kept for, as rare as the rarest of the points its session reached, `reach`.
                 pinned: bool = false,
                 reach: []const u32 = &.{},
+                /// The course its session came to each place by, up to its own (`End.course`): a
+                /// round that goes on from it comes to each by the same.
+                courses: []const u64 = &.{},
+                /// The number of the round that kept it.
+                round: usize = 0,
             };
 
             const Effects = std.bit_set.Static(effect_count);
@@ -5691,17 +5708,26 @@ pub fn Simulation(comptime M: type) type {
                 ex.requested = @splat(0);
                 @memset(ex.anywhere, 0);
                 ex.ends.clearRetainingCapacity();
+                ex.round_courses = null;
                 _ = ex.round_arena.reset(.retain_capacity);
             }
 
             /// A session through a host comes to choose its next message (`Session.arrive`), at
             /// the place `now` names, with the runtime `rt` as it stands: what a round that goes
             /// on from there chooses among, the actions available in each window and the values
-            /// of the inputs of the conditions, is kept for that place.
-            fn cameTo(ex: *Explorer, rt: *Rt) Allocator.Error!void {
-                if (ex.now == 0) return;
+            /// of the inputs of the conditions, is kept for that place, with the course the session
+            /// came there by. Where the round goes on from a prefix and came to a place of it by
+            /// another course than the session that kept the prefix, where they parted.
+            fn cameTo(ex: *Explorer, rt: *Rt, course: u64) Allocator.Error!?Parted {
+                if (ex.now == 0) return null;
+                const place = ex.now - 1;
+                if (ex.following) |f| {
+                    const prefix = &ex.entries.items[f];
+                    if (place < prefix.courses.len and prefix.courses[place] != course)
+                        return .{ .prefix = prefix, .at = place };
+                }
                 const a = ex.round_arena.allocator();
-                var end: End = .{ .shows = rt.availableActions(null).len != 0 };
+                var end: End = .{ .shows = rt.availableActions(null).len != 0, .course = course };
                 var available: std.ArrayList(u32) = .empty;
                 for (rt.windows(a)) |ref| {
                     const top = rt.top(ref.id) orelse continue;
@@ -5721,7 +5747,17 @@ pub fn Simulation(comptime M: type) type {
                 }
                 end.available = available.items;
                 while (ex.ends.items.len < ex.now) try ex.ends.append(ex.gpa, .{});
-                ex.ends.items[ex.now - 1] = end;
+                ex.ends.items[place] = end;
+                return null;
+            }
+
+            /// The courses of this round's places, copied into the corpus once.
+            fn roundCourses(ex: *Explorer) Allocator.Error![]const u64 {
+                if (ex.round_courses) |made| return made;
+                const out = try ex.corpus.allocator().alloc(u64, ex.ends.items.len);
+                for (out, ex.ends.items) |*c, end| c.* = end.course;
+                ex.round_courses = out;
+                return out;
             }
 
             /// The prefix of each point a round reached.
@@ -5995,6 +6031,9 @@ pub fn Simulation(comptime M: type) type {
                 while (n < turns.len and turns[n].at < k - 1) n += 1;
                 entry.turns = try a.dupe(Turn, turns[0..n]);
                 entry.at = k - 1;
+                const courses = try ex.roundCourses();
+                entry.courses = courses[0..@min(courses.len, k)];
+                entry.round = ex.round;
                 entry.script = ex.round_script;
                 entry.replays = entry.at + ex.scriptMessages(ex.round_script);
                 try ex.entries.append(ex.gpa, entry);
@@ -6466,6 +6505,8 @@ pub fn Simulation(comptime M: type) type {
             /// The places the session came to: it came to choose its next message with each
             /// number of messages chosen below this one.
             arrived: usize = 0,
+            /// In an exploration, a hash of the history so far (`course`).
+            trace: u64 = 0,
             /// It keeps its history, which it returns as it ends: where it runs on a scheduler or
             /// ends at a violation, unless an exploration runs it and keeps no history.
             keeps_history: bool = true,
@@ -6533,6 +6574,20 @@ pub fn Simulation(comptime M: type) type {
             fn record(s: *Session, entry: HistoryEntry) Allocator.Error!void {
                 const a = s.arena.allocator();
                 try s.history.append(a, typed.clone(a, entry));
+                // In an exploration, the course so far, which a round compares with its prefix's.
+                if (s.sim.explorer != null) {
+                    var h: std.hash.Wyhash = .init(s.trace);
+                    typed.hash(&h, entry);
+                    s.trace = h.final();
+                }
+            }
+
+            /// The course of the session so far, in an exploration: a hash of its history and of
+            /// the order of the scheduler's tasks. Two sessions that come to a place with the same
+            /// one came there by the same course.
+            fn course(s: *const Session) u64 {
+                const order = if (s.scheduled) |on| on.course else 0;
+                return std.hash.Wyhash.hash(s.trace, std.mem.asBytes(&order));
             }
 
             /// Adds `what` to the log of what the session did.
@@ -7182,14 +7237,38 @@ pub fn Simulation(comptime M: type) type {
             /// generator, its features and the scheduler's generator become the turn's seed's;
             /// elsewhere it draws its next set of features where it chose as many messages with
             /// the last as `Swarm.messages` says.
-            fn arrive(s: *Session) Allocator.Error!void {
+            fn arrive(s: *Session) Err!void {
                 if (s.arrived > s.sent) return;
                 // The session comes to each place once, in order, and takes each turn at its
                 // place, before its budget is sent.
                 std.debug.assert(s.arrived == s.sent);
                 std.debug.assert(s.turned == s.turns.len or s.turns[s.turned].at >= s.sent or s.sent >= s.budget);
                 const sim = s.sim;
-                if (sim.explorer) |ex| try ex.cameTo(sim.rt);
+                if (sim.explorer) |ex| {
+                    // A round comes to each place of its prefix by the course of the session
+                    // that kept the prefix, or the app core or the world draws from elsewhere.
+                    if (try ex.cameTo(sim.rt, s.course())) |parted| {
+                        const a = sim.scratch.allocator();
+                        const after = if (parted.at == 0)
+                            "before its first message"
+                        else
+                            try a.print("after the same course up to the place of {d}", .{parted.at - 1});
+                        return sim.violate(
+                            "round {d} goes on from the place of {d} messages chosen of a session of round " ++
+                                "{d}{s}, and comes to the place of {d} messages chosen by another course than " ++
+                                "that session did, {s}: an app core or a world that draws from elsewhere than " ++
+                                "its seed, or answers the same messages otherwise",
+                            .{
+                                ex.round,
+                                parted.prefix.at,
+                                parted.prefix.round,
+                                if (parted.prefix.script != null) ", after its script" else "",
+                                parted.at,
+                                after,
+                            },
+                        );
+                    }
+                }
                 s.arrived = s.sent + 1;
                 s.counted();
                 if (s.turned == s.turns.len or s.turns[s.turned].at != s.sent or s.sent >= s.budget) {
@@ -7968,6 +8047,8 @@ pub fn Simulation(comptime M: type) type {
                 const from_nothing = budget.starts != 0 and (after - 1) % budget.starts == 0;
                 const chosen = if (script != null or after == 1 or from_nothing) null else try ex.choosePrefix(r);
                 ex.begin();
+                ex.round = rounds;
+                ex.following = chosen;
                 turns.clearRetainingCapacity();
                 if (script) |i| {
                     try turns.append(gpa, .{ .at = 0, .seed = scripts[i].seed });

@@ -150,6 +150,9 @@ const Core = struct {
     /// message, not only once nothing is in flight: wrong while a put the world made waits for
     /// its result to be handled.
     planted: bool,
+    /// The world changes from outside by `drifted`, which every world of the process shares,
+    /// and not by the generator it is handed: it draws from elsewhere than its seed.
+    drifts: bool = false,
     light: Light = .green,
     seen: i64 = 0,
     made: i64 = 0,
@@ -232,7 +235,11 @@ const Core = struct {
         return .{ .n = c.made };
     }
 
-    pub fn disturb(_: *Core, _: Allocator, random: std.Random) !S.Disturbed {
+    pub fn disturb(c: *Core, _: Allocator, random: std.Random) !S.Disturbed {
+        if (c.drifts) {
+            drifted += 1;
+            return if (drifted % 3 == 0) .{ .notified = .{ .changed = .{} } } else .unchanged;
+        }
         return switch (random.uintLessThan(u8, 3)) {
             0 => .{ .notified = .{ .changed = .{} } },
             1 => .changed,
@@ -247,10 +254,11 @@ const Core = struct {
 
     const Make = struct {
         planted: bool = false,
+        drifts: bool = false,
 
         pub fn make(mk: *const Make, a: Allocator) !*Core {
             const c = try a.create(Core);
-            c.* = .{ .gpa = a, .runtime = undefined, .world = .of(c), .planted = mk.planted };
+            c.* = .{ .gpa = a, .runtime = undefined, .world = .of(c), .planted = mk.planted, .drifts = mk.drifts };
             c.runtime = Rt.create(a, .of(c));
             return c;
         }
@@ -267,6 +275,9 @@ const Core = struct {
         }
     };
 };
+
+/// How often a world that drifts changed from outside, in every world of the process.
+var drifted: u64 = 0;
 
 const fault = "the core has seen ";
 
@@ -534,6 +545,22 @@ test "seeds on threads of their own reach what each reaches alone" {
         try expectEqual(alone.coverage.rounds, e.rounds);
         try expectEqual(alone.coverage.reached.len, e.reached);
     }
+}
+
+test "a round that comes to a place of its prefix by another course is a violation that names the prefix" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    // The world changes from outside by a count every world shares: a round that goes on from a
+    // prefix replays its messages, and the world answers them otherwise than it did.
+    const drifting: Core.Make = .{ .drifts = true };
+    const explored = try S.exploreScheduled(gpa, io, &drifting, &.{1}, budget);
+    defer explored.deinit();
+    const found = explored.violation orelse return error.TestExpectedViolation;
+    say("drifting: {s}\n", .{found.problem});
+    try expect(std.mem.indexOf(u8, found.problem, "by another course than that session did") != null);
+    const round = found.round orelse return error.TestExpectedRound;
+    // It went on from a prefix: its turns are the prefix's and one of its own.
+    try expect(round.turns.len >= 2);
+    try expect(std.mem.indexOf(u8, found.problem, "goes on from the place of") != null);
 }
 
 test "a point the maker names as one no round can reach is a violation where a session reaches it" {

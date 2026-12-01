@@ -1244,9 +1244,15 @@ not compile, and a test asks first and is skipped:
   round's number, the turns of its session and its budget of messages and options, and the
   script it took first where it took one (`InRound.script`): `courseTurns` with them, or
   `courseScriptTurns` with the maker's script, takes the same course to it, and its history
-  replays to it (`replayHosted`). A round does not check that it comes to its prefix's place as the session of
-  the prefix did: an app core or a world that takes another course for the same turns explores
-  what it explores, and a test that runs a seed twice finds it.
+  replays to it (`replayHosted`).
+- **A prefix's course.** A round that goes on from a prefix comes to each of the prefix's places
+  by the course the session that kept it came there by: at each place an exploration's session
+  comes to, it hashes its history so far and the order of the scheduler's tasks, and a prefix
+  keeps the hash of each of its places. A round that comes to one with another hash is the
+  violation that names the round of the prefix, its place and the first place where the two
+  part: an app core or a world that draws from elsewhere than its seed, or answers the same
+  messages otherwise the second time (`test/hosted_exploration_test.zig`). The hash costs a
+  pass over each entry of the history as it is recorded, in an exploration alone.
 - **Replayed through its log.** A session through a host records each message its runtime
   receives as a message log holds it (§5.2), the lines of messages without the first line, in
   memory, and tells the recorder the core had as well. Once
