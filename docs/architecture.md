@@ -987,8 +987,9 @@ seed gives (**On a scheduler**, below):
   no call held, and at its `finished` the world's `check` runs once more, on the last shown
   event, beside a call that ended in `Internal` or whose request changed in the last message;
   nothing leaks; and on real threads under `-Dsanitize-thread`, no data race. On real threads
-  it does not promise the same course twice. It never has two executors at work at once and
-  shrinks nothing. A point the maker names as one no round can
+  it does not promise the same course twice. It never has two executors at work at once; its
+  violation is made shorter by replays of its history (**Made shorter**, below). A point the
+  maker names as one no round can
   reach (`never`) is a violation where it is reached, in a session and in its replay.
 - **Its points.** A session counts the points it reaches (`PointSet`; `Course.reached`, and
   `simulateHostedCounting`, which adds them to a set), of every kind an exploration counts,
@@ -1243,11 +1244,32 @@ not compile, and a test asks first and is skipped:
   exploration takes a point named as settled: wherever it chooses by what was reached, the point
   counts as reached, so an action that leads to a way named is not first for it. A session that
   reaches one is a violation.
-- **A violation** is not made shorter. `HostedViolation.round` names the exploration's seed, the
+- **A violation** names its round: `HostedViolation.round` names the exploration's seed, the
   round's number, the turns of its session and its budget of messages and options, and the
   script it took first where it took one (`InRound.script`): `courseTurns` with them, or
   `courseScriptTurns` with the maker's script, takes the same course to it, and its history
-  replays to it (`replayHosted`).
+  replays to it (`replayHosted`). It is made shorter on request (**Made shorter**, below).
+- **Made shorter.** `shrinkHosted(gpa, &maker, &violation, .{})` makes the history of a
+  violation of a session through a host, of real threads, a scheduler or a round, shorter by
+  replays while the same invariant fails, one whose problem has the same words whatever numbers
+  it names (`sameInvariant`). It replays the whole history `measure` times first, 8 by default,
+  and returns null where none came to the invariant again; where only some did, as one that
+  needs an order of threads, it tries each shorter history as often as brings it to the
+  invariant 19 times in 20 where it can, at most 16 times. A round's violation first leaves out
+  the turns after the first, one at a time from the last, where the session of the rest
+  (`courseTurns`) comes to the invariant with a history no longer. Then it leaves out messages,
+  each with the hooks of the world that follow it, in runs that halve from half the messages
+  down to one, the start never, and keeps a history without a run where its replay still comes
+  to the invariant, up to where it does. A replay of a history with entries left out sends an
+  action and an edit at the revision their window shows then, as the session would on the view
+  before it, but one sent stale on purpose, and reads no check of a message; a message that
+  names a call by its id stays as it is, so a run that leaves out a call before it is kept. Once
+  no run can go, it replays the result once more, writing the check of what each message leads
+  to and the revision it went at, so it replays with its checks held, and is written as a kept
+  history (`writeKept`). `Shrunk` holds it with how often the whole came to the invariant, how
+  often each shorter one was tried and how many replays it took, at most `most`, 4000. A session
+  of 34 messages that puts three times comes to 7: its start and the three puts with their
+  results (`test/history_test.zig`).
 - **A prefix's course.** A round that goes on from a prefix comes to each of the prefix's places
   by the course the session that kept it came there by: at each place an exploration's session
   comes to, it hashes its history so far and the order of the scheduler's tasks, and a prefix

@@ -137,6 +137,9 @@ const skewed: Core.Make = .{ .most = 3, .skews = true };
 
 const fault = "the core has seen ";
 
+/// Prints the numbers the comments of the tests give.
+const show = false;
+
 /// A session of `seed` on real threads that keeps its history in `keep`.
 fn keeping(maker: *const Core.Make, seed: u64, budget: usize, keep: S.Keep) !?S.HostedViolation {
     var reached: S.PointSet = .{};
@@ -237,6 +240,90 @@ test "a replay that takes another course than its history holds says at which en
     defer otherwise.deinit();
     try expect(std.mem.indexOf(u8, otherwise.problem, "replayed, the message of entry 2 led otherwise") != null);
     try expect(std.mem.indexOf(u8, otherwise.problem, "in its event") != null);
+}
+
+test "a long session's violation is made shorter by replays, to the messages that make it, and stays one of a file" {
+    // The longest of the sessions of 32 seeds on real threads that end at the fault.
+    var longest: ?S.HostedViolation = null;
+    defer if (longest) |v| v.deinit();
+    for (1..33) |seed| {
+        const found = try S.simulateHosted(gpa, io, &planted, seed, 400) orelse continue;
+        if (longest == null or S.messagesOf(found.history) > S.messagesOf(longest.?.history)) {
+            if (longest) |v| v.deinit();
+            longest = found;
+        } else found.deinit();
+    }
+    const long = longest orelse return error.TestExpectedViolation;
+    const before = S.messagesOf(long.history);
+    const shrunk = try S.shrinkHosted(gpa, &planted, &long, .{}) orelse return error.TestExpectedShorter;
+    defer shrunk.deinit();
+    const after = shrunk.messages();
+    if (show) std.debug.print("shrunk: {d} messages to {d}, {d} entries, in {d} replays; came again {d} of {d}\n", .{
+        before, after, shrunk.violation.history.len, shrunk.replays, shrunk.came_again, shrunk.measured,
+    });
+    if (show) std.debug.print("{f}\n", .{shrunk.violation});
+    try expect(std.mem.startsWith(u8, shrunk.violation.problem, fault));
+    // A replay on one thread comes to it every time.
+    try expectEqual(shrunk.measured, shrunk.came_again);
+    // The start, three puts and their results: what the fault needs, and few more.
+    try expect(before >= 12);
+    try expect(after <= 8);
+    try expect(S.sameInvariant(long.problem, shrunk.violation.problem));
+
+    // It replays to the same invariant with the checks of its messages held, and written as a
+    // kept history and read back, it does so again.
+    const again = try S.replayHosted(gpa, &planted, shrunk.violation.history) orelse
+        return error.TestExpectedViolation;
+    defer again.deinit();
+    try expectEqualStrings(shrunk.violation.problem, again.problem);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const head: S.Head = .{
+        .machine = M.digest,
+        .seed = shrunk.violation.seed,
+        .budget = 400,
+        .options = .{},
+        .turns = &.{.{ .at = 0, .seed = shrunk.violation.seed }},
+        .threads = true,
+    };
+    try S.writeKept(&out.writer, head, &shrunk.violation);
+    const kept = try S.readKept(gpa, out.written());
+    defer kept.deinit();
+    const from_file = try S.replayHosted(gpa, &planted, kept.history) orelse return error.TestExpectedViolation;
+    defer from_file.deinit();
+    try expectEqualStrings(shrunk.violation.problem, from_file.problem);
+}
+
+test "a round's violation is made shorter: its turns, then its messages" {
+    if (!Scheduled.supported) return error.SkipZigTest;
+    const budget: S.Budget = .{ .rounds = 200, .messages = 30 };
+    const explored = try S.exploreScheduled(gpa, io, &planted, &.{9}, budget);
+    defer explored.deinit();
+    const found = explored.violation orelse return error.TestExpectedViolation;
+    const shrunk = try S.shrinkHosted(gpa, &planted, &found, .{}) orelse return error.TestExpectedShorter;
+    defer shrunk.deinit();
+    if (show) std.debug.print("a round: {d} messages to {d}, {d} turns\n", .{
+        S.messagesOf(found.history), shrunk.messages(), found.round.?.turns.len,
+    });
+    try expect(shrunk.messages() <= 8);
+    try expect(shrunk.messages() <= S.messagesOf(found.history));
+    const again = try S.replayHosted(gpa, &planted, shrunk.violation.history) orelse
+        return error.TestExpectedViolation;
+    defer again.deinit();
+    try expect(S.sameInvariant(found.problem, again.problem));
+}
+
+test "a violation no replay comes to again is not made shorter" {
+    // A history whose fault the replay's app core doesn't have: the whole replays to none.
+    const found = try S.simulateHosted(gpa, io, &planted, 1, 400) orelse return error.TestExpectedViolation;
+    defer found.deinit();
+    try expect(try S.shrinkHosted(gpa, &fine, &found, .{ .measure = 2 }) == null);
+}
+
+test "two problems are of the same invariant where their words are, whatever numbers they name" {
+    try expect(S.sameInvariant("the core has seen 3 puts", "the core has seen 12 puts"));
+    try expect(!S.sameInvariant("the core has seen 3 puts", "the core has seen 3 gets"));
+    try expect(!S.sameInvariant("#3 ended", "#3 ended twice"));
 }
 
 test "a text cut off in a line reads up to the last whole one, and one of another machine is refused" {

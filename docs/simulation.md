@@ -406,6 +406,11 @@ it back, `S.replayHosted` replays its history, and a round's turns, with what ea
 again with `S.courseTurns`. A replay whose core or world answers otherwise than the file holds
 ends at the entry where the two part.
 
+`S.shrinkHosted(gpa, &maker, &violation, .{})` makes a violation's history shorter: it replays
+the whole a few times to see how often the violation comes again, then leaves out a round's
+turns and runs of messages while the same invariant still fails, and returns the shortest
+history it found (`Shrunk`), which replays to it and `S.writeKept` writes as a kept history.
+
 **A request that changed while its call ran** is a violation of its own, which names the call:
 `the request of Op.Add #2 changed while its call ran: …`. What a call's request points at lives,
 unchanged, until the call ends ([hooks.md](hooks.md), `prepare`). As a call is made, the
