@@ -523,13 +523,6 @@ window (`Runtime(M).One`).
     `test/app_error_test.zig`, `test/task_errors_test.zig`, `test/time_test.zig`,
     `test/late_types_test.zig`, `test/cancel_of_test.zig`, `test/model_opens_test.zig`,
     `test/payload_names_test.zig`, `test/under_test.zig`
-- Spikes
-  - What: A way to build a feature out of what the format has beside it, tried on a small
-    machine: a dialog about a call that cancels it with the driver's `cancel` and an action that
-    goes back, beside `.cancelOf` (`test/cancel_of_test.zig`); and a refused message held to the
-    last picture by a recorder the test writes, beside the simulator's own check
-    (`test/refusals_test.zig`)
-  - Zig: `test/cancel_by_action_spike_test.zig`, `test/refusals_spike_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
