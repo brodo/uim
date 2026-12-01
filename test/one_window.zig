@@ -126,6 +126,9 @@ pub fn OneWindow(comptime M: type) type {
         pub fn isCancelling(s: Self, id: u64) bool {
             return s.inner.isCancelling(id);
         }
+        pub fn holds(s: Self, id: u64) bool {
+            return s.inner.holds(id);
+        }
         pub fn turnOf(s: Self, id: u64) ?R.Turn {
             return s.inner.turnOf(id);
         }

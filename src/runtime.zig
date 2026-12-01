@@ -2575,6 +2575,12 @@ pub fn Runtime(comptime M: type) type {
             return box.stopping;
         }
 
+        /// Does the runtime hold the call: made and not let go of, one a newer call replaced
+        /// and one that drains among them? A report for a step of it may still reach it.
+        pub fn holds(rt: *const Self, request_id: u64) bool {
+            return rt.heldBox(request_id) != null;
+        }
+
         /// Where the call is in the turn of its subject, while the runtime
         /// holds it.
         pub fn turnOf(rt: *const Self, request_id: u64) ?Turn {

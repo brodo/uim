@@ -714,10 +714,13 @@ test "an effect of a replaced call ends at its step; one of a step it left is st
     // A newer pull replaces the first while its count is in flight.
     _ = s.rt.send(.pull, .{ .path = "a" }, null);
     try expectEqual(.draining, s.rt.turnOf(1).?);
+    // The runtime holds a replaced call while it drains, though no request of it is in flight.
+    try expect(s.rt.holds(1) and s.rt.request(1) == null);
     try expectEqual(.stale, s.rt.resolve(1, 1, .{ .result = .{ .@"Net.Fetch" = {} } }).rejected.reason);
     try expectEqual(.draining, s.rt.turnOf(1).?);
     _ = try shown(s.rt.resolve(1, 2, .{ .result = .{ .@"Disk.Scan" = .{ .files = 1 } } }));
     try expectEqual(null, s.rt.turnOf(1));
+    try expect(!s.rt.holds(1) and s.rt.holds(2));
     // The newer one begins once the replaced one let go of the folder.
     try expectStrings(&.{"2 Net.Fetch"}, s.asked());
 }

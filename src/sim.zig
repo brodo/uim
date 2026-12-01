@@ -3052,7 +3052,7 @@ pub fn Simulation(comptime M: type) type {
                 if (comptime !has_effects) return;
                 var kept: usize = 0;
                 for (sim.passed.items) |p| {
-                    if (sim.rt.turnOf(p.id) == null) {
+                    if (!sim.rt.holds(p.id)) {
                         sim.freePassed(p);
                         continue;
                     }
@@ -3133,7 +3133,7 @@ pub fn Simulation(comptime M: type) type {
             /// still holds its call, which is then at a later step.
             fn keepPassed(sim: *Simulator, request: *const Request, outcome: Outcome) Allocator.Error!void {
                 if (comptime !has_effects) unreachable;
-                if (sim.rt.turnOf(request.call.id) == null) return;
+                if (!sim.rt.holds(request.call.id)) return;
                 const p = try sim.gpa.create(Passed);
                 p.* = .{
                     .arena = .init(sim.gpa),
@@ -6554,14 +6554,14 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// The host tells the session to stop an effect of the shell's: the session lets
-            /// it run to its end, and hands the world's `execute` that it was told.
+            /// it run to its end, and hands the world's `execute` that it was told. It writes
+            /// under the lock, as every hook of the host's does.
             fn onEffectStop(ctx: ?*anyopaque, id: u64, step: u32) void {
                 const s: *Session = @ptrCast(@alignCast(ctx.?));
-                s.stopped.put(s.sim.gpa, .{ .id = id, .step = step }, {}) catch {
-                    s.lock();
-                    defer s.unlock();
+                s.lock();
+                defer s.unlock();
+                s.stopped.put(s.sim.gpa, .{ .id = id, .step = step }, {}) catch
                     s.stop("the simulator ran out of memory");
-                };
             }
 
             /// The session runs the effect `request` waits for as the shell: the world's
@@ -7115,7 +7115,9 @@ pub fn Simulation(comptime M: type) type {
 
             /// The budget is sent: the session sends a quit of its own, and ends at `finished`.
             /// Where no action quits, it ends once the runtime holds no call: a question still open
-            /// is dismissed first, as a person who is done dismisses it (`endQuestion`).
+            /// is dismissed first, as a person who is done dismisses it (`endQuestion`). Its own
+            /// quit is `M.quit_action`: a machine whose only quit is a view's own action ends so
+            /// too.
             fn budgetSent(s: *Session) Err!void {
                 const sim = s.sim;
                 _ = try s.answerHeld();

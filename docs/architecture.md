@@ -953,8 +953,13 @@ seed gives (**On a scheduler**, below):
   needs no clock. A call that never ends hangs the test on real threads; on a
   scheduler it ends the session as the violation "every task waits". With nothing to
   send and no call held, it quits; a machine where no action quits ends there, once the runtime
-  holds no call. A call that asks the person holds on until its question ends, and a quit or the
-  close of its window ends it: where no action quits, the session dismisses each
+  holds no call. The quit of its own is the action that quits (`M.quit_action`), the app's or a
+  global one: a machine whose only quit is an action of a view's own, or a route to `.quit`,
+  never quits at the session's end, which ends as one where no action quits does. While it
+  chooses, the session sends a view's quit as any quit, once in `quit_weight` sends where the
+  view offers it, and a session that sent none ends without a quit. A call that asks the person
+  holds on until its question ends, and a quit or the close of its window ends it: where no
+  action quits, the session dismisses each
   question still open once its budget is sent, or once it has nothing else to send, as a person
   who is done does, by the action of its view that cancels it (`.cancel`), one window at a time.
 - **One lock.** The session holds one lock around every hook of the world: `execute` on an

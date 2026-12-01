@@ -2171,6 +2171,8 @@ notification an interval posts (section 7.3).
   waits at, ended, with its `.result` or its `.failure`; the call's `step` hook is handed it.
 - `stepAt(request_id)` is the step a call waits at while the runtime holds it, 0 while it
   waits for one of its subject, and nothing after.
+- `holds(request_id)` says whether the runtime holds a call: from it is made until it is let go
+  of, one a newer call replaced and that drains among them.
 - `takeStarted()` returns the calls that asked for an effect since the last call and still wait
   for it, in any mode: the first effect of a call, and each one after a `resolve`, and an effect
   whose step waited for its turn once the turn is its. One that a newer call already replaced
