@@ -111,6 +111,10 @@ what names its sessions (`src/sessions.zig`) handles the signal of an abort and 
 standard error, the file a session keeps its history in (`src/kept.zig`) is created,
 written, closed and deleted in a directory a caller names, and the page that guards a task's
 stack on the scheduler (`src/guard.zig`) is made one that may not be read or written.
+What an app core states is sometimes so (`src/assertions.zig`) does no IO, and writes the record
+a runtime installs in a variable of the thread; whether it counts reads what the program's root
+file declares of the library (`src/options.zig`), a layer of one file that the check, given the
+root file of no program, refuses nothing.
 
 "Pure" means no IO, no clock and no randomness. Time and ids come in as data. The runtime plus the
 app core is a deterministic function of the messages it receives: the simulator relies on it to
@@ -574,6 +578,10 @@ window (`Runtime(M).One`).
     `src/kept.zig` (the file a session keeps its history in, `Keep`),
     `test/ends_in_session.zig` (a program the build runs, whose sessions end at an assertion),
     `test/ends_in_session_panic.zig` (the same with the simulator's panic handler in its root),
+    `src/assertions.zig` (what an app core states is sometimes so, `uim.Sometimes`),
+    `test/sometimes_test.zig` (its names counted by a session, an exploration and a counter, two
+    runtimes on one thread each counting their own), `test/sometimes_program.zig` (a program the
+    build runs, whose root file asks the library to count them),
     `test/refusals_test.zig`, `test/invariant_faults_test.zig`, `test/request_contract_test.zig`,
     `test/sim_values_test.zig`, `test/sim_test.zig`, `test/hosted_test.zig`, `test/scheduled_test.zig`,
     `test/hosted_points_test.zig` (the points of sessions through a host beside an
@@ -914,7 +922,10 @@ The machine's **points** are what a session counts and an exploration seeks:
   where a target closes a window and, for `closing`, effects are asked for, and the third where a
   `.reopen` or a `.reopenWith` names it; a machine that names no windows has none of them. Per
   view an operation names in its `asks`, a call of it asked with the view (`question`), the
-  question was answered (`answered`) and cancelled (`question_cancelled`), whichever way. A
+  question was answered (`answered`) and cancelled (`question_cancelled`), whichever way. The
+  app core stated a name of the machine's `sometimes` (`sometimes`, one per name, whether a line
+  states it or none; ui-machine-format.md, section 7.4): the runtime installs its record on the
+  thread while it handles a message, and tells its probe each name stated in it, once. A
   view, an action and a reason are points of the view, whichever window shows it; an app action
   sent to no window is no point. A task that runs once more was started while a
   call of it ran (`while_running`), and ran once more (`once_more`); a task refused while it

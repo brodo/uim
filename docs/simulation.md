@@ -377,6 +377,13 @@ a window of a kind opened and closed, a question asked and answered, a report la
 call left, refused as stale. `S.points` lists them all, built at compile time from the tables, and
 `S.Point` names one. The architecture's section 5.1 lists every kind.
 
+The app core adds points of its own: what its code states is sometimes so, a list with more than
+one page, a read tried again, by the names of the machine's `sometimes`, each stated with
+`uim.Sometimes(M).at(.name, condition)` where it holds (ui-machine-format.md, section 7.4). A
+session counts `.{ .sometimes = .name }` in the message that stated it, an exploration seeks it,
+and `writeMissed` names one no seed reached as it names any point. A name no line states is
+missed too.
+
 What the machine says can't happen has no point: an action whose condition can't hold in a view,
 a way of a route no place takes, a report late for an effect that ends its call (`ends_call`).
 What only the app core or the world keeps out, the maker names in `never`. An effect that is the

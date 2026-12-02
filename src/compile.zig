@@ -5,7 +5,8 @@
 //! - `State`, and the enums `View`, `Route`, `Operation`, `Effect`, `Turn`,
 //!   `WindowKind`, `Task`, `Source`, `Action`, `Form`, `NotificationKind` and
 //!   `List`, whose values are the indices of the tables; `turnOf(effect)`, the
-//!   turn an effect takes
+//!   turn an effect takes; `Sometimes`, the names of what the app core states
+//!   is sometimes so, which no table holds
 //! - the windows: `Window`, a window's kind with its params, `WindowRef`, one
 //!   with its id, `WindowState`, its live state, `kindsOf(view)`, the kinds a
 //!   view is shown in, `kindOfTask` and `kindOfSource`, the kind a task or a
@@ -101,6 +102,10 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// The turns of effects (`def.Machine.turns`): of the effects that
         /// take one, one is in flight at a time.
         pub const Turn = EnumOf(turn_names);
+
+        /// What the app core states is sometimes so (`def.Machine.sometimes`),
+        /// which `uim.Sometimes(M).at` takes.
+        pub const Sometimes = EnumOf(sometimes_names);
 
         /// The turn `effect` takes, if it names one.
         pub fn turnOf(effect: Effect) ?Turn {
@@ -2350,6 +2355,13 @@ pub fn Compiled(comptime d: def.Machine) type {
         const turn_names: []const []const u8 = blk: {
             var out: [d.turns.len][]const u8 = undefined;
             for (&out, d.turns) |*name, t| name.* = @tagName(t);
+            const done = out;
+            break :blk &done;
+        };
+
+        const sometimes_names: []const []const u8 = blk: {
+            var out: [d.sometimes.len][]const u8 = undefined;
+            for (&out, d.sometimes) |*name, s| name.* = @tagName(s);
             const done = out;
             break :blk &done;
         };

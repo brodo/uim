@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
         "test/payload_names_test.zig",         "test/invariant_faults_test.zig",   "test/offers_test.zig",
         "test/stopped_internal_test.zig",      "test/unrouted_internal_test.zig",  "test/history_test.zig",
         "test/layers_planted_test.zig",        "test/growth_test.zig",             "test/work_test.zig",
-        "test/sometimes_spike_test.zig",       "test/directed_test.zig",
+        "test/sometimes_test.zig",             "test/directed_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -56,6 +56,22 @@ pub fn build(b: *std.Build) void {
         });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
+
+    // A program that runs sessions outside a test, whose root file asks the library to count what
+    // its app core states is sometimes so: it ends with 0 where the sessions counted it.
+    const sometimes_program = b.addExecutable(.{
+        .name = "sometimes_program",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/sometimes_program.zig"),
+            .target = target,
+            .optimize = optimize,
+            .sanitize_thread = sanitize_thread,
+            .imports = &.{.{ .name = "uim", .module = uim }},
+        }),
+    });
+    const sometimes_run = b.addRunArtifact(sometimes_program);
+    sometimes_run.expectExitCode(0);
+    test_step.dependOn(&sometimes_run.step);
 
     // The example app of docs/getting-started.md, which a test holds the doc's code to: its
     // tests, and `zig build shelf`, which runs it in a terminal.

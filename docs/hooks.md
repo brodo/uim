@@ -57,6 +57,12 @@ the core's type: `core.viewModel(arena, view, …)`.
   of memory ends the process, as `uim.must(x)` does for the allocation `x`.
 - **Nothing is sent from a hook.** A hook calls no function of the runtime or the host: what
   happens next is what it returns.
+- **What is sometimes so is stated, and read by nothing.** A hook, or any function it calls,
+  states a name of the machine's `sometimes` where it holds, `uim.Sometimes(M).at(.name,
+  condition)`, which a simulation counts (ui-machine-format.md, section 7.4). In a test build the
+  line writes into the runtime's record, which the runtime installs on the thread while it
+  handles a message; the hook reads nothing of it, and decides the same with it or without. In
+  the app as it ships the line is nothing.
 - **Memory.** A reading hook allocates what it returns in the arena it is handed, which lives as
   long as the entry says; it never frees. A hook that changes the model copies into the model's
   own memory what it keeps of what it is handed, which lives only for the call.

@@ -14,6 +14,11 @@ const std = @import("std");
 const uim = @import("uim");
 
 const Layer = enum {
+    /// What a program's root file declares of the library. The check is given the root file of
+    /// no program, so the layer refuses nothing: it holds one file, which reads a constant.
+    program,
+    /// What an app core states is sometimes so, and the record a runtime installs on the thread.
+    assertions,
     /// What a machine is written in, what it is compiled into and checked by,
     /// and the store of its forms.
     machine,
@@ -49,6 +54,8 @@ fn file(comptime path: []const u8, layer: Layer) check.File {
 }
 
 const files = [_]check.File{
+    file("options.zig", .program),
+    file("assertions.zig", .assertions),
     file("def.zig", .machine),
     file("machine.zig", .machine),
     file("check.zig", .machine),
@@ -77,9 +84,11 @@ const files = [_]check.File{
 };
 
 const rules: std.enums.EnumFieldStruct(Layer, check.Rules, null) = .{
+    .program = .{ .imports = &.{}, .modules = &.{"root"}, .io = .any, .reads_process = true },
+    .assertions = .{ .imports = &.{.program}, .io = .none },
     .machine = .{ .imports = &.{.machine}, .io = .none },
     .c_layout = .{ .imports = &.{}, .io = .none },
-    .runtime = .{ .imports = &.{.machine}, .io = .none },
+    .runtime = .{ .imports = &.{ .assertions, .machine }, .io = .none },
     .simulator = .{ .imports = &.{ .machine, .runtime, .message_log, .host, .simulator, .crash }, .io = .threads },
     .crash = .{ .imports = &.{}, .io = .any },
     .message_log = .{ .imports = &.{ .machine, .runtime }, .io = .none },
@@ -88,8 +97,8 @@ const rules: std.enums.EnumFieldStruct(Layer, check.Rules, null) = .{
     .header = .{ .imports = &.{ .machine, .c_layout, .runtime, .c_abi, .header }, .io = .none },
     .library = .{
         .imports = &.{
-            .machine, .c_layout, .runtime, .simulator, .crash, .message_log, .host, .c_abi, .header,
-            .testing,
+            .program, .assertions, .machine, .c_layout, .runtime, .simulator, .crash, .message_log,
+            .host,    .c_abi,      .header,  .testing,
         },
         .io = .none,
     },

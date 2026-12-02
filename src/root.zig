@@ -46,6 +46,12 @@ pub const FormStore = form_store.FormStore;
 /// `result`, or the end of the process if memory ran out: how a hook of an
 /// app core allocates.
 pub const must = @import("must.zig").must;
+pub const assertions = @import("assertions.zig");
+/// What the app core of a compiled machine states is sometimes so:
+/// `uim.Sometimes(M).at(.name, condition)`, by a name of the machine's `sometimes`.
+pub const Sometimes = assertions.Sometimes;
+/// What a program's root file declares of the library, as `pub const uim_options: uim.Options`.
+pub const Options = @import("options.zig").Options;
 
 test {
     _ = def;
@@ -66,4 +72,5 @@ test {
     _ = docs;
     _ = form_store;
     _ = layers;
+    _ = assertions;
 }

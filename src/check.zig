@@ -612,7 +612,19 @@ fn Checker(comptime compiled: Types) type {
                     );
                 }
             }
-            return effects(d);
+            if (effects(d)) |p| return p;
+            return sometimes(d);
+        }
+
+        /// What the app core states is sometimes so is named once.
+        fn sometimes(comptime d: def.Machine) ?[]const u8 {
+            var names: []const []const u8 = &.{};
+            for (d.sometimes) |s| {
+                if (contains(names, @tagName(s)))
+                    return say("sometimes." ++ @tagName(s), "the name is already named", .{});
+                names = names ++ .{@tagName(s)};
+            }
+            return null;
         }
 
         /// A source is defined once, its condition reads only what a source

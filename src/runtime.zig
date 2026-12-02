@@ -12,7 +12,9 @@
 //! is told each way the machine goes that no event shows (`Way`): each case
 //! of a route and each error route taken, each call made, ended and let go
 //! of, each run turned on and off, each window opened and closed, each
-//! question asked, and more. A driver that
+//! question asked, each name the app core stated is sometimes so in a
+//! message (`uim.Sometimes`, whose record the runtime installs on the thread
+//! while it handles the message), and more. A driver that
 //! records a session sets `recorder`, which is told each message the runtime
 //! receives, with its data, and what it led to (`message_log.zig` writes them
 //! and replays them).
@@ -89,6 +91,7 @@ const toEnum = m.toEnum;
 const typed = @import("typed.zig");
 const check = @import("check.zig");
 const must = @import("must.zig").must;
+const assertions = @import("assertions.zig");
 const assert = std.debug.assert;
 
 /// A message that takes more steps than this through routes, operations and
@@ -228,6 +231,8 @@ pub fn Runtime(comptime M: type) type {
         const has_operations = M.machine.operations.len != 0;
         /// A machine without sources has no value of `M.Source`, and so no run.
         const has_sources = M.machine.sources.len != 0;
+        /// What the app core states is sometimes so.
+        const Stating = assertions.Sometimes(M);
 
         /// The live state the conditions read.
         pub const State = M.State;
@@ -1837,6 +1842,9 @@ pub fn Runtime(comptime M: type) type {
             /// The runtime lets go of the call, which ended: it frees what it held of it. A
             /// runtime that is destroyed tells nothing of the calls it still holds.
             released: *const Request,
+            /// The app core stated, in the message at hand, that what the name names is so
+            /// (`uim.Sometimes`): told once per message, after the message, of each name stated.
+            sometimes: M.Sometimes,
 
             pub const Asking = struct { op: M.Operation, view: M.View };
         };
@@ -2013,6 +2021,11 @@ pub fn Runtime(comptime M: type) type {
         /// Told each way the machine goes that no event shows (`Way`). A host
         /// and the C ABI set none.
         probe: ?Probe = null,
+        /// What the app core stated is sometimes so in the message at hand: installed on the
+        /// thread while the runtime handles it, and told to the probe after it.
+        stated: Stating.Record = Stating.empty,
+        /// What was installed on the thread before the message at hand, put back after it.
+        stated_before: Stating.Installed = Stating.none,
         /// Told each message the runtime receives, with its data, and what
         /// it led to. A host sets none; a driver that records a session
         /// does, and so does the C ABI when the shell asks it to.
@@ -3295,8 +3308,10 @@ pub fn Runtime(comptime M: type) type {
 
         // ---- message handling ----
 
-        /// Tells the recorder, if one is set, of a message the runtime received.
+        /// A message the runtime received: its record of what the app core states is sometimes
+        /// so is installed on the thread until `after`, and the recorder, if one is set, is told.
         fn heard(rt: *Self, input: Input) void {
+            rt.stated_before = Stating.enter(&rt.stated);
             const r = rt.recorder orelse return;
             // The message before it was told what it led to.
             assert(rt.heard_at == null);
@@ -3349,7 +3364,8 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// After a message: the runs of the sources follow what it left, where
-        /// it began, and its event is returned as it is.
+        /// it began, the probe is told what the app core stated is sometimes so in it, and its
+        /// event is returned as it is.
         fn after(rt: *Self, ev: Event) Event {
             if (rt.begun) rt.updateSources();
             rt.begun = false;
@@ -3357,9 +3373,20 @@ pub fn Runtime(comptime M: type) type {
             // between two messages.
             if (rt.status != .running) assert(rt.runs.items.len == 0 and rt.ended_runs.items.len == 0);
             assert(rt.routing == 0);
+            rt.tellStated();
             rt.led(ev);
             assert(rt.heard_at == null);
             return ev;
+        }
+
+        /// Puts back on the thread what was installed before the message, and tells the probe
+        /// each name the app core stated in it, once.
+        fn tellStated(rt: *Self) void {
+            Stating.leave(rt.stated_before);
+            if (comptime !Stating.counts) return;
+            defer rt.stated = .empty;
+            var names = rt.stated.iterator();
+            while (names.next()) |name| rt.probed(.{ .sometimes = name });
         }
 
         /// The run `id` while it is on, or what refuses `message` about it:

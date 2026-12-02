@@ -880,6 +880,16 @@ test "an effect takes a turn the machine names, and a turn is named once" {
     try std.testing.expectEqual(2, @typeInfo(M.Turn).@"enum".field_names.len);
 }
 
+test "what the app core states is sometimes so is named once" {
+    const run = comptime home(&.{.{ .name = .run, .do = .to(.@"Op.Run") }});
+    comptime var machine = machineOf(&.{run}, &.{.{ .name = .@"Op.Run", .then = .stay }});
+    machine.sometimes = comptime &.{ .many_pages, .many_pages };
+    try expectProblem(machine, "sometimes.many_pages: the name is already named");
+    machine.sometimes = comptime &.{ .many_pages, .retried };
+    try expectFine(machine);
+    try std.testing.expectEqual(2, @typeInfo(uim.Compiled(machine).Sometimes).@"enum".field_names.len);
+}
+
 test "what a call keeps is a struct whose every field has a default" {
     const run = comptime home(&.{.{ .name = .run, .do = .to(.@"Op.Run") }});
     const Counted = struct { steps: u32 = 0, found: ?[]const u8 = null };

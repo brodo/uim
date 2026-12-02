@@ -141,6 +141,12 @@ pub const Machine = struct {
     /// The type of the settings a shell creates a core with, a struct. The
     /// C ABI hands them to the project's `create`; the runtime never reads them.
     settings: ?type = null,
+    /// What the app core states is sometimes so, each by its name, with
+    /// `uim.Sometimes(M).at(.name, condition)` where it holds: each is a point
+    /// of the simulation, which some session or journey must reach. A name no
+    /// line states is one no session reaches. Nothing else reads them: no table,
+    /// no header and no log holds one.
+    sometimes: []const Name = &.{},
 };
 
 /// A name the machine chooses, with the type of its values.

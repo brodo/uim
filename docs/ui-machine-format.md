@@ -63,6 +63,7 @@ pub const machine: uim.Machine = .{
     .sources = &.{ … },
     .at_quit = .@"Op.SaveNotebooks", // the operation a quit runs first
     .app_error_model = AppErrorModel, // what a shell shows of the app's error
+    .sometimes = &.{ … }, // what the app core states is sometimes so, which a session must reach
 };
 
 /// The machine as the core runs it.
@@ -131,6 +132,8 @@ pub const M = uim.Compiled(machine);
   them as JSON, beside the machine's digest and the build the project names, and a replay makes
   its core from them (architecture.md, section 5.2)
 - `texts` (optional): The namespace of the app's words that never change (section 1.3)
+- `sometimes` (optional): What the app core's code states is sometimes so, each by its name,
+  which the simulation counts as a point some session or journey must reach (section 7.4)
 
 ### 1.1 Syntax
 
@@ -1616,6 +1619,44 @@ of request, and how many runs it has, `runs`.
   }
   ```
 
+### 7.4 What is sometimes so
+
+```zig
+.sometimes = &.{ .many_pages, .read_retried },
+```
+
+What must always hold the app core asserts. What must sometimes be so, a list that runs to more
+than one page, a read tried again, a branch only a rare course takes, the machine names in
+`sometimes`, and the app core states with one line where it holds, in whatever function it
+holds, however far from a hook:
+
+```zig
+const Sometimes = uim.Sometimes(M);
+
+fn pagesOf(rows: u32, per: u32) u32 {
+    const pages = std.math.divCeil(u32, rows, per) catch unreachable;
+    Sometimes.at(.many_pages, pages > 1);
+    return pages;
+}
+```
+
+- **Each name is a point** of the simulation (architecture.md, section 5.1): a session counts
+  it in the message whose hooks stated it, an exploration seeks it, a journey's counter counts
+  it, and a test that holds what was missed fails on one no seed and no journey reached. A name
+  declared that no line states is one no session reaches, and shows as missed.
+- **The names are checked:** a name the machine doesn't declare doesn't compile, and one
+  declared twice is refused (section 9). They are in no table, no header and no log: a shell
+  has nothing to do with them, and a machine's digest is the same with them or without.
+- **The app core reads nothing of it.** While the runtime handles a message, it installs a
+  record of its own in a variable of the thread, and the line writes into it; what a hook
+  decides is the same with it or without, and a replay of a log decides the same. A hook called
+  between two messages, by a driver's query, states into no record.
+- **Outside a test it is nothing.** The call is on where `builtin.is_test` is true, and in a
+  program whose root file declares `pub const uim_options: uim.Options = .{ .sometimes = true };`,
+  such as one that runs sessions of the simulator. Elsewhere, as in the app that ships, the call
+  returns at once and the runtime installs nothing. The condition is worked out by the line, so
+  it reads what its function has at hand, as an assertion does.
+
 ## 8. Forms
 
 ```zig
@@ -1882,6 +1923,7 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   stops holding`).
 - A turn is named twice in `turns`, or an effect takes a turn `turns` doesn't name, such as
   `effects.Save.turn: the machine names no turn Library in \`turns\``.
+- A name is declared twice in `sometimes` (`sometimes.many_pages: the name is already named`).
 - `then` is used on an action whose `do` isn't an operation or a `.replace` of one.
 - A view other than a main view has no actions.
 - `error_data` declares an error the runtime raises itself (section 5.3).

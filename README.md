@@ -18,7 +18,8 @@ What it is:
 - **A C ABI and a header** (`uim.abi`, `uim-gen`) through which a shell in any language, Swift,
   C#, C with GTK, drives the core, every value a C struct of its type.
 - **A simulator** (`uim.sim`) that runs random sessions, scripts and explorations of the machine
-  through a host against a fake of the world, and holds the invariants after every event.
+  through a host against a fake of the world, and holds the invariants after every event. It
+  counts what of the machine a session reached, and what the app core states is sometimes so.
 - **A message log** (`uim.MessageLog`) that records a session and replays it on a fresh core.
 
 What it is not:
@@ -247,6 +248,13 @@ The API of each part is described at the top of its file and on its declarations
   of a generic type of a module it knows by the path of its function
 - `src/must.zig`: `uim.must`, how the library and an app core's hooks allocate: a result, or
   the end of the process where memory ran out
+- `src/assertions.zig`: `uim.Sometimes(M).at(.name, condition)`, by which an app core states,
+  in any function, that what a name of its machine's `sometimes` names is so: the runtime
+  installs its record on the thread while it handles a message and tells its probe each name
+  stated, and the simulator and a counter count each as a point. It is nothing outside a test,
+  but in a program whose root file asks for it
+- `src/options.zig`: `uim.Options`, what a program's root file declares of the library as
+  `pub const uim_options`: whether it counts what an app core states is sometimes so
 - `src/root.zig`: The package's root, which names each part and the declarations a project
   reaches as `uim.<name>`
 - `test/`: The tests of each part, on machines written in Zig beside them; `test/header/` has a

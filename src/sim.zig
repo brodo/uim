@@ -41,9 +41,11 @@
 //! runs once more started while it ran and run once more, an action of a view withheld for a
 //! reason its condition can give there, a step that waited for the turn of its effect, per turn,
 //! and per kind of window one opened, closed and reopened, a close that waited for calls, and the
-//! call of the operation a quit runs first made and a quit withdrawn. The
+//! call of the operation a quit runs first made and a quit withdrawn, and each name of the
+//! machine's `sometimes` the app core stated (`uim.Sometimes`). The
 //! runtime's `probe` tells it the routes, the error routes with the error each call ended with,
-//! the calls that ended, the tasks run once more and the windows; what the runtime's recorder is
+//! the calls that ended, the tasks run once more, the windows and the names stated in each
+//! message; what the runtime's recorder is
 //! told of each message, and what it led to, tells the rest (`Tally`), but an effect asked for and
 //! how it ended, which the session counts as its world runs the effect, and a change from outside
 //! that told the core nothing, which only the world makes. A `Counter` listens to a runtime any
@@ -680,6 +682,9 @@ pub fn Simulation(comptime M: type) type {
             /// A question of a call of the operation was cancelled, by the view's `.cancel`, the
             /// driver's `cancel`, the close of its window or a quit.
             question_cancelled: Asking,
+            /// The app core stated that what the name names is so (`uim.Sometimes`). There is one
+            /// for each name of the machine's `sometimes`, whether a line states it or none.
+            sometimes: M.Sometimes,
 
             pub const Asking = Rt.Way.Asking;
 
@@ -764,6 +769,7 @@ pub fn Simulation(comptime M: type) type {
             question: usize,
             answered: usize,
             question_cancelled: usize,
+            sometimes: usize,
             len: usize,
         };
 
@@ -785,6 +791,7 @@ pub fn Simulation(comptime M: type) type {
         }
 
         const turn_count = @typeInfo(M.Turn).@"enum".field_names.len;
+        const sometimes_count = @typeInfo(M.Sometimes).@"enum".field_names.len;
 
         /// Every target of the machine, those a `.replace` and an `.openAt` go on to among them.
         const all_targets: []const m.Target = blk: {
@@ -1035,6 +1042,8 @@ pub fn Simulation(comptime M: type) type {
             at += questions.len;
             l.question_cancelled = at;
             at += questions.len;
+            l.sometimes = at;
+            at += sometimes_count;
             l.len = at;
             break :blk l;
         };
@@ -1053,8 +1062,8 @@ pub fn Simulation(comptime M: type) type {
         /// each of many runs on twice, each whose run ends by itself ended (`ends`), each task that runs once
         /// more started while it ran and run once more, a step that waited for each turn, per
         /// kind a window opened, closed and reopened, and a close that waited, where a target
-        /// does it (`window_targets`), and each view an operation asks with asked, answered and
-        /// cancelled (`questions`).
+        /// does it (`window_targets`), each view an operation asks with asked, answered and
+        /// cancelled (`questions`), and each name of the machine's `sometimes` stated.
         pub const points: [layout.len]Point = blk: {
             @setEvalBranchQuota(1_000_000);
             var out: [layout.len]Point = undefined;
@@ -1125,6 +1134,7 @@ pub fn Simulation(comptime M: type) type {
                 out[layout.answered + k] = .{ .answered = q };
                 out[layout.question_cancelled + k] = .{ .question_cancelled = q };
             }
+            for (0..sometimes_count) |i| out[layout.sometimes + i] = .{ .sometimes = @fromBackingInt(i) };
             break :blk out;
         };
 
@@ -1667,6 +1677,7 @@ pub fn Simulation(comptime M: type) type {
                 .question => |x| return layout.question + (questionPlace(x) orelse return null),
                 .answered => |x| return layout.answered + (questionPlace(x) orelse return null),
                 .question_cancelled => |x| return layout.question_cancelled + (questionPlace(x) orelse return null),
+                .sometimes => |s| return layout.sometimes + @backingInt(s),
             }
         }
 
@@ -1730,6 +1741,7 @@ pub fn Simulation(comptime M: type) type {
                 .question => |x| .{ .question = x },
                 .answered => |x| .{ .answered = x },
                 .question_cancelled => |x| .{ .question_cancelled = x },
+                .sometimes => |s| .{ .sometimes = s },
                 .made, .stepping, .released, .unrouted_error => null,
             };
         }
