@@ -817,10 +817,12 @@ notebook, or a menu-bar action used while a context menu is open.
   the checks of a session's start to pass over. The simulator reads every measure after each
   check that found nothing, and a session fails as a violation where, over the window, a
   measure's least value among the newest eighth of its checks is past the limit above its least
-  among the oldest eighth, while the most it is held against among the newest is no more than
-  among the oldest. The violation names the measure, both values, the checks that begin and end
-  the window, and what it is held against at either end. The leasts let a measure rise and fall
-  within an end, as the work of one event does. A measure reads what the messages made, so a
+  among the oldest eighth, while what it is held against at the check of the one least is no
+  more than at the check of the other. The violation names the measure, both values, the checks
+  that begin and end the window, and what it is held against at either end. The leasts let a
+  measure rise and fall within an end, as the work of one event does; each is held against what
+  was shown at its own check, so a value from before a list was read is not held against the
+  list. A measure reads what the messages made, so a
   replay of the history comes to the same violation, and a world that declares none is as it
   was: it implements no hook more (Bombadil's `noResourceLeak`, a window of time over the heap
   and the DOM, is the model; a window of checks takes the place of time). `test/growth_test.zig`

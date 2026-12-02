@@ -30,6 +30,9 @@ const Keeps = enum {
     more,
     /// It keeps 64 bytes more, and shows a row more.
     more_and_shows,
+    /// It keeps a list of 1000 bytes that shows 10 rows, but while the detail is open for each
+    /// eighth time: then it keeps 100 bytes and shows a row.
+    a_list_but_while_open,
 };
 
 /// The app core and its world, which measures the bytes the app core keeps against the rows it
@@ -39,6 +42,9 @@ const Core = struct {
     keeps: Keeps,
     kept: std.ArrayList(u8) = .empty,
     rows: u64 = 1,
+    /// How often the detail opened, and whether it is open for an eighth time.
+    opened: u64 = 0,
+    open: bool = false,
 
     const Make = struct {
         keeps: Keeps,
@@ -57,16 +63,25 @@ const Core = struct {
     }
 
     pub fn onOpen(c: *Core, comptime view: M.View, _: M.WindowRef, _: M.ViewParamsOf(view), _: M.ErrorHeld(view)) void {
-        if (view != .Detail or c.keeps == .nothing) return;
+        if (view != .Detail) return;
+        c.opened += 1;
+        c.open = c.opened % 8 == 0;
+        if (c.keeps == .nothing or c.keeps == .a_list_but_while_open) return;
         c.kept.appendNTimes(c.gpa, 0, 64) catch @panic("out of memory");
         if (c.keeps == .more_and_shows) c.rows += 1;
     }
 
+    pub fn onClose(c: *Core, comptime view: M.View, _: M.WindowRef, _: M.ViewParamsOf(view)) void {
+        if (view == .Detail) c.open = false;
+    }
+
     fn bytes(c: *Core, _: *const uim.sim.Work) u64 {
+        if (c.keeps == .a_list_but_while_open) return if (c.open) 100 else 1000;
         return c.kept.items.len;
     }
 
     fn shown(c: *Core, _: *const uim.sim.Work) u64 {
+        if (c.keeps == .a_list_but_while_open) return if (c.open) 1 else 10;
         return c.rows;
     }
 
@@ -94,11 +109,13 @@ test "a measure that grows over the window while what is shown stays as large is
     try std.testing.expectEqualStrings(v.problem, again.problem);
 }
 
-test "a measure that stays, or grows as what is shown grows, is none" {
+// The least of an end is held against what was shown at its own check: the 100 bytes of a check
+// with the detail open are not held against the 10 rows of the checks beside it.
+test "a measure that stays, or grows as what is shown grows, or is less while less is shown, is none" {
     if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
-    for ([_]Keeps{ .nothing, .more_and_shows }) |keeps| {
+    for ([_]Keeps{ .nothing, .more_and_shows, .a_list_but_while_open }) |keeps| {
         const mk: Core.Make = .{ .keeps = keeps };
-        for (0..3) |seed| {
+        for (0..8) |seed| {
             const found = try S.simulateScheduled(gpa, &mk, seed, 200);
             if (found) |v| {
                 defer v.deinit();

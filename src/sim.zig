@@ -363,9 +363,11 @@ fn changedRows(x: anytype, y: @TypeOf(x)) u64 {
 /// How much a world's measure may grow over a session (`World.of`, `growth`). A session fails
 /// as a violation where, over the last `window` checks, the least value of a measure among the
 /// newest eighth of them is more than `percent` percent and `by` above the least among the
-/// oldest eighth, while the most it is held against among the newest is no more than the most
-/// among the oldest: the cost grew while what is shown stayed as large. The leasts of each end
-/// let a measure rise and fall within an end, as the work of one event does.
+/// oldest eighth, while what it is held against at the check of the one least is no more than
+/// at the check of the other: the cost grew while what is shown stayed as large. The leasts of
+/// each end let a measure rise and fall within an end, as the work of one event does, and each
+/// is held against what was shown at its own check, so a value from before a list was read is
+/// not held against the list.
 pub const Growth = struct {
     /// The checks of the window, one after each message's event: at least 8.
     window: u32,
@@ -4756,16 +4758,19 @@ pub fn Simulation(comptime M: type) type {
                 }
             }
 
-            /// The least value of the measure `k` over the `count` checks from the check `from`
-            /// on, counted from 1, and the most it was held against there.
+            /// The sample of the measure `k` with the least value over the `count` checks from the
+            /// check `from` on, counted from 1: the value and what it was held against at that
+            /// one check, the most where several checks have the least value. A value of one check
+            /// is not held against what another showed.
             fn endOf(sim: *const Simulator, from: u64, count: u64, k: usize) World.Sample {
                 const window: u64 = sim.world.growth.?.window;
                 const n = sim.world.measures.len;
                 var out: World.Sample = .{ .value = std.math.maxInt(u64), .shown = 0 };
                 for (from..from + count) |number| {
                     const sample = sim.samples[@as(usize, @intCast((number - 1) % window)) * n + k];
-                    out.value = @min(out.value, sample.value);
-                    out.shown = @max(out.shown, sample.shown);
+                    if (sample.value > out.value) continue;
+                    if (sample.value == out.value and sample.shown <= out.shown) continue;
+                    out = sample;
                 }
                 return out;
             }
