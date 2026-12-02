@@ -24,10 +24,13 @@
 //! all run on the thread that entered it. Where it entered none, every session that runs: a
 //! session through a host on real threads fails on the host's core thread or an executor's.
 //!
-//! A session is read as it is while another thread may still change it. What a session's own
-//! thread wrote is read by that thread; a session through a host on real threads is read
-//! under its lock where the lock comes free within a short time, and without it where not, as
-//! the thread that ends the process may be the one that holds it.
+//! No thread reads what another may change, or what may be gone. A session is read in full
+//! (`Session.name`) by the thread that entered it, where that thread ends the process, as all
+//! the tasks of a scheduler run on it. Any other thread reads what the session wrote of itself
+//! into the table as it was entered (`Session.lasting`), which stays the table's until the
+//! session leaves: a session that leaves while it is read waits for the read to end. So a
+//! session through a host on real threads, whose own thread waits for the host, is named by
+//! what it was given as it began, and by the file it keeps its history in, where it keeps one.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -37,12 +40,14 @@ const Writer = std.Io.Writer;
 /// A session that runs, as the thread that runs it enters it. It stays where it is until it is
 /// left.
 pub const Session = struct {
-    /// The thread that entered it.
-    thread: std.Thread.Id = undefined,
     context: *const anyopaque,
-    /// Writes what names the session: lines that begin with two spaces and end with a line
-    /// end. It allocates nothing and takes no lock for long.
+    /// Writes what names the session, for the thread that entered it: lines that begin with two
+    /// spaces and end with a line end. It allocates nothing and takes no lock.
     name: *const fn (context: *const anyopaque, w: *Writer) Writer.Error!void,
+    /// Writes what names the session and stays as it runs, in the same form, once, as it is
+    /// entered: what a thread that did not enter it reads. Of what is longer than the table
+    /// holds of a session, the rest is left out.
+    lasting: *const fn (context: *const anyopaque, w: *Writer) Writer.Error!void,
 };
 
 /// The place of a session among those that run, or none where more ran than there are places:
@@ -52,7 +57,30 @@ pub const Place = ?u8;
 /// How many sessions are named at once: more than a machine has cores to explore on.
 const places = 64;
 
-var running: [places]std.atomic.Value(?*const Session) = @splat(.init(null));
+/// How much of what lasts of a session the table holds.
+const lasting_bytes = 1536;
+
+/// A place of the table, which one thread at a time writes or reads, as its `state` says.
+const Entry = struct {
+    state: std.atomic.Value(State) = .init(.free),
+    /// The thread that entered the session.
+    thread: std.Thread.Id = undefined,
+    session: *const Session = undefined,
+    lasting: [lasting_bytes]u8 = undefined,
+    lasting_len: usize = 0,
+
+    const State = enum(u8) {
+        free,
+        /// The thread that enters a session writes the place.
+        entering,
+        /// A session runs: anyone may read the place, after taking it.
+        running,
+        /// A thread reads the place; the session leaves once it is read.
+        reading,
+    };
+};
+
+var running: [places]Entry = @splat(.{});
 
 /// How many sessions were entered with no place free, since the process started.
 var unplaced: std.atomic.Value(u32) = .init(0);
@@ -73,19 +101,39 @@ var before: if (signalled) posix.Sigaction else void = undefined;
 
 /// The calling thread runs `session` from now on. It installs the handler of the abort signal,
 /// where the process has none of the simulator's yet.
-pub fn enter(session: *Session) Place {
-    session.thread = std.Thread.getCurrentId();
+pub fn enter(session: *const Session) Place {
+    return enterOn(session, std.Thread.getCurrentId());
+}
+
+/// `enter`, as the thread `thread` would.
+fn enterOn(session: *const Session, thread: std.Thread.Id) Place {
     install();
     for (&running, 0..) |*place, i| {
-        if (place.cmpxchgStrong(null, session, .release, .monotonic) == null) return @intCast(i);
+        if (place.state.cmpxchgStrong(.free, .entering, .acquire, .monotonic) != null) continue;
+        place.thread = thread;
+        place.session = session;
+        var w: Writer = .fixed(&place.lasting);
+        session.lasting(session.context, &w) catch {
+            // The line cut off is ended, and a line says that more was left out.
+            const cut = "\n  ...\n";
+            w.end = place.lasting.len - cut.len;
+            @memcpy(place.lasting[w.end..], cut);
+            w.end = place.lasting.len;
+        };
+        place.lasting_len = w.end;
+        place.state.store(.running, .release);
+        return @intCast(i);
     }
     _ = unplaced.fetchAdd(1, .monotonic);
     return null;
 }
 
-/// The session at `place` ended.
+/// The session at `place` ended. Where a thread reads it, it waits until it is read.
 pub fn leave(place: Place) void {
-    if (place) |i| running[i].store(null, .release);
+    const i = place orelse return;
+    while (running[i].state.cmpxchgWeak(.running, .free, .release, .monotonic) != null) {
+        std.Thread.yield() catch {};
+    }
 }
 
 fn install() void {
@@ -134,9 +182,10 @@ pub fn write(w: *Writer) Writer.Error!void {
     const me = std.Thread.getCurrentId();
     var mine: usize = 0;
     var all: usize = 0;
-    for (&running) |*place| if (place.load(.acquire)) |session| {
+    for (&running) |*place| if (take(place)) {
+        defer place.state.store(.running, .release);
         all += 1;
-        if (session.thread == me) mine += 1;
+        if (place.thread == me) mine += 1;
     };
     if (all == 0) return;
     if (mine != 0) {
@@ -147,13 +196,22 @@ pub fn write(w: *Writer) Writer.Error!void {
             .{all},
         );
     }
-    for (&running) |*place| if (place.load(.acquire)) |session| {
-        if (mine != 0 and session.thread != me) continue;
-        try session.name(session.context, w);
+    // A session entered since is named too, and one that left since is not.
+    for (&running) |*place| if (take(place)) {
+        defer place.state.store(.running, .release);
+        if (place.thread == me) {
+            try place.session.name(place.session.context, w);
+        } else if (mine == 0) try w.writeAll(place.lasting[0..place.lasting_len]);
     };
     const more = unplaced.load(.monotonic);
     if (more != 0) try w.print("  {d} more sessions were entered with no place to be named from\n", .{more});
     try w.writeAll("\n");
+}
+
+/// Takes the place of a session that runs, to read it: true where one runs there. The reader
+/// gives it back by storing `running`.
+fn take(place: *Entry) bool {
+    return place.state.cmpxchgStrong(.running, .reading, .acquire, .monotonic) == null;
 }
 
 /// The buffer and then `data`, by `write(2)` to the standard error.
@@ -186,39 +244,50 @@ fn toStderr(bytes: []const u8) void {
     }
 }
 
-test "the sessions of the calling thread are named, and all of them where it has none" {
+test "the sessions of the calling thread are named, and what lasts of all of them where it has none" {
     const Named = struct {
         text: []const u8,
+        /// What changes as the session runs, which only its own thread reads.
+        now: []const u8 = "",
 
         fn name(context: *const anyopaque, w: *Writer) Writer.Error!void {
+            const n: *const @This() = @ptrCast(@alignCast(context));
+            try w.print("  {s} {s}\n", .{ n.text, n.now });
+        }
+
+        fn lasting(context: *const anyopaque, w: *Writer) Writer.Error!void {
             const n: *const @This() = @ptrCast(@alignCast(context));
             try w.print("  {s}\n", .{n.text});
         }
     };
-    var buffer: [512]u8 = undefined;
+    var buffer: [4096]u8 = undefined;
 
     var w: Writer = .fixed(&buffer);
     try write(&w);
     try std.testing.expectEqualStrings("", w.buffered());
 
-    const here: Named = .{ .text = "here" };
-    var mine: Session = .{ .context = &here, .name = Named.name };
+    var here: Named = .{ .text = "here" };
+    const mine: Session = .{ .context = &here, .name = Named.name, .lasting = Named.lasting };
+    const me = std.Thread.getCurrentId();
     const first = enter(&mine);
-    defer leave(first);
+    here.now = "now";
     const there: Named = .{ .text = "there" };
-    var other: Session = .{ .context = &there, .name = Named.name };
-    const second = enter(&other);
+    const other: Session = .{ .context = &there, .name = Named.name, .lasting = Named.lasting };
     // As a session another thread entered: no thread has the id of this one and one more.
-    other.thread = mine.thread +% 1;
+    const second = enterOn(&other, me +% 1);
 
     w = .fixed(&buffer);
     try write(&w);
     try std.testing.expectEqualStrings(
-        "\nuim: the process ends in a session of the simulator, on its thread:\n  here\n\n",
+        "\nuim: the process ends in a session of the simulator, on its thread:\n  here now\n\n",
         w.buffered(),
     );
 
-    mine.thread = other.thread;
+    // As though both were entered elsewhere: what they wrote as they were entered, in the order
+    // of their places.
+    leave(first);
+    const first_elsewhere = enterOn(&mine, me +% 2);
+    here.now = "later";
     w = .fixed(&buffer);
     try write(&w);
     try std.testing.expectEqualStrings(
@@ -227,9 +296,16 @@ test "the sessions of the calling thread are named, and all of them where it has
         w.buffered(),
     );
 
+    // What lasts of a session is cut where the table holds no more of it.
     leave(second);
-    mine.thread = std.Thread.getCurrentId();
+    const xs: [2 * lasting_bytes]u8 = @splat('x');
+    const long: Named = .{ .text = &xs };
+    const longer: Session = .{ .context = &long, .name = Named.name, .lasting = Named.lasting };
+    const third = enterOn(&longer, me +% 1);
     w = .fixed(&buffer);
     try write(&w);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "there") == null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "x\n  ...\n") != null);
+    leave(third);
+    leave(first_elsewhere);
 }

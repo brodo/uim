@@ -1347,10 +1347,13 @@ the library's while it runs, by one compare and swap, with a function that write
 - **Which sessions.** Those the thread that ends the process entered: a seed of an exploration
   runs on a thread of its own, and a session on a scheduler has every task on the thread that
   entered it. Where that thread entered none, every session that runs is written: a session
-  through a host on real threads fails on the host's core thread or an executor's. Its history
-  is then read under the session's lock where that comes free within a short time, and without
-  it where not, as the thread that ends the process may hold it. A table of 64 sessions is
-  kept; one entered beyond them is counted and not named.
+  through a host on real threads fails on the host's core thread or an executor's. No thread
+  reads what another may change: a session is read in full by the thread that entered it, and
+  a thread that did not enter it reads what the session wrote into the table as it was entered,
+  its kind, its seed, the call, the effects it answers as the shell and the file it keeps its
+  history in, which stays the table's until the session leaves; a session that leaves while it
+  is read waits for the read to end. A table of 64 sessions is kept, with 1536 bytes of each;
+  one entered beyond them is counted and not named, and what is longer is cut.
 - **What names each kind,** after its kind and its seed:
   - a session on a scheduler: the call `courseScheduledWith(gpa, &maker, seed, budget,
     options)`, or `courseTurns` with its turns where it has more than one, which takes the same
@@ -1362,13 +1365,15 @@ the library's while it runs, by one compare and swap, with a function that write
     the round of that number, and its session as above, its turns written with their places and
     seeds; what each turn knew is not printed: the file a round keeps its history in holds it
     (**Kept in a file**, below).
-  - a session on real threads: its history, for reading, and the call that runs its seed on a
-    scheduler, `simulateScheduled(gpa, &maker, seed, budget)`, which takes a course of its own
-    and may not reach the assertion. What runs it again is the file it keeps its history in,
-    where it keeps one (`simulateHostedKeeping`).
+  - a session on real threads: the call that runs its seed on a scheduler,
+    `simulateScheduled(gpa, &maker, seed, budget)`, which takes a course of its own and may not
+    reach the assertion, and the effects it answers as the shell. Its history is the host's
+    threads' to change as its own thread waits, so it is not read: what runs the session again
+    is the file it keeps its history in (`simulateHostedKeeping`), and one that keeps none says
+    so.
   - `replayHosted`: the entry it ran, and the entries up to it. The caller has the history.
 
-  A session that keeps its history in a file names the file beside its history.
+  A session that keeps its history in a file names the file.
 - **Checked.** The build runs `test/ends_in_session.zig`, a program whose app core asserts what
   the third put of a session breaks, once for each kind, and expects the signal, Zig's panic
   line and the session's name on its standard error; `test/ends_in_session_panic.zig` is the

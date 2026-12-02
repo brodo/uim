@@ -5180,8 +5180,10 @@ pub fn Simulation(comptime M: type) type {
             /// number.
             const Round = struct { seed: u64, budget: Budget, number: usize };
 
+            /// Enters the session, once all that lasts of it is set: its kind, its seed, the effects
+            /// it answers as the shell and the file it keeps its history in.
             fn enter(n: *Named) void {
-                n.entered = .{ .context = n, .name = name };
+                n.entered = .{ .context = n, .name = name, .lasting = lasting };
                 n.place = sessions.enter(&n.entered);
             }
 
@@ -5189,14 +5191,41 @@ pub fn Simulation(comptime M: type) type {
                 sessions.leave(n.place);
             }
 
+            /// What names the session for the thread that entered it. A session on real threads
+            /// is changed by the host's threads as its own waits, and is named by what lasts of
+            /// it alone.
             fn name(context: *const anyopaque, w: *std.Io.Writer) std.Io.Writer.Error!void {
                 const n: *const Named = @ptrCast(@alignCast(context));
+                try n.head(w, true);
+                switch (n.kind) {
+                    .threads => {},
+                    .scheduled => try n.history(w),
+                    .replay_hosted => |k| {
+                        try w.writeAll("  the entries up to it:\n");
+                        for (k.entries[0..@min(k.at, k.entries.len)]) |entry| try w.print("    {f}\n", .{entry});
+                    },
+                }
+            }
+
+            /// What names the session and stays as it runs, for a thread that did not enter it.
+            fn lasting(context: *const anyopaque, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                const n: *const Named = @ptrCast(@alignCast(context));
+                try n.head(w, false);
+            }
+
+            /// The kind, the seed, the call that runs the session again, the effects it answers
+            /// as the shell and the file it keeps its history in: what stays as it runs, and for
+            /// the thread that entered it (`own`), the entry a replay runs.
+            fn head(n: *const Named, w: *std.Io.Writer, own: bool) std.Io.Writer.Error!void {
                 switch (n.kind) {
                     .threads => |k| {
                         try w.print("  a session through a host on real threads, seed {d}\n", .{n.seed});
                         try w.print("  on threads the seed may take another course; on a scheduler it runs by: " ++
                             "simulateScheduled(gpa, &maker, {d}, {d}), a course of its own\n", .{ n.seed, k.budget });
-                        try n.history(w);
+                        try n.shells(w);
+                        if (n.kept == null) try w.writeAll("  its history is read by no other thread as it " ++
+                            "runs: simulateHostedKeeping writes it to a file as it goes, which a later process " ++
+                            "replays\n");
                     },
                     .scheduled => |k| {
                         if (k.round) |r| {
@@ -5235,18 +5264,28 @@ pub fn Simulation(comptime M: type) type {
                         });
                         try writeOptions(w, k.options);
                         try w.writeAll(")\n");
-                        try n.history(w);
+                        try n.shells(w);
                     },
                     .replay_hosted => |k| {
-                        try w.print("  a replay of a history of {d} entries on one thread, at entry {d}\n", .{
-                            k.entries.len,
-                            k.at,
-                        });
-                        try w.writeAll("  it runs again by: replayHosted(gpa, &maker, history), with its history\n");
-                        try w.writeAll("  the entries up to it:\n");
-                        for (k.entries[0..@min(k.at, k.entries.len)]) |entry| try w.print("    {f}\n", .{entry});
+                        try w.print("  a replay of a history of {d} entries on one thread", .{k.entries.len});
+                        if (own) try w.print(", at entry {d}", .{k.at});
+                        try w.writeAll("\n  it runs again by: replayHosted(gpa, &maker, history), with its history\n");
                     },
                 }
+                if (n.kept) |file| try w.print("  its history is written to the file {s} as it goes: readKept " ++
+                    "reads it back, and replayHosted replays it\n", .{file});
+            }
+
+            /// The effects the session through a host answers as the shell, drawn as it began.
+            fn shells(n: *const Named, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                const s = n.hosted orelse return;
+                try w.writeAll("  the effects it answers as the shell:");
+                var none = true;
+                for (s.shells, 0..) |shell, i| if (shell) {
+                    none = false;
+                    try w.print(" {t}", .{@as(M.Effect, @fromBackingInt(@intCast(i)))});
+                };
+                try w.writeAll(if (none) " none\n" else "\n");
             }
 
             fn writeBudget(w: *std.Io.Writer, budget: Budget) std.Io.Writer.Error!void {
@@ -5277,33 +5316,16 @@ pub fn Simulation(comptime M: type) type {
                 try w.writeAll(" }");
             }
 
-            /// The history of the session through a host. On real threads it is read under
-            /// the session's lock, which is kept, where it comes free within a short time: the
-            /// thread that ends the process may hold it.
+            /// The features and the history of a session on a scheduler, whose tasks all run on
+            /// the thread that reads them.
             fn history(n: *const Named, w: *std.Io.Writer) std.Io.Writer.Error!void {
-                if (n.kept) |file| try w.print("  its history is written to the file {s} as it goes: readKept " ++
-                    "reads it back, and replayHosted replays it\n", .{file});
                 const s = n.hosted orelse return w.writeAll("  it has not begun\n");
                 if (n.sim) |sim| try w.print("  its features{s}: {f}\n", .{
                     if (sim.options.swarm.messages == null) "" else " now",
                     sim.features,
                 });
-                try w.writeAll("  the effects it answers as the shell:");
-                var none = true;
-                for (s.shells, 0..) |shell, i| if (shell) {
-                    none = false;
-                    try w.print(" {t}", .{@as(M.Effect, @fromBackingInt(@intCast(i)))});
-                };
-                try w.writeAll(if (none) " none\n" else "\n");
-                const locked = s.scheduled != null or for (0..2000) |_| {
-                    if (s.mutex.tryLock()) break true;
-                    std.Thread.yield() catch {};
-                } else false;
                 const entries = s.history.items;
-                try w.print("  its history, {d} entries{s}, the last the newest:\n", .{
-                    entries.len,
-                    if (locked) "" else ", read while its lock was held",
-                });
+                try w.print("  its history, {d} entries, the last the newest:\n", .{entries.len});
                 for (entries) |entry| try w.print("    {f}\n", .{entry});
             }
         };

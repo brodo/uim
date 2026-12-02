@@ -140,19 +140,20 @@ pub fn build(b: *std.Build) void {
                     "  it runs again by: replayHosted(gpa, &maker, history), with its history\n",
                 "      execute Put #3 at step 1\n      check\n    result of #3 at step 1\n\n",
             } },
-            // On the host's core thread, which entered no session.
+            // On the host's core thread, which entered no session: what lasts of the session.
             .{ .root = "test/ends_in_session.zig", .kind = "threads", .names = &.{
                 "panic: reached unreachable code",
                 "\nuim: the process ends on a thread that entered no session of the simulator; 1 ran:\n" ++
                     "  a session through a host on real threads, seed 1\n" ++
                     "  on threads the seed may take another course; on a scheduler it runs by: " ++
-                    "simulateScheduled(gpa, &maker, 1, 60), a course of its own\n",
-                "entries, the last the newest:\n    start, seed 1, the world's 14971601782005023387\n",
-                "    result of #3 at step 1\n\n",
+                    "simulateScheduled(gpa, &maker, 1, 60), a course of its own\n" ++
+                    "  the effects it answers as the shell:",
+                "  its history is read by no other thread as it runs: simulateHostedKeeping writes it to a " ++
+                    "file as it goes, which a later process replays\n\n",
             } },
             // With the simulator's panic handler in the program's root: named before the panic.
             .{ .root = "test/ends_in_session_panic.zig", .kind = "threads", .names = &.{
-                "    result of #3 at step 1\n\nthread ",
+                "which a later process replays\n\nthread ",
                 "panic: reached unreachable code",
             } },
         }) |case| {
