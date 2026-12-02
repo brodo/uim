@@ -202,9 +202,12 @@ The API of each part is described at the top of its file and on its declarations
   threads and a round of an exploration write their history to a file as they go (`Keep`), which
   a process an assertion ended leaves, and which a later one reads back (`readKept`), replays,
   holding each message to the check of what it led to, and runs again by the round's turns,
-  with what each knew. A violation is made shorter by replays (`shrinkHosted`): after
-  measuring how often a replay of the whole comes to it again, it leaves out a round's turns and
-  then runs of messages while the same invariant still fails. A way of a route has a point where some
+  with what each knew; a replay from a file that takes another course where the file holds what
+  a log holds of a value, as of a secret, says so (`Kept.replay`). A violation is made shorter by
+  replays (`shrinkHosted`): after measuring how often a replay of the whole comes to it again, it
+  leaves out a round's turns, a script's round's too, and then runs of messages while the same
+  invariant still fails, handing out the ids of calls, runs and windows anew, so a call left out
+  shifts none that a later message names. A way of a route has a point where some
   place takes it, tried at compile time, and a maker names the points no round can reach, which
   an exploration takes as settled and holds against every round. A session that kept every
   invariant is replayed through its message log on a fresh core of its maker, and the first

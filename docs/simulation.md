@@ -413,13 +413,16 @@ session on real threads with `S.simulateHostedKeeping(gpa, io, &maker, seed, bud
 an exploration with `.keep = keep` in its budget, where `keep` is `.{ .io = io, .dir = dir }`. A
 session that ends at a violation leaves `history-<seed>.jsonl` (`history-round-of-<seed>.jsonl`
 for a round) in `dir`, and one an assertion ends leaves it as far as it came; `S.readKept` reads
-it back, `S.replayHosted` replays its history, and a round's turns, with what each knew, run it
-again with `S.courseTurns`. A replay whose core or world answers otherwise than the file holds
-ends at the entry where the two part.
+it back, `kept.replay(gpa, &maker)` replays its history, and a round's turns, with what each
+knew, run it again with `S.courseTurns`. A replay whose core or world answers otherwise than the
+file holds ends at the entry where the two part. A file holds what a log holds of a value, so a
+secret is `"•"` there: where a core or a world answered by a secret's letters, the replay ends
+where the two part and says so.
 
 `S.shrinkHosted(gpa, &maker, &violation, .{})` makes a violation's history shorter: it replays
 the whole a few times to see how often the violation comes again, then leaves out a round's
-turns and runs of messages while the same invariant still fails, and returns the shortest
+turns and runs of messages while the same invariant still fails, each replay handing out the ids
+of calls, runs and windows anew, and returns the shortest
 history it found (`Shrunk`), which replays to it and `S.writeKept` writes as a kept history.
 
 **A request that changed while its call ran** is a violation of its own, which names the call:

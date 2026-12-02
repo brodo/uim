@@ -1326,17 +1326,25 @@ not compile, and a test asks first and is skipped:
   needs an order of threads, it tries each shorter history as often as brings it to the
   invariant 19 times in 20 where it can, at most 16 times. A round's violation first leaves out
   the turns after the first, one at a time from the last, where the session of the rest
-  (`courseTurns`) comes to the invariant with a history no longer. Then it leaves out messages,
+  (`courseTurns`, or `courseScriptTurns` after the script the round took first, whose turns
+  count from its end) comes to the invariant with a history no longer. Then it leaves out messages,
   each with the hooks of the world that follow it, in runs that halve from half the messages
   down to one, the start never, and keeps a history without a run where its replay still comes
   to the invariant, up to where it does. A single message is also left out alone, its hooks kept:
   those that follow a message may be of a call another message made, as an executor's that ran
   on while the session sent something else. Where a single message went, the runs are tried
   again from the longest, as messages that only go together, a view opened and closed again
-  before a message sent stale to the revision between, may go now. A replay of a history with entries left out sends an
-  action and an edit at the revision their window shows then, as the session would on the view
-  before it, but one sent stale on purpose, and reads no check of a message; a message that
-  names a call by its id stays as it is, so a run that leaves out a call before it is kept. Once
+  before a message sent stale to the revision between, may go now. A replay of a history with
+  entries left out sends an action and an edit at the revision their window shows then, as the
+  session would on the view before it, but one sent stale on purpose, and reads no check of a
+  message. It hands out the ids of the calls, the runs of sources and the windows anew, as the
+  runtime does, one after the other: an entry that names one, a message or a hook of the world,
+  names the one the same message made at the same place among those it made, which the replay
+  before learned of each message, and none, 0, where the message that made it was left out. So
+  a run that leaves out a call before a message that names a later call by its id goes too
+  (`test/history_test.zig`: a session of puts and peeks comes to its start, a put and its
+  result). The words of what the session sent, in a line of the history, keep the ids of the
+  session. Once
   no run can go, it replays the result once more, writing the check of what each message leads
   to and the revision it went at, so it replays with its checks held, and is written as a kept
   history (`writeKept`). `Shrunk` holds it with how often the whole came to the invariant, how
@@ -1479,15 +1487,20 @@ assertion that ends the process leaves it:
   session records it, `own`, the answer its own message must lead to, and `check`, the hash of
   each part of what a message led to, each of an entry by its place, as the session learns
   them, and `end`, the problem it ended at or null, where it ended. A value is written as a
-  message log writes it (§5.2), so a `uim.Secret` is `"•"`: a world that answers by more of a
-  value than its `logged` keeps replays otherwise from a file. It is a form of the simulator's
+  message log writes it (§5.2), so a `uim.Secret` is `"•"`, and a file never holds a secret: a
+  world that answers by more of a value than its `logged` keeps replays otherwise from a file,
+  and no replay from it can come to the answer the session had. It is a form of the simulator's
   own, beside the log of §5.2, whose lines hold the runtime's messages alone: a history holds
   the world's hooks, the seeds of its changes, what each message of the session's must lead to,
   and a round's turns.
 - **Reading back.** `readKept(gpa, text)` reads it up to its last whole line, a line an
   assertion cut off left out, refuses one of another machine (`error.OtherMachine`) and one
   without its head (`error.NoFirstLine`), and returns the head, the history and how it ended
-  (`Kept`). `replayHosted` replays the history; `courseTurns` with the head's turns, budget and
+  (`Kept`), with the first entry that holds a value of a type that declares `logged`
+  (`Kept.hides`). `kept.replay(gpa, &maker)` replays the history as `replayHosted` does, and
+  where the replay takes another course from that entry on, its violation says that the file
+  holds what a log holds of such a value, and that an app core or a world that answered by more
+  of it answers otherwise from the file. `courseTurns` with the head's turns, budget and
   options runs a round again, with what each turn knew, and no exploration. `writeKept` writes a
   violation's history in the same form.
 - **Another course.** Each message of a history holds the check of what it led to, the hashes a

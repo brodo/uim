@@ -9001,11 +9001,61 @@ pub fn Simulation(comptime M: type) type {
             /// How it ended; null where the file ends before, as where an assertion ended the
             /// process: its last entry is then the one it ended in.
             ended: ?KeptEnd,
+            /// The first entry, counted from 1, that holds a value of a type that declares
+            /// `logged`, such as a `uim.Secret`, of which the file holds what a log holds: a
+            /// message or the request of an effect. Null where none does.
+            hides: ?usize = null,
 
             pub fn deinit(k: Kept) void {
                 k.arena.deinit();
             }
+
+            /// Replays the history as `replayHosted` does. Where the replay takes another course
+            /// than the history holds, at or after the entry that `hides` names, its violation
+            /// says so: an app core or a world that answered by more of the value than the file
+            /// holds answered otherwise in the session, and no replay from the file comes to the
+            /// same answer, as the file never holds a secret.
+            pub fn replay(k: *const Kept, gpa: Allocator, maker: anytype) !?HostedViolation {
+                var reached: PointSet = .{};
+                return replayOn(gpa, maker, k.history, &reached, .{ .hides = k.hides });
+            }
         };
+
+        /// Does `x` hold a value of a type that declares `logged` (`typed.logged`), of which a log,
+        /// and a history kept in a file, hold what `logged` keeps?
+        fn holdsLogged(x: anytype) bool {
+            const T = @TypeOf(x);
+            switch (@typeInfo(T)) {
+                .@"struct" => |s| {
+                    if (comptime std.meta.hasFn(T, "logged")) return true;
+                    inline for (s.field_names) |name| if (holdsLogged(@field(x, name))) return true;
+                    return false;
+                },
+                .@"union" => |u| {
+                    if (comptime std.meta.hasFn(T, "logged")) return true;
+                    if (u.tag_type == null) return false;
+                    switch (x) {
+                        inline else => |case| return holdsLogged(case),
+                    }
+                },
+                .@"enum" => return comptime std.meta.hasFn(T, "logged"),
+                .optional => return if (x) |value| holdsLogged(value) else false,
+                .pointer => |p| switch (p.size) {
+                    .slice => {
+                        if (p.child == u8 or comptime typed.impossible(p.child)) return false;
+                        for (x) |item| if (holdsLogged(item)) return true;
+                        return false;
+                    },
+                    .one => return holdsLogged(x.*),
+                    else => return false,
+                },
+                .array => {
+                    for (x) |item| if (holdsLogged(item)) return true;
+                    return false;
+                },
+                else => return false,
+            }
+        }
 
         pub const ReadKeptError = message_log.ReadError || error{ OtherMachine, EntryOutOfRange };
 
@@ -9057,11 +9107,20 @@ pub fn Simulation(comptime M: type) type {
                     .end => ended = try message_log.valueOf(KeptEnd, a, value),
                 }
             }
+            const hides: ?usize = for (history.items, 1..) |entry, n| {
+                const holds = switch (entry) {
+                    .message => |message| holdsLogged(message.input),
+                    .execute => |x| if (comptime has_effects) holdsLogged(x.effect) else unreachable,
+                    else => false,
+                };
+                if (holds) break n;
+            } else null;
             return .{
                 .arena = arena,
                 .head = head orelse return error.NoFirstLine,
                 .history = history.items,
                 .ended = ended,
+                .hides = hides,
             };
         }
 
@@ -9084,8 +9143,19 @@ pub fn Simulation(comptime M: type) type {
             history: []const HistoryEntry,
             reached: *PointSet,
         ) !?HostedViolation {
-            return replayOn(gpa, maker, history, reached, .held);
+            return replayOn(gpa, maker, history, reached, .{});
         }
+
+        /// How a replay goes about a history.
+        const How = struct {
+            checks: Checks = .held,
+            /// Where set, the ids of the calls, the runs and the windows the history names are
+            /// those the replay hands out (`Renumber`).
+            renumber: ?*Renumber = null,
+            /// The first entry of a history read from a file that holds a value the file holds
+            /// what a log holds of (`Kept.hides`).
+            hides: ?usize = null,
+        };
 
         /// How a replay holds the checks of a history's messages.
         const Checks = union(enum) {
@@ -9098,14 +9168,15 @@ pub fn Simulation(comptime M: type) type {
             written: []HistoryEntry,
         };
 
-        /// `replayHostedCounting`, with the checks of the messages as `checks` says.
+        /// `replayHostedCounting`, as `how` says.
         fn replayOn(
             gpa: Allocator,
             maker: anytype,
             history: []const HistoryEntry,
             reached: *PointSet,
-            held: Checks,
+            how: How,
         ) !?HostedViolation {
+            const renumber = how.renumber;
             const core = try maker.make(gpa);
             defer core.destroy();
             var sim: Simulator = .init(gpa, core.runtime, core.world, 0, .{});
@@ -9113,7 +9184,15 @@ pub fn Simulation(comptime M: type) type {
             defer reached.add(&sim.reached);
             sim.never = comptime namedBy(@TypeOf(maker.*));
             sim.listen();
-            var again: Replay = .{ .sim = &sim, .last_arena = .init(gpa), .checks = held };
+            var again: Replay = .{
+                .sim = &sim,
+                .last_arena = .init(gpa),
+                .checks = how.checks,
+                .renumber = renumber,
+                .hides = how.hides,
+            };
+            // The violation holds the entries as the replay sent them, with the ids it handed out.
+            const recorded = if (renumber) |n| n.out else history;
             defer again.last_arena.deinit();
             // The messages of the history are recorded as a log, which the replay is replayed
             // through once it kept every invariant, as the session was (`Options.replay_log`).
@@ -9127,7 +9206,7 @@ pub fn Simulation(comptime M: type) type {
                 named.kind.replay_hosted.at = n;
                 again.at = n;
                 again.run(entry) catch |e| switch (e) {
-                    error.Violation => return try HostedViolation.of(gpa, again.seed, sim.problem, history[0..n]),
+                    error.Violation => return try HostedViolation.of(gpa, again.seed, sim.problem, recorded[0..n]),
                     else => |other| return other,
                 };
             }
@@ -9135,7 +9214,7 @@ pub fn Simulation(comptime M: type) type {
             var arena: ArenaAllocator = .init(gpa);
             defer arena.deinit();
             const problem = try logged.replay(gpa, arena.allocator(), maker) orelse return null;
-            return try HostedViolation.of(gpa, again.seed, problem, history);
+            return try HostedViolation.of(gpa, again.seed, problem, recorded);
         }
 
         // ---- a violation made shorter ----
@@ -9204,13 +9283,15 @@ pub fn Simulation(comptime M: type) type {
         /// it tries each shorter history as often as makes it likely to come to it where it can.
         /// A violation of a round of an exploration first leaves out the round's turns after its
         /// first, one at a time, where the session of the rest comes to the same invariant
-        /// (`courseTurns`). Then it leaves out messages, each with the hooks of the world that
-        /// follow it, in runs that halve until a single message, where the replay without them
-        /// still comes to the invariant, and the history ends where it does; a single message
-        /// also alone, its hooks kept, and where one went, the runs from the longest again. What
-        /// it returns has
-        /// the check of what each of its messages leads to there, and replays to the same
-        /// invariant with the checks held. `violation` stays the caller's.
+        /// (`courseTurns`, or `courseScriptTurns` after the script the round took first). Then
+        /// it leaves out messages, each with the hooks of the world that follow it, in runs that
+        /// halve until a single message, where the replay without them still comes to the
+        /// invariant, and the history ends where it does; a single message also alone, its hooks
+        /// kept, and where one went, the runs from the longest again. A replay without them
+        /// hands out the ids of the calls, the runs and the windows anew, and an entry that
+        /// names one names the one the same message made (`Renumber`). What it returns has the
+        /// check of what each of its messages leads to there, and replays to the same invariant
+        /// with the checks held. `violation` stays the caller's.
         pub fn shrinkHosted(
             gpa: Allocator,
             maker: anytype,
@@ -9225,7 +9306,9 @@ pub fn Simulation(comptime M: type) type {
             best.kept = null;
 
             // The turns of a round, one at a time, from the last.
-            if (comptime Scheduled.supported) if (violation.round) |round| if (round.script == null) {
+            if (comptime Scheduled.supported) if (violation.round) |round| {
+                // A round that took a script first runs it again, and its turns count from its end.
+                const script: ?*const Script = if (round.script) |s| &scriptsOf(@TypeOf(maker.*))[s] else null;
                 var turns: std.ArrayList(Turn) = .empty;
                 defer turns.deinit(gpa);
                 try turns.appendSlice(gpa, round.turns);
@@ -9234,7 +9317,10 @@ pub fn Simulation(comptime M: type) type {
                     i -= 1;
                     const left = turns.orderedRemove(i);
                     replays += 1;
-                    const course = try courseTurns(gpa, maker, turns.items, round.messages, round.options);
+                    const course = if (script) |s|
+                        try courseScriptTurns(gpa, maker, s, turns.items, round.messages, round.options)
+                    else
+                        try courseTurns(gpa, maker, turns.items, round.messages, round.options);
                     if (course.problem != null and sameInvariant(problem, course.problem.?) and
                         course.history.len <= best.history.len)
                     {
@@ -9249,19 +9335,19 @@ pub fn Simulation(comptime M: type) type {
 
             // How often the whole comes to it again.
             var came_again: usize = 0;
-            var shortest: ?HostedViolation = null;
-            defer if (shortest) |s| s.deinit();
+            var shortest: ?Renumbered = null;
+            defer if (shortest) |s| s.deinit(gpa);
             for (0..shrinking.measure) |_| {
                 replays += 1;
-                const again = try replayIgnoring(gpa, maker, best.history) orelse continue;
-                if (sameInvariant(problem, again.problem)) {
+                const again = try replayIgnoring(gpa, maker, best.history, null) orelse continue;
+                if (sameInvariant(problem, again.violation.problem)) {
                     came_again += 1;
                     if (shortest == null) {
                         shortest = again;
                         continue;
                     }
                 }
-                again.deinit();
+                again.deinit(gpa);
             }
             if (came_again == 0) return null;
             // Tries enough that one comes to it at least 19 times in 20 where it can.
@@ -9273,13 +9359,13 @@ pub fn Simulation(comptime M: type) type {
 
             var cur = shortest.?;
             shortest = null;
-            defer cur.deinit();
+            defer cur.deinit(gpa);
             var scratch: ArenaAllocator = .init(gpa);
             defer scratch.deinit();
             var chunk: usize = std.math.maxInt(usize);
             search: while (true) {
                 _ = scratch.reset(.retain_capacity);
-                var units = try unitsOf(scratch.allocator(), cur.history);
+                var units = try unitsOf(scratch.allocator(), cur.violation.history);
                 if (units.len == 0) break;
                 chunk = @max(1, @min(chunk, units.len / 2));
                 var removed = false;
@@ -9297,22 +9383,28 @@ pub fn Simulation(comptime M: type) type {
                     const tried = if (chunk == 1 and units[i].end - units[i].begin > 1) spans[0..2] else spans[0..1];
                     const found = for (tried) |span| {
                         if (replays >= shrinking.most) break :search;
-                        const candidate = try a.alloc(HistoryEntry, cur.history.len - (span.end - span.begin));
-                        @memcpy(candidate[0..span.begin], cur.history[0..span.begin]);
-                        @memcpy(candidate[span.begin..], cur.history[span.end..]);
+                        const whole = cur.violation.history;
+                        const candidate = try a.alloc(HistoryEntry, whole.len - (span.end - span.begin));
+                        @memcpy(candidate[0..span.begin], whole[0..span.begin]);
+                        @memcpy(candidate[span.begin..], whole[span.end..]);
+                        // What each message left made where `cur` was replayed, by which its ids
+                        // are handed out anew.
+                        const before = try a.alloc(?Made, candidate.len);
+                        @memcpy(before[0..span.begin], cur.made[0..span.begin]);
+                        @memcpy(before[span.begin..], cur.made[span.end..whole.len]);
                         const shorter = for (0..tries) |_| {
                             replays += 1;
-                            const again = try replayIgnoring(gpa, maker, candidate) orelse continue;
-                            if (sameInvariant(problem, again.problem)) break again;
-                            again.deinit();
+                            const again = try replayIgnoring(gpa, maker, candidate, before) orelse continue;
+                            if (sameInvariant(problem, again.violation.problem)) break again;
+                            again.deinit(gpa);
                         } else null;
                         if (shorter) |s| break s;
                     } else null;
                     if (found) |shorter| {
-                        cur.deinit();
+                        cur.deinit(gpa);
                         cur = shorter;
                         removed = true;
-                        units = try unitsOf(a, cur.history);
+                        units = try unitsOf(a, cur.violation.history);
                     } else i += chunk;
                 }
                 if (!removed) {
@@ -9329,10 +9421,13 @@ pub fn Simulation(comptime M: type) type {
             // The checks of what its messages lead to now, and its replay with them held.
             var arena: ArenaAllocator = .init(gpa);
             defer arena.deinit();
-            const written = try arena.allocator().dupe(HistoryEntry, typed.clone(arena.allocator(), cur.history));
+            const written = try arena.allocator().dupe(
+                HistoryEntry,
+                typed.clone(arena.allocator(), cur.violation.history),
+            );
             var reached: PointSet = .{};
             replays += 1;
-            const refreshed = try replayOn(gpa, maker, written, &reached, .{ .written = written }) orelse
+            const refreshed = try replayOn(gpa, maker, written, &reached, .{ .checks = .{ .written = written } }) orelse
                 return null;
             errdefer refreshed.deinit();
             if (!sameInvariant(problem, refreshed.problem)) {
@@ -9348,10 +9443,41 @@ pub fn Simulation(comptime M: type) type {
             };
         }
 
-        /// A replay that reads no check of the history's messages.
-        fn replayIgnoring(gpa: Allocator, maker: anytype, history: []const HistoryEntry) !?HostedViolation {
+        /// A violation a replay came to, and what each message of its history made in the replay.
+        const Renumbered = struct {
+            violation: HostedViolation,
+            /// By entry of the violation's history, null for a hook; as long as the history
+            /// replayed, which may be longer.
+            made: []?Made,
+
+            fn deinit(r: Renumbered, gpa: Allocator) void {
+                r.violation.deinit();
+                gpa.free(r.made);
+            }
+        };
+
+        /// A replay that reads no check of the history's messages and hands out the ids of the
+        /// calls, the runs and the windows anew (`Renumber`): `before` is what each message made
+        /// where the history was replayed before, null for a whole history.
+        fn replayIgnoring(
+            gpa: Allocator,
+            maker: anytype,
+            history: []const HistoryEntry,
+            before: ?[]const ?Made,
+        ) !?Renumbered {
+            const now = try gpa.alloc(?Made, history.len);
+            errdefer gpa.free(now);
+            @memset(now, null);
+            const out = try gpa.alloc(HistoryEntry, history.len);
+            defer gpa.free(out);
+            var renumber: Renumber = .{ .before = before, .now = now, .out = out };
             var reached: PointSet = .{};
-            return replayOn(gpa, maker, history, &reached, .ignored);
+            const how: How = .{ .checks = .ignored, .renumber = &renumber };
+            const found = try replayOn(gpa, maker, history, &reached, how) orelse {
+                gpa.free(now);
+                return null;
+            };
+            return .{ .violation = found, .made = now };
         }
 
         /// The entries of a message and of the hooks of the world that follow it, up to the next.
@@ -9374,6 +9500,83 @@ pub fn Simulation(comptime M: type) type {
             return out.items;
         }
 
+        /// The ids the runtime hands out next, of calls, of runs of sources and of windows, each
+        /// one more than the last it handed out.
+        const Ids = struct {
+            calls: u64,
+            runs: u64,
+            windows: u64,
+
+            fn of(rt: *const Rt) Ids {
+                return .{ .calls = rt.next_id, .runs = rt.next_run, .windows = rt.next_window };
+            }
+        };
+
+        /// What a message made: the ids from `from` up to `to`, as the runtime handed them out
+        /// while it handled the message.
+        const Made = struct { from: Ids, to: Ids };
+
+        /// A replay that hands out the ids of the calls, the runs and the windows anew: a history
+        /// some entries were left out of names those its messages made by the ids the session
+        /// handed out, and a message left out shifts every id made after it. Each id the history
+        /// names is that of the one the same message made at the same place among those it made,
+        /// as the replay hands it out; 0, which names none, where no message of the history made
+        /// it, or the message makes fewer now.
+        const Renumber = struct {
+            /// What each message of the history made where it was recorded, by its entry, null
+            /// for a hook: null where the history is whole, and names the ids the replay hands out.
+            before: ?[]const ?Made,
+            /// What each message makes in the replay.
+            now: []?Made,
+            /// The entries, each with the ids the replay hands out, as it replays them.
+            out: []HistoryEntry,
+
+            fn id(n: *const Renumber, comptime field: []const u8, x: u64) u64 {
+                const before = n.before orelse return x;
+                for (before, n.now) |was, is| {
+                    const w = was orelse continue;
+                    const from = @field(w.from, field);
+                    if (x < from or x >= @field(w.to, field)) continue;
+                    const made = is orelse return 0;
+                    const at = @field(made.from, field) + (x - from);
+                    return if (at < @field(made.to, field)) at else 0;
+                }
+                return 0;
+            }
+
+            fn window(n: *const Renumber, x: ?u64) ?u64 {
+                return if (x) |w| n.id("windows", w) else null;
+            }
+
+            /// `given` with the ids the replay hands out.
+            fn entry(n: *const Renumber, given: HistoryEntry) HistoryEntry {
+                var e = given;
+                switch (e) {
+                    .message => |*message| switch (message.input) {
+                        .send => |*x| x.window = n.window(x.window),
+                        .edit => |*x| x.window = n.id("windows", x.window),
+                        .resolve => |*x| x.id = n.id("calls", x.id),
+                        .progress => |*x| x.id = n.id("calls", x.id),
+                        .cancel => |*x| x.* = n.id("calls", x.*),
+                        .start_task => |*x| x.window = n.window(x.window),
+                        .post => |*x| x.run = n.id("runs", x.run),
+                        .post_task => |*x| x.run = n.id("runs", x.run),
+                        .end_run => |*x| x.run = n.id("runs", x.run),
+                        .refuse => |*x| x.window = n.window(x.window),
+                        .start, .notify, .refresh => {},
+                    },
+                    .execute => |*x| if (comptime has_effects) {
+                        x.id = n.id("calls", x.id);
+                    } else unreachable,
+                    .fail => |*x| x.id = n.id("calls", x.id),
+                    .cancel => |*x| x.id = n.id("calls", x.id),
+                    .post => |*x| x.run = n.id("runs", x.run),
+                    .start, .calls, .change, .check => {},
+                }
+                return e;
+            }
+        };
+
         /// The replay of the history of a hosted session.
         const Replay = struct {
             sim: *Simulator,
@@ -9386,13 +9589,35 @@ pub fn Simulation(comptime M: type) type {
             at: usize = 0,
             /// What it does with the check each message's entry holds.
             checks: Checks = .held,
+            /// Where set, the ids of the calls, the runs and the windows the history names are
+            /// those the replay hands out (`Renumber`).
+            renumber: ?*Renumber = null,
+            /// `How.hides`.
+            hides: ?usize = null,
 
-            fn run(r: *Replay, entry: HistoryEntry) Err!void {
+            /// What a replay that takes another course than its history holds says besides,
+            /// where the history was read from a file and an entry up to here holds a value the
+            /// file holds less of (`Kept.hides`).
+            fn hidden(r: *const Replay, a: Allocator) Allocator.Error![]const u8 {
+                const from = r.hides orelse return "";
+                if (r.at < from) return "";
+                return std.fmt.allocPrint(a, "; the history was read from a file, which holds of a value such " ++
+                    "as a secret what a log holds, from its entry {d} on: an app core or a world that answered " ++
+                    "by more of it answers otherwise in a replay from the file", .{from});
+            }
+
+            fn run(r: *Replay, given: HistoryEntry) Err!void {
                 const sim = r.sim;
                 const rt = sim.rt;
                 const world = sim.world;
                 _ = sim.scratch.reset(.retain_capacity);
                 const a = sim.scratch.allocator();
+                const entry = if (r.renumber) |n| n.entry(given) else given;
+                if (r.renumber) |n| n.out[r.at - 1] = entry;
+                const made_from: Ids = .of(rt);
+                defer if (r.renumber) |n| if (entry == .message) {
+                    n.now[r.at - 1] = .{ .from = made_from, .to = .of(rt) };
+                };
                 switch (entry) {
                     .start => |s| {
                         r.seed = s.seed;
@@ -9401,6 +9626,7 @@ pub fn Simulation(comptime M: type) type {
                     .message => |message| {
                         const input = r.rebased(message);
                         if (r.checks == .written) r.checks.written[r.at - 1].message.input = input;
+                        if (r.renumber) |n| n.out[r.at - 1].message.input = input;
                         sim.hear(input, r.last);
                         const ev = input.to(rt);
                         const started = rt.takeStarted();
@@ -9411,8 +9637,8 @@ pub fn Simulation(comptime M: type) type {
                             .held => if (message.check) |check| {
                                 if (Log.Check.differs(check, .of(led))) |part| return sim.violate(
                                     "replayed, the message of entry {d} led otherwise than in its history, in " ++
-                                        "its {t}: the replay takes another course from there",
-                                    .{ r.at, part },
+                                        "its {t}: the replay takes another course from there{s}",
+                                    .{ r.at, part, try r.hidden(a) },
                                 );
                             },
                             .ignored => {},
@@ -9450,8 +9676,9 @@ pub fn Simulation(comptime M: type) type {
                             .subject = x.subject,
                             .told = x.told_to_stop,
                         }, &aiming);
-                        const otherwise = "replayed, the effect at step {d} of #{d} ended otherwise";
-                        if (!typed.eql(outcome, x.outcome)) return sim.violate(otherwise, .{ x.step, x.id });
+                        const otherwise = "replayed, the effect at step {d} of #{d} ended otherwise{s}";
+                        if (!typed.eql(outcome, x.outcome))
+                            return sim.violate(otherwise, .{ x.step, x.id, try r.hidden(a) });
                         sim.effectEnded(std.meta.activeTag(x.effect), outcome);
                     },
                     .fail => |x| {
