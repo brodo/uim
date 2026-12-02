@@ -36,6 +36,7 @@ const Alignment = std.mem.Alignment;
 const Io = std.Io;
 const fiber = Io.fiber;
 const guard = @import("guard.zig");
+const host = @import("host.zig");
 
 pub const Scheduled = struct {
     gpa: Allocator,
@@ -124,6 +125,9 @@ pub const Scheduled = struct {
         closure_alignment: Alignment = .@"1",
         /// The next of `Scheduled.ended`.
         next_ended: ?*Task = null,
+        /// The host whose core thread the task is, which the host reads from a variable of the
+        /// thread: it is the task's while it runs (`host.swapCoreThread`).
+        core_thread: ?*const anyopaque = null,
     };
 
     const State = union(enum) {
@@ -457,6 +461,7 @@ pub const Scheduled = struct {
         s.switches += 1;
         s.course = std.hash.Wyhash.hash(s.course, std.mem.asBytes(&next.id));
         s.current = next;
+        prev.core_thread = host.swapCoreThread(next.core_thread);
         _ = fiber.contextSwitch(&.{ .old = &prev.context, .new = &next.context });
         s.reap();
     }

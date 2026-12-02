@@ -668,11 +668,13 @@ const Fixture = struct {
         shell_push: bool = false,
         /// The shell runs Load, which has no route then.
         shell_load: bool = false,
+        /// The host's threads, and what the test waits through.
+        io: Io = std.testing.io,
     };
 
     fn create(config: Config) !*Fixture {
         const gpa = std.testing.allocator;
-        const io = std.testing.io;
+        const io = config.io;
         const f = try gpa.create(Fixture);
         errdefer gpa.destroy(f);
         f.arena = .init(gpa);
@@ -1188,6 +1190,38 @@ test "slice answers from the core thread, and refuses to wait for itself" {
     try expectEqual(4, range.items[1].rows.n);
     try expect(try f.host.slice(arena.allocator(), main, .rows, 0, 1, 99) == null); // stale
 
+    f.recorder.slice_from_callback = f.host;
+    _ = f.host.notify(.{ .watcher = .{} });
+    _ = try f.recorder.next("\"external\":1");
+    try expectEqual(error.WouldDeadlock, f.recorder.slice_error.?);
+}
+
+test "on a scheduler, slice answers every task but the core thread's, and refuses that one" {
+    if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const scheduled = try uim.sim.Scheduled.create(gpa, 7, .{});
+    defer scheduled.destroy();
+    const io = scheduled.io();
+    const f = try Fixture.started(.{ .io = io });
+    defer f.destroy();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+
+    // The task of the thread that made the scheduler, which runs the test.
+    const range = (try f.host.slice(arena.allocator(), main, .rows, 3, 2, 1)).?;
+    try expectEqual(3, range.items[0].rows.n);
+
+    // A task the test starts, which the scheduler runs beside the core thread's.
+    const Other = struct {
+        fn ask(host: *Host, a: Allocator) Host.SliceError!?Host.Range {
+            return host.slice(a, main, .rows, 4, 1, null);
+        }
+    };
+    var other = try io.concurrent(Other.ask, .{ f.host, arena.allocator() });
+    const asked = (try other.await(io)).?;
+    try expectEqual(4, asked.items[0].rows.n);
+
+    // The core thread's task, in a callback, would wait for itself.
     f.recorder.slice_from_callback = f.host;
     _ = f.host.notify(.{ .watcher = .{} });
     _ = try f.recorder.next("\"external\":1");

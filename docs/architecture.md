@@ -1075,9 +1075,11 @@ seed gives (**On a scheduler**, below):
   abort names the session the task was of, as an assertion does (below); without it, the process
   ends by the fault's signal, and names nothing. The scheduler also looks at the word at each
   stack's end at each change of task, and panics where it was written: on a platform that
-  protects no memory, that is all that holds a stack to its end. The host's `slice` answers
-  `error.WouldDeadlock` to every task on it once the core thread runs, as it tells the core
-  thread by a variable of the thread.
+  protects no memory, that is all that holds a stack to its end. The host tells its core thread
+  by a variable of the thread, which the scheduler keeps for each task and swaps as it changes
+  from one task to another (`uim.host.swapCoreThread`): the host's `slice`, `waitUntil` and its
+  driver's waits answer `error.WouldDeadlock` on the core thread's task alone, and from any
+  other task wait for the core thread as from another thread (`test/scheduled_test.zig`).
 - **Turns.** A session on a scheduler takes turns (`Turn`): where it comes to choose its next
   message with `at` messages chosen, its generator, its features and the scheduler's generator
   become those of the turn's `seed`. Its first turn is at 0 and holds the seed it starts with, of

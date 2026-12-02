@@ -160,6 +160,19 @@ var every_state: u8 = 0;
 /// posts, and a runner that returned).
 pub const Sender = enum(u32) { shell = 0, executor = 1, runner = 2 };
 
+/// The host whose core thread runs on the calling thread, null for none: a call that would wait
+/// for that host's core thread returns `error.WouldDeadlock`.
+threadlocal var core_thread_of: ?*const anyopaque = null;
+
+/// For an `Io` whose tasks share a thread, as the simulator's scheduler does: a host's core
+/// thread is a task of it, and no other task is. The `Io` keeps the value of each task, and as it
+/// changes from one task to another, swaps in the value of the task it changes to, and keeps
+/// the one this returns as the value of the task it leaves.
+pub fn swapCoreThread(task_value: ?*const anyopaque) ?*const anyopaque {
+    defer core_thread_of = task_value;
+    return core_thread_of;
+}
+
 /// The host of the compiled machine `M`.
 pub fn Host(comptime M: type) type {
     return struct {
@@ -223,9 +236,6 @@ pub fn Host(comptime M: type) type {
         scratch: ArenaAllocator,
         stop: Message = .{ .body = .stop },
         drivers: Drivers = .{},
-
-        /// The host whose core thread this is.
-        threadlocal var on_core_thread_of: ?*const Self = null;
 
         /// One effect on its way through an executor. `run` gets it on a
         /// worker thread. `payload` and `subject` are the job's copies of the
@@ -1133,7 +1143,7 @@ pub fn Host(comptime M: type) type {
             limit: usize,
             revision: ?u64,
         ) SliceError!?Range {
-            if (on_core_thread_of == host) return error.WouldDeadlock;
+            if (host.onCoreThread()) return error.WouldDeadlock;
             var query: Query = .{
                 .window = window,
                 .list = list,
@@ -1170,7 +1180,7 @@ pub fn Host(comptime M: type) type {
         /// idle. Where nobody waits, it costs the core thread one atomic load each time it
         /// begins to wait for a message.
         pub fn waitUntil(host: *Self, quiet: Quiet, timeout: Io.Timeout) WaitError!void {
-            if (on_core_thread_of == host) return error.WouldDeadlock;
+            if (host.onCoreThread()) return error.WouldDeadlock;
             const deadline = timeout.toDeadline(host.io);
             const mb = &host.mailbox;
             mb.mutex.lockUncancelable(host.io);
@@ -1338,7 +1348,7 @@ pub fn Host(comptime M: type) type {
             /// event.
             fn answerOf(d: *Driver, comptime message: anytype, args: anytype) WaitError!?Event {
                 const host = d.host;
-                if (on_core_thread_of == host) return error.WouldDeadlock;
+                if (host.onCoreThread()) return error.WouldDeadlock;
                 const deadline = d.timeout.toDeadline(host.io);
                 const ds = &host.drivers;
                 ds.mutex.lockUncancelable(host.io);
@@ -1376,7 +1386,7 @@ pub fn Host(comptime M: type) type {
             /// message queued before.
             pub fn waitForEnd(d: *Driver, call: u64) WaitError!?Event {
                 const host = d.host;
-                if (on_core_thread_of == host) return error.WouldDeadlock;
+                if (host.onCoreThread()) return error.WouldDeadlock;
                 const deadline = d.timeout.toDeadline(host.io);
                 const ds = &host.drivers;
                 ds.mutex.lockUncancelable(host.io);
@@ -1479,9 +1489,15 @@ pub fn Host(comptime M: type) type {
 
         // ---- the core thread ----
 
+        /// Whether the calling thread, or on an `Io` of tasks the calling task, is the host's
+        /// core thread (`swapCoreThread`).
+        fn onCoreThread(host: *const Self) bool {
+            return core_thread_of == @as(*const anyopaque, host);
+        }
+
         fn coreThread(host: *Self) void {
-            on_core_thread_of = host;
-            defer on_core_thread_of = null;
+            core_thread_of = host;
+            defer core_thread_of = null;
             // The number of the last message handled.
             var handled: u64 = 0;
             while (true) {
