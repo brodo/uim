@@ -1,14 +1,16 @@
-//! Spike: rounds of an exploration that are directed (`Budget.directed`, `Known.directed`). Where
-//! no action in view was never sent, a directed turn sends the action that leads nearest, in the
-//! machine's graph, to a view where something is not reached yet.
+//! Directed rounds of an exploration (`Budget.directed`, `Known.directed`): where no action in view
+//! is one the session prefers, a directed turn sends the action that leads nearer, in the machine's
+//! graph of views, to a view where something is not reached yet, and fails an effect with the error
+//! whose route leads there.
 //!
 //! The machine: `fire` in the view `Target` needs `armed`, which opening `Armed` sets and opening
 //! `Reset` clears. `Target` is four main views from `Home`, and each view on the way offers five
-//! actions that open `Reset`, one that goes on and one that goes home. A round from the place
-//! where `armed` first held comes to `Target` still armed by chance once in some thousand tries;
-//! a directed one goes there straight. Seeds 1 to 8 reach every point in 52860 messages at
-//! random, and in 6265 with one round in two directed; in 3000 messages each, 2 of them fire at
-//! random and all 8 with directed rounds.
+//! actions that open `Reset`, one that goes on and one that goes home. The last step on is a call
+//! whose effect `Gate` ends in `Reset` where it succeeds and in `Target` where it fails with
+//! `Gate.Busy`. A round from the place where `armed` first held comes to `Target` still armed by
+//! chance once in many thousand tries; a directed one goes there straight. Seeds 1 to 8 reach
+//! every point in 1342829 messages at random, and in 65894 with one round in two directed; in
+//! 20000 messages each, 2 of them fire at random and all 8 with directed rounds.
 //!
 //! `show` prints what each exploration reached.
 
@@ -42,9 +44,9 @@ const distractions = [_]Action{
     .{ .name = .home, .do = .to(.Home) },
 };
 
-/// A main view on the way to `Target`, which goes on to `next`.
-fn onTheWay(comptime name: uim.def.Name, comptime next: uim.def.Name) uim.def.View {
-    const go: Action = .{ .name = .next, .do = .to(next) };
+/// A main view on the way to `Target`, whose `next` goes on as `next` says.
+fn onTheWay(comptime name: uim.def.Name, comptime next: uim.def.Target) uim.def.View {
+    const go: Action = .{ .name = .next, .do = next };
     return .{ .name = name, .kind = .main, .actions = &(distractions ++ .{go}) };
 }
 
@@ -65,9 +67,9 @@ pub const machine: uim.Machine = .{
             }),
         },
         .{ .name = .Armed, .kind = .main, .actions = &.{.{ .name = .home, .do = .to(.Home) }} },
-        onTheWay(.A1, .A2),
-        onTheWay(.A2, .A3),
-        onTheWay(.A3, .Target),
+        onTheWay(.A1, .to(.A2)),
+        onTheWay(.A2, .to(.A3)),
+        onTheWay(.A3, .to(.@"Op.Pass")),
         .{
             .name = .Target,
             .kind = .main,
@@ -76,6 +78,14 @@ pub const machine: uim.Machine = .{
         .{ .name = .Fired, .kind = .main, .actions = &.{.{ .name = .home, .do = .to(.Home) }} },
         .{ .name = .Reset, .kind = .dialog, .actions = &.{.{ .name = .close, .do = .back }} },
     },
+    .operations = &.{.{
+        .name = .@"Op.Pass",
+        .then = .to(.Reset),
+        .errors = &.{.{ .name = .@"Gate.Busy", .do = .to(.Target) }},
+        .effects = &.{.Gate},
+    }},
+    .effects = &.{.{ .name = .Gate }},
+    .errors = &.{.{ .name = .any, .do = .stay }},
 };
 
 pub const M = uim.Compiled(machine);
@@ -105,9 +115,18 @@ const Core = struct {
         }
     }
 
+    pub fn step(_: *Core, _: Allocator, comptime op: M.Operation, _: Rt.StepCall(op), last: ?M.Last(op)) M.Next(op) {
+        const l = last orelse return .{ .Gate = {} };
+        return switch (l.Gate) {
+            .result => .done,
+            .failure => |e| .{ .fail = e },
+        };
+    }
+
     const Make = struct {
-        /// The world never changes from outside: an exploration ends once it reached the rest.
-        pub const never = [_]S.Point{.changed};
+        /// The world never changes from outside, no call goes on after `Gate`, and no error
+        /// falls back to the machine's route: an exploration ends once it reached the rest.
+        pub const never = [_]S.Point{ .changed, .{ .stale = .Gate }, .{ .machine_error = null } };
 
         pub fn make(_: *const Make, a: Allocator) !*Core {
             const c = try a.create(Core);
@@ -153,32 +172,18 @@ fn say(comptime fmt: []const u8, args: anytype) void {
     if (show) std.debug.print(fmt, args);
 }
 
-test "directed rounds reach in fewer messages what random rounds reach" {
+test "directed rounds reach every point in a budget in which random rounds miss `fire`" {
     if (!Scheduled.supported) return error.SkipZigTest;
     var random: usize = 0;
     var directed: usize = 0;
     for (1..9) |seed| {
-        random += try fires(seed, 0, 1_000_000) orelse return error.TestUnexpectedResult;
-        directed += try fires(seed, 2, 1_000_000) orelse return error.TestUnexpectedResult;
+        random += @intFromBool(try fires(seed, 0, 20_000) != null);
+        directed += @intFromBool(try fires(seed, 2, 20_000) != null);
     }
-    say("every point, in 8 seeds: {d} messages at random, {d} with one round in two directed\n", .{
+    say("fire, in 8 seeds of 20000 messages: {d} at random, {d} with one round in two directed\n", .{
         random,
         directed,
     });
-    try expect(directed < random);
-}
-
-test "directed rounds reach what random rounds of the same budget don't" {
-    if (!Scheduled.supported) return error.SkipZigTest;
-    var random: usize = 0;
-    var directed: usize = 0;
-    for (1..9) |seed| {
-        random += @intFromBool(try fires(seed, 0, 3000) != null);
-        directed += @intFromBool(try fires(seed, 2, 3000) != null);
-    }
-    say("fire, in 8 seeds of 3000 messages: {d} at random, {d} with one round in two directed\n", .{
-        random,
-        directed,
-    });
-    try expect(directed > random);
+    try expect(directed == 8);
+    try expect(random < directed);
 }

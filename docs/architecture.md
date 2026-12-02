@@ -1313,10 +1313,14 @@ not compile, and a test asks first and is skipped:
   actions over the machine's graph, built at compile time: where an action of a view may lead,
   through every way of its routes and every end of its operations, their error routes, those of
   the kinds and the machine's, and the views they ask with, and, by the window's stack, `back` and
-  `home`. An action that leads no nearer than the view on top is not sent so; the random choice
-  fills in its payload, and what the graph can't arrange: a condition that withholds the action
-  on the way, the outcome of an effect, and a reason, which only a state of the world gives
-  (`test/directed_spike_test.zig`).
+  `home`. An action that leads no nearer than the view on top is not sent so. Where a call's
+  effect is held and the route an error of it takes, where the call was made, leads nearer than
+  the call's `then` and the views it asks with, the turn fails the effect with that error, of
+  those nearest (`Simulator.errorsToward`). The distances are worked out again where the session
+  reached a point new to it. The random choice fills in the payload, and what the graph can't
+  arrange: a condition that withholds the action on the way, a reason, which only a state of the
+  world gives, the actions of the app and those of a window that closes
+  (`test/directed_test.zig`).
 - **The points no round can reach.** What the machine says makes no point: an action whose
   condition can't hold in a view, a way no place takes, a source of one run on twice and a report
   late for an effect that ends its call. What only the app core keeps out, the project names: its

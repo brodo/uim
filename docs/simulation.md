@@ -357,6 +357,15 @@ test "an exploration reaches every point of the machine" {
   reached the shortest session that reaches it and how many seeds reached it. `budget` bounds
   the rounds and the messages of each (`S.Budget`); it ends sooner once every point is reached
   but those of `never`.
+- **A directed round**, one in `budget.directed` (0, the default, for none), heads for what is
+  left. Where nothing in view is new, it sends the action that leads nearer, in the machine's
+  graph of views, to a view where something is not reached yet, and where a call's effect waits
+  and an error route of the call leads nearer than its `then`, it fails the effect with that
+  error. Everything else it chooses at random, as any round: the payload, the edits, a condition
+  that withholds an action on the way, a reason, which only a state of the world gives, and
+  what an app action or a closing window does. Directed rounds reach a spot several steps away,
+  behind a state a step on the way can undo, in far fewer messages; the random rounds stay, for
+  the order of things only chance finds. One in two is a good start.
 
 ## 5. Points
 

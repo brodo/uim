@@ -1320,6 +1320,7 @@ pub fn Simulation(comptime M: type) type {
         /// each a node: the routes first, then the operations.
         const Parts = struct { reach: Reach = .{}, nodes: []const usize = &.{} };
 
+        /// The parts of `target`: a window it opens leads to its start.
         fn partsOf(comptime target: m.Target) Parts {
             comptime {
                 var out: Parts = .{};
@@ -1381,6 +1382,7 @@ pub fn Simulation(comptime M: type) type {
             break :blk &done;
         };
 
+        /// The parts of `a` and of `b`, each node once.
         fn joined(comptime a: Parts, comptime b: Parts) Parts {
             comptime {
                 var out = a;
@@ -1392,6 +1394,8 @@ pub fn Simulation(comptime M: type) type {
             }
         }
 
+        /// Where `target` may lead, through its own parts and the routes and operations it goes
+        /// through (`node_reach`).
         fn reachOf(comptime target: m.Target) Reach {
             comptime {
                 const parts = partsOf(target);
@@ -1418,8 +1422,78 @@ pub fn Simulation(comptime M: type) type {
             break :blk out;
         };
 
-        /// How many actions a view is from one where something is not reached yet, at most.
+        /// For each operation, where a call of it may lead once its effects ended without an error:
+        /// through its `then`, and the views it asks with on the way.
+        const then_reach: [tables.operations.len]Reach = blk: {
+            @setEvalBranchQuota(100_000_000);
+            var out: [tables.operations.len]Reach = undefined;
+            for (tables.operations, &out) |op, *r| {
+                r.* = reachOf(op.then);
+                for (op.asks) |v| r.views.set(v);
+            }
+            break :blk out;
+        };
+
+        /// Where each error route may lead, by its place among the routes of its list: those of
+        /// each operation, of each kind of window, and the machine's (`m.RouteOf`).
+        const route_reach = struct {
+            const operation: [tables.operations.len][]const Reach = blk: {
+                @setEvalBranchQuota(100_000_000);
+                var out: [tables.operations.len][]const Reach = undefined;
+                for (tables.operations, &out) |op, *list| list.* = reachesOf(op.errors);
+                break :blk out;
+            };
+            const kind: [tables.windows.len][]const Reach = blk: {
+                @setEvalBranchQuota(100_000_000);
+                var out: [tables.windows.len][]const Reach = undefined;
+                for (tables.windows, &out) |k, *list| list.* = reachesOf(k.errors);
+                break :blk out;
+            };
+            const machine: []const Reach = reachesOf(tables.errors);
+
+            fn reachesOf(comptime routes: []const m.ErrorRoute) []const Reach {
+                comptime {
+                    @setEvalBranchQuota(100_000_000);
+                    var out: [routes.len]Reach = undefined;
+                    for (routes, &out) |e, *r| r.* = reachOf(e.target);
+                    const done = out;
+                    return &done;
+                }
+            }
+
+            /// Where the route a call of `op`, made in a window of `kind` or in none for null,
+            /// takes for the error `name` may lead; null where no route takes it.
+            fn of(op: M.Operation, in: ?M.WindowKind, name: M.Error) ?Reach {
+                const k: ?usize = if (in) |x| @backingInt(x) else null;
+                const taken = m.routeTaken(&tables, @backingInt(op), k, @backingInt(name)) orelse return null;
+                return switch (taken.of) {
+                    .operation => operation[@backingInt(op)][taken.place],
+                    // A machine without kinds of window, or without routes of its own, takes none.
+                    .kind => if (kind.len == 0) unreachable else kind[k.?][taken.place],
+                    .machine => if (machine.len == 0) unreachable else machine[taken.place],
+                };
+            }
+        };
+
+        /// The distance of a view from which no view where something is not reached yet can be
+        /// reached (`Simulator.distancesNow`).
         const far: u16 = std.math.maxInt(u16);
+
+        /// How many actions the nearest view `r` may lead to is from one where something is not
+        /// reached yet, by the distances `d`: a `back` leads to `under`, the view under the top one
+        /// of its window, and a `home` to `first`, the first of its window. `far` for none.
+        fn nearestOf(d: *const [view_count]u16, r: Reach, under: ?usize, first: ?usize) u32 {
+            var to: u32 = far;
+            var it = r.views.iterator(.{});
+            while (it.next()) |x| to = @min(to, d[x]);
+            if (r.back) if (under) |v| {
+                to = @min(to, d[v]);
+            };
+            if (r.home) if (first) |v| {
+                to = @min(to, d[v]);
+            };
+            return to;
+        }
 
         // ---- the values the conditions read ----
 
@@ -1919,9 +1993,10 @@ pub fn Simulation(comptime M: type) type {
             /// For each operation, of a task's call or another, and case of the world's `Aim`,
             /// whether an effect of such a call ended as it (`aimIndex`).
             aimed: std.bit_set.Static(aim_slots) = .empty,
-            /// The turn is directed: where no action in view is one never sent, the session sends
-            /// the action that leads nearest to a view where something is not reached yet
-            /// (`Budget.directed`, `Simulator.toward`).
+            /// The turn is directed (`Budget.directed`): where no action in view is one the session
+            /// prefers, it sends one that leads nearer, in the machine's graph of views, to a view
+            /// where something is not reached yet (`Simulator.toward`), and it fails an effect
+            /// with an error whose route leads nearer than the call's end (`Simulator.errorsToward`).
             directed: bool = false,
         };
 
@@ -3262,12 +3337,8 @@ pub fn Simulation(comptime M: type) type {
                         const k = for (tables.views[v].accepts, 0..) |info, i| {
                             if (info.def.action == @backingInt(action)) break i;
                         } else continue;
-                        const r = action_reach[v][k];
-                        var to: u32 = far;
-                        var it = r.views.iterator(.{});
-                        while (it.next()) |x| to = @min(to, d[x]);
-                        if (r.back and stack.len > 1) to = @min(to, d[@backingInt(stack[stack.len - 2].view)]);
-                        if (r.home) to = @min(to, d[@backingInt(stack[0].view)]);
+                        const under: ?usize = if (stack.len > 1) @backingInt(stack[stack.len - 2].view) else null;
+                        const to = nearestOf(d, action_reach[v][k], under, @backingInt(stack[0].view));
                         if (to == far or to >= here or to > best) continue;
                         if (to < best) {
                             best = to;
@@ -3278,6 +3349,53 @@ pub fn Simulation(comptime M: type) type {
                 }
                 if (nearest.items.len == 0) return null;
                 return sim.pickFrom(Aimed, nearest.items);
+            }
+
+            /// In a directed turn, the errors to fail the held effect at `index` with, which
+            /// `out` is cleared for and holds: those whose route, where the call was made, leads
+            /// nearer to a view where something is not reached yet than the call's `then` does
+            /// (`then_reach`), of those nearest. The errors the simulator fails an effect with
+            /// (`pickFail`), and none where the turn is not directed. A `back` or `home` leads to
+            /// the view under the one the call was made in or to the first of its window, as the
+            /// call's stack held them.
+            fn errorsToward(sim: *Simulator, index: usize, out: *std.ArrayList(M.Error)) Allocator.Error!void {
+                out.clearRetainingCapacity();
+                if (comptime !has_operations) return;
+                if (!sim.directing()) return;
+                const d = sim.distancesNow();
+                const call = &sim.held.items[index].request.call;
+                const stack = call.stack;
+                const under: ?usize = if (stack.len > 1) @backingInt(stack[stack.len - 2]) else null;
+                const first: ?usize = if (stack.len != 0) @backingInt(stack[0]) else null;
+                const kind: ?M.WindowKind = if (call.window) |w| w.kind() else null;
+                var best: u32 = nearestOf(d, then_reach[@backingInt(call.op)], under, first);
+                const lists = routeLists(call);
+                for (std.enums.values(M.Error)) |name| {
+                    if (!failsWith(name)) continue;
+                    // `Internal` where a route names it, as `pickFail` fails with it.
+                    const own_route = named(lists[0], name) or named(lists[1], name) or named(lists[2], name);
+                    if (name == .Internal and !own_route) continue;
+                    const r = route_reach.of(call.op, kind, name) orelse continue;
+                    const to = nearestOf(d, r, under, first);
+                    if (to == far or to > best) continue;
+                    if (to < best) {
+                        best = to;
+                        out.clearRetainingCapacity();
+                    } else if (out.items.len == 0) continue;
+                    try out.append(sim.scratch.allocator(), name);
+                }
+            }
+
+            /// In a directed turn, the first held effect an error leads nearer from
+            /// (`errorsToward`), by its place in `held`; null for none.
+            fn heldToward(sim: *Simulator) Allocator.Error!?usize {
+                if (!sim.directing()) return null;
+                var errors: std.ArrayList(M.Error) = .empty;
+                for (0..sim.held.items.len) |i| {
+                    try sim.errorsToward(i, &errors);
+                    if (errors.items.len != 0) return i;
+                }
+                return null;
             }
 
             /// In an exploration, the form of the top view of the window `w` of `shown` if an
@@ -3456,6 +3574,8 @@ pub fn Simulation(comptime M: type) type {
                 const unsent: u32 = @intFromBool(to_fill == 0 and (try sim.unsentAvailable() or
                     (if (sim.shownNow()) |shown| try sim.toward(shown) != null else false)));
                 const to_fail: u32 = @intFromBool(sim.keepsKind(.fail) and sim.heldUnfailed() != null);
+                // In a directed turn, an error of a held effect leads nearer than its end does.
+                const fail_toward: u32 = @intFromBool(sim.keepsKind(.fail) and try sim.heldToward() != null);
                 const runs_on: u32 = @intFromBool(has_sources and sim.rt.runs.items.len != 0);
                 // A run that ends by itself is on, and, in an exploration, one of a source no run
                 // of which ended yet.
@@ -3478,7 +3598,7 @@ pub fn Simulation(comptime M: type) type {
                         .edit => 4 + 120 * to_fill,
                         .misuse => 1,
                         .finish => 6 * answered,
-                        .fail => 2 * held + 20 * to_fail,
+                        .fail => 2 * held + 20 * to_fail + 40 * fail_toward,
                         .progress => reports,
                         .cancel => in_flight,
                         .task => @intFromBool(has_tasks),
@@ -3518,7 +3638,11 @@ pub fn Simulation(comptime M: type) type {
                         if (shells.items.len == 0) return false;
                         return sim.answerAsShell(sim.pickFrom(usize, shells.items));
                     },
-                    .fail => return sim.pickFail(sim.heldUnfailed() orelse r.uintLessThan(usize, sim.held.items.len)),
+                    .fail => {
+                        const index = try sim.heldToward() orelse sim.heldUnfailed() orelse
+                            r.uintLessThan(usize, sim.held.items.len);
+                        return sim.pickFail(index);
+                    },
                     .progress => {
                         const index = sim.pickFrom(usize, try sim.flyingAnswered());
                         return sim.progress(index, r.int(u32));
@@ -4085,6 +4209,11 @@ pub fn Simulation(comptime M: type) type {
 
             fn pickFail(sim: *Simulator, index: usize) Err!bool {
                 const a = sim.scratch.allocator();
+                // In a directed turn, an error whose route leads nearer than the call's end does.
+                var toward_errors: std.ArrayList(M.Error) = .empty;
+                try sim.errorsToward(index, &toward_errors);
+                if (toward_errors.items.len != 0)
+                    return sim.fail(index, sim.pickFrom(M.Error, toward_errors.items), sim.leftSeed());
                 // The errors with a route of their own where the call was made, then one of the others.
                 var names: std.ArrayList(M.Error) = .empty;
                 for (routeLists(&sim.held.items[index].request.call)) |routes| {
@@ -5864,6 +5993,7 @@ pub fn Simulation(comptime M: type) type {
                 try w.print(".{{ .rounds = {d}, .messages = {d}, ", .{ budget.rounds, budget.messages });
                 if (budget.total_messages) |total| try w.print(".total_messages = {d}, ", .{total});
                 try w.print(".starts = {d}, ", .{budget.starts});
+                if (budget.directed != 0) try w.print(".directed = {d}, ", .{budget.directed});
                 try w.writeAll(".swarm = ");
                 try writeSwarm(w, budget.swarm);
                 // The default, every round, is not written.
@@ -5918,8 +6048,8 @@ pub fn Simulation(comptime M: type) type {
             /// One round in this many starts from nothing, as the first does,
             /// with a seed for the world of its own; 0 for the first alone.
             starts: usize = 16,
-            /// One round in this many is directed from its last turn on (`Known.directed`); 0 for
-            /// none.
+            /// One round in this many is directed from its last turn on (`Known.directed`): it heads
+            /// for what is not reached yet by the machine's graph of views; 0 for none.
             directed: usize = 0,
             /// The features each round leaves out after its last turn (`Swarm`).
             swarm: Swarm = .{},

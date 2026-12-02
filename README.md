@@ -194,7 +194,10 @@ The API of each part is described at the top of its file and on its declarations
   goes on from the places where a session reached something new, and from the end of each
   script its maker declares (`scripts`), prefers what no round had
   reached as its turn's round began, aims an effect at an end its world names (`Aim`) that no
-  call of its operation ended as, runs its seeds at once, each on a thread of its own with
+  call of its operation ended as, directs one round in as many as its budget says, which heads by
+  the machine's graph of views, built at compile time, for a view where something is not reached
+  yet and fails an effect with the error whose route leads there (`Budget.directed`), runs its
+  seeds at once, each on a thread of its own with
   cores its maker makes there, and returns the points every seed missed, how many seeds reached
   each other point, and the violation of the first seed in its list that found one, named by its
   round and the turns that take the same course to it; a round that comes to a place of its
