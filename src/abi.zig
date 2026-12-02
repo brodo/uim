@@ -47,6 +47,9 @@
 //!   uim.Host(machine).SourceRoute`, the runners of the sources; an effect
 //!   or a source without one is the shell's
 //! - optionally `allocator() Allocator`; the default is `std.heap.smp_allocator`
+//! - optionally `build: []const u8`, a text the project's build hands in at
+//!   compile time, such as the commit the core was made from: the first line
+//!   of a log names it (`record`)
 //!
 //! `create(settings, why)` returns null where it makes no core, and then
 //! writes why to `why`, where it is not null: a `CreateFailure`, whose kind a
@@ -66,7 +69,8 @@
 //! Recording: `record(core, on_line, ctx)`, before `start`, has the core
 //! write a `uim.MessageLog(M)` of its session, and hands the shell each line
 //! of it with `on_line`, on the core thread: the first, which names the
-//! machine and holds the settings, with the message of `start`, and each one
+//! machine and the project's `build`, and holds the settings, with the
+//! message of `start`, and each one
 //! after as its message is done, before the event it led to. Where a line
 //! goes is the shell's.
 //!
@@ -814,6 +818,8 @@ pub fn Abi(comptime Project: type) type {
         const H = host_mod.Host(M);
         const has_effects = count(M.Effect) != 0;
         const MessageLog = message_log.MessageLog(M);
+        /// The build the project's build named, which the first line of a log names.
+        const project_build: ?[]const u8 = if (@hasDecl(Project, "build")) Project.build else null;
 
         pub const Core = struct {
             gpa: Allocator,
@@ -1298,7 +1304,8 @@ pub fn Abi(comptime Project: type) type {
 
         /// Records the session: `on_line` is called with each line of its
         /// log, on the core thread, with `ctx`; the first line, which names
-        /// the machine and holds the settings, with the message of `start`.
+        /// the machine and the project's `build`, and holds the settings,
+        /// with the message of `start`.
         /// It is called before `start`, from the thread that calls `start`,
         /// and ignored after it, as a second `record` is: a log replays a
         /// session from its start. No message reaches the runtime before
@@ -1308,7 +1315,7 @@ pub fn Abi(comptime Project: type) type {
             if (core.started.load(.acquire) or core.recording != null) return;
             core.recording = .{ .on_line = on_line, .ctx = ctx, .lines = .init(core.gpa), .log = undefined };
             const r = &core.recording.?;
-            r.log = .init(&r.lines.writer, core.settings);
+            r.log = .init(&r.lines.writer, core.settings, project_build);
             core.runtime.recorder = .{ .ptr = core, .heard = heard, .led = led };
         }
 

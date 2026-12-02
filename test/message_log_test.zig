@@ -198,7 +198,7 @@ fn Recorded(comptime M: type) type {
         fn unset() *Self {
             const r = must(gpa.create(Self));
             r.out = .init(gpa);
-            r.log = .init(&r.out.writer, {});
+            r.log = .init(&r.out.writer, {}, null);
             return r;
         }
 
@@ -480,6 +480,57 @@ test "a log of another machine is refused before any message, and its settings a
     // No message reached the runtime.
     try expectEqual(.rejected, std.meta.activeTag(copy.runtime.refresh()));
     try expectEqual(0, copy.trail.items.len);
+}
+
+test "the first line names the build where the project names one, and a log of another build replays" {
+    const session = Session.run();
+    defer session.deinit();
+    const text = session.recorded.text();
+    // A log whose project's build names one, which this test's does not.
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    _ = Busy.Log.init(&out.writer, {}, "69a82c9d");
+    const first = std.fmt.comptimePrint("{{\"machine\":\"{x:0>16}\",\"build\":\"69a82c9d\",\"settings\":{{}}}}\n", .{
+        Busy.M.digest,
+    });
+    try expectEqualStrings(first, out.written());
+    const first_end = std.mem.indexOfScalar(u8, text, '\n').? + 1;
+    const built = try std.mem.concat(gpa, u8, &.{ out.written(), text[first_end..] });
+    defer gpa.free(built);
+    var read = try Busy.Log.Reader.init(gpa, built);
+    defer read.deinit();
+    try expectEqualStrings("69a82c9d", read.build.?);
+    // It replays as the log of the same build does, every check holding.
+    const copy = Busy.create();
+    defer copy.destroy();
+    var replay = try read.replaying(copy.runtime);
+    while (try replay.next()) |r| try expectEqual(null, r.differs);
+    try expectSame(session.original, copy);
+    // A log that names none reads as none.
+    var none = try Busy.Log.Reader.init(gpa, text);
+    defer none.deinit();
+    try expectEqual(null, none.build);
+    // A build that is no text is no log.
+    const odd = try std.mem.concat(gpa, u8, &.{
+        std.fmt.comptimePrint("{{\"machine\":\"{x:0>16}\",\"build\":7,\"settings\":{{}}}}", .{Busy.M.digest}),
+        text[first_end - 1 ..],
+    });
+    defer gpa.free(odd);
+    try std.testing.expectError(error.UnexpectedToken, Busy.Log.Reader.init(gpa, odd));
+}
+
+test "the check of a refused message holds its reason, not its words" {
+    const session = Session.run();
+    defer session.deinit();
+    const text = session.recorded.text();
+    // The refusal of an edit no driver could read, worded otherwise: its check still holds.
+    const said = "\"detail\":\"F.title is NULL\"";
+    try expect(std.mem.indexOf(u8, text, said) != null);
+    const worded = try std.mem.replaceOwned(u8, gpa, text, said, "\"detail\":\"no title was given\"");
+    defer gpa.free(worded);
+    const copy = try replayed(worded);
+    defer copy.destroy();
+    try expectSame(session.original, copy);
 }
 
 test "a replay stops at the first message whose check differs, and says which part differs" {
@@ -947,7 +998,7 @@ test "settings written by their jsonStringify leave a field out, which reads bac
     const Log = uim.MessageLog(Prefsed);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    _ = Log.init(&out.writer, .{ .place = .{ .dir = "/tmp", .name = "notes" }, .token = "s3cret" });
+    _ = Log.init(&out.writer, .{ .place = .{ .dir = "/tmp", .name = "notes" }, .token = "s3cret" }, null);
     const first = std.fmt.comptimePrint("{{\"machine\":\"{x:0>16}\",\"settings\":", .{Prefsed.digest});
     try expectEqualStrings(first ++ "{\"place\":\"/tmp/notes\"}}\n", out.written());
     // A type that declares jsonParseFromValue reads back by it, as std.json reads it.

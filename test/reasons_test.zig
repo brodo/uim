@@ -427,7 +427,7 @@ test "a session that withheld actions replays, and one whose words differ does n
     defer s.destroy();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var log: Log = .init(&out.writer, {});
+    var log: Log = .init(&out.writer, {}, null);
     s.rt.inner.recorder = log.recorder();
     _ = try Session.shown(s.rt.start());
     _ = try s.door(.shut);

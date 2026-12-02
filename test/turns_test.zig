@@ -360,7 +360,7 @@ test "a log of a session whose steps waited for their turn replays with every ch
     defer c.destroy();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var log: Log = .init(&out.writer, {});
+    var log: Log = .init(&out.writer, {}, null);
     c.runtime.recorder = log.recorder();
     _ = c.one().start();
     const w = try saveWaits(c);

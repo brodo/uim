@@ -399,7 +399,7 @@ test "the log holds the time as what was posted, so a replay words what the sess
     defer t.destroy();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var log: Log = .init(&out.writer, {});
+    var log: Log = .init(&out.writer, {}, null);
     const rt = t.runtime;
     rt.recorder = log.recorder();
     try expectEqualStrings("no time yet", (try modelOf(rt.start())).worded);

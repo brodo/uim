@@ -341,7 +341,7 @@ test "a log of a session with a quit that waited replays with every check holdin
     defer c.destroy();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var log: Log = .init(&out.writer, {});
+    var log: Log = .init(&out.writer, {}, null);
     c.runtime.recorder = log.recorder();
     _ = c.one().start();
     _ = c.one().send(.load, {}, null);

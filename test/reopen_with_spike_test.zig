@@ -131,7 +131,7 @@ const Recorded = struct {
 
     fn init(r: *Recorded) void {
         r.* = .{ .rt = undefined, .written = .init(gpa), .log = undefined };
-        r.log = .init(&r.written.writer, {});
+        r.log = .init(&r.written.writer, {}, null);
         r.rt = Rt.create(gpa, .of(&r.core));
         r.rt.recorder = r.log.recorder();
     }

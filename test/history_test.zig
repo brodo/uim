@@ -240,7 +240,7 @@ test "a round of an exploration keeps its history with what each turn knew, and 
 test "a replay that takes another course than its history holds says at which entry the two part" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const keep: S.Keep = .{ .io = io, .dir = tmp.dir };
+    const keep: S.Keep = .{ .io = io, .dir = tmp.dir, .build = "69a82c9d" };
     const found = try keeping(&planted, 3, 200, keep) orelse
         return error.TestExpectedViolation;
     defer found.deinit();
@@ -248,11 +248,28 @@ test "a replay that takes another course than its history holds says at which en
     defer gpa.free(text);
     const kept = try S.readKept(gpa, text);
     defer kept.deinit();
+    // The head names the build the session ran on.
+    try expectEqualStrings("69a82c9d", kept.head.build.?);
     // An app core that shows otherwise leads its first message otherwise.
     const otherwise = try S.replayHosted(gpa, &skewed, kept.history) orelse return error.TestExpectedViolation;
     defer otherwise.deinit();
     try expect(std.mem.indexOf(u8, otherwise.problem, "replayed, the message of entry 2 led otherwise") != null);
     try expect(std.mem.indexOf(u8, otherwise.problem, "in its event") != null);
+    // Replayed from the file on another build, the two part there, and the violation names both builds.
+    const later = try kept.replay(gpa, &skewed, "b97f7503") orelse return error.TestExpectedViolation;
+    defer later.deinit();
+    try expect(std.mem.indexOf(u8, later.problem, "replayed, the message of entry 2 led otherwise") != null);
+    try expect(std.mem.endsWith(u8, later.problem, "; recorded on build 69a82c9d, replayed on b97f7503: " ++
+        "a change between them may lead the replay otherwise; replay it on 69a82c9d"));
+    // On the same build, a replay that parts is a fault.
+    const same = try kept.replay(gpa, &skewed, "69a82c9d") orelse return error.TestExpectedViolation;
+    defer same.deinit();
+    try expect(std.mem.endsWith(u8, same.problem, "; recorded and replayed on build 69a82c9d: the app core or " ++
+        "the world decided by something the history does not hold, which is a fault"));
+    // And on the core it was recorded on, the history replays to its violation.
+    const again = try kept.replay(gpa, &planted, "69a82c9d") orelse return error.TestExpectedViolation;
+    defer again.deinit();
+    try expectEqualStrings(found.problem, again.problem);
 }
 
 test "a long session's violation is made shorter by replays, to the messages that make it, and stays one of a file" {
@@ -567,10 +584,17 @@ test "a replay from a file, which holds no secret, says so where the world answe
     };
     try L.writeKept(&out.writer, head, &v);
     try expect(std.mem.indexOf(u8, out.written(), secret_key) == null);
-    const kept = try L.readKept(gpa, out.written());
+    // A head without the member `build`, as one written before a head named its build, names none.
+    const without_build = try std.mem.replaceOwned(u8, gpa, out.written(), "\"build\":null,", "");
+    defer gpa.free(without_build);
+    try expect(without_build.len < out.written().len);
+    const kept = try L.readKept(gpa, without_build);
     defer kept.deinit();
+    try expectEqual(null, kept.head.build);
     try expect(kept.hides != null);
-    const from_file = try kept.replay(gpa, &mk) orelse return error.TestExpectedViolation;
+    const from_file = try kept.replay(gpa, &mk, "b97f7503") orelse return error.TestExpectedViolation;
     defer from_file.deinit();
     try expect(std.mem.indexOf(u8, from_file.problem, "ended otherwise; the history was read from a file") != null);
+    try expect(std.mem.endsWith(u8, from_file.problem, "; the history names no build it was recorded on: " ++
+        "a change of the code since, or a fault"));
 }

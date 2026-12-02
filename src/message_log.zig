@@ -4,8 +4,9 @@
 //! enough to reach its state again: a bug report carries them.
 //!
 //! A log is lines of JSON, each ended by a newline. The first says what the
-//! session was recorded on: the digest of the machine (`M.digest`) and the
-//! project's settings. Each line after it is a message the runtime received,
+//! session was recorded on: the digest of the machine (`M.digest`), the build
+//! the project's build named, where it named one, and the project's settings.
+//! Each line after it is a message the runtime received,
 //! with a check of what it led to: a hash of the event the runtime gave for
 //! it, of the effects it asked for and of the runs of sources it turned on
 //! and off. A result, a failure and a progress report hold the step of their
@@ -18,7 +19,7 @@
 //! replay hands them to the runtime (`reopens_given`), which takes them in
 //! place of asking the app core's `reopens`.
 //!
-//!     {"machine":"1f0c…","settings":{"dir":"/tmp"}}
+//!     {"machine":"1f0c…","build":"69a82c9d","settings":{"dir":"/tmp"}}
 //!     {"message":{"start":{}},"check":{"event":"9a3e…","effects":"0b11…","sources":"77d0…"}}
 //!     {"message":{"resolve":{…}},"check":{…},"reopened":[{"Doc":{"doc":"b"}}]}
 //!
@@ -34,12 +35,16 @@
 //! to a fresh runtime, in order, as the driver did, on a fresh app core
 //! made from the log's settings: it refuses a log of another machine before
 //! any message, compares the check of each message with what the message
-//! led to on the replay, and stops at the first that differs. A log made by
+//! led to on the replay, and stops at the first that differs. A log of the
+//! same machine and another build replays as one of the same build does: the
+//! reader holds the build the log names (`Reader.build`), and a driver says
+//! which build replays it, so that a person knows whether a message that
+//! differs was led otherwise by a change of the code or by a fault. A log made by
 //! `messagesOnly` writes the lines of messages without the first line, and
 //! `Reader.initMessages` reads them: the simulator replays each session it
 //! records so, on a fresh core its maker makes (sim.zig).
 //!
-//!     var log: uim.MessageLog(M) = .init(&writer, settings);
+//!     var log: uim.MessageLog(M) = .init(&writer, settings, build);
 //!     rt.recorder = log.recorder();
 //!     // … the session …
 //!
@@ -319,10 +324,12 @@ pub fn MessageLog(comptime M: type) type {
         failed: bool = false,
 
         /// A log that writes to `writer`, beginning with its first line,
-        /// which names the machine and holds `settings`.
-        pub fn init(writer: *Writer, settings: M.Settings) Self {
+        /// which names the machine and `build`, and holds `settings`. `build`
+        /// is a text the project's build hands in, such as the commit it was
+        /// made from; null names none, and the first line holds no `build`.
+        pub fn init(writer: *Writer, settings: M.Settings, build: ?[]const u8) Self {
             var log: Self = .{ .writer = writer };
-            log.write(writeFirst, .{ writer, settings });
+            log.write(writeFirst, .{ writer, settings, build });
             return log;
         }
 
@@ -357,9 +364,17 @@ pub fn MessageLog(comptime M: type) type {
             };
         }
 
-        /// `{"machine":"<digest>","settings":<settings>}`, and the newline.
-        fn writeFirst(w: *Writer, settings: M.Settings) Writer.Error!void {
-            try w.print("{{\"machine\":\"{x:0>16}\",\"settings\":", .{M.digest});
+        /// `{"machine":"<digest>","build":"<build>","settings":<settings>}`, without `build` where
+        /// there is none, and the newline.
+        fn writeFirst(w: *Writer, settings: M.Settings, build: ?[]const u8) Writer.Error!void {
+            try w.print("{{\"machine\":\"{x:0>16}\",", .{M.digest});
+            if (build) |text| {
+                try w.writeAll("\"build\":");
+                var text_jw: Stringify = .{ .writer = w };
+                try writeValue(&text_jw, text);
+                try w.writeByte(',');
+            }
+            try w.writeAll("\"settings\":");
             var jw: Stringify = .{ .writer = w };
             try writeValue(&jw, settings);
             try w.writeAll("}\n");
@@ -439,6 +454,9 @@ pub fn MessageLog(comptime M: type) type {
             at: usize,
             /// The digest of the machine the session was recorded on.
             machine: u64,
+            /// The build the session was recorded on, in `first`, as the project's build named
+            /// it; null for a log that names none.
+            build: ?[]const u8,
             /// The project's settings of the session, in `first`; null for a
             /// log of another machine, whose settings this machine can't read.
             settings: ?M.Settings,
@@ -457,17 +475,20 @@ pub fn MessageLog(comptime M: type) type {
                     .text = text,
                     .at = 0,
                     .machine = 0,
+                    .build = null,
                     .settings = null,
                     .first = .init(gpa),
                     .line = .init(gpa),
                 };
                 errdefer r.deinit();
                 const line = r.nextLine() orelse return error.NoFirstLine;
-                const object = try objectOf(try parse(r.first.allocator(), line), &.{ "machine", "settings" });
+                const a = r.first.allocator();
+                const object = try objectOf(try parse(a, line), &.{ "machine", "build", "settings" });
                 r.machine = try hashOf(object, "machine");
+                if (object.get("build")) |build| r.build = try valueOf([]const u8, a, build);
                 if (r.machine != M.digest) return r;
                 const settings = object.get("settings") orelse return error.MissingField;
-                r.settings = try valueOf(M.Settings, r.first.allocator(), settings);
+                r.settings = try valueOf(M.Settings, a, settings);
                 return r;
             }
 
@@ -486,6 +507,7 @@ pub fn MessageLog(comptime M: type) type {
                     .text = text,
                     .at = 0,
                     .machine = M.digest,
+                    .build = null,
                     .settings = null,
                     .first = .init(gpa),
                     .line = .init(gpa),

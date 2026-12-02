@@ -407,7 +407,7 @@ test "an openAt to a closing window brings it to the front and follows no target
 test "a replay hands out the same window ids, and its log holds the window of each message" {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var log: uim.MessageLog(M) = .init(&out.writer, {});
+    var log: uim.MessageLog(M) = .init(&out.writer, {}, null);
     var core: Core = .{};
     const rt = Rt.create(gpa, .of(&core));
     defer rt.destroy();

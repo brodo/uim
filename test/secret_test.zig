@@ -119,7 +119,7 @@ const password = "Qx!9vZ%kW#yP";
 fn session(core: *Core, out: *std.Io.Writer.Allocating) !void {
     const rt = One.create(gpa, .of(core));
     defer rt.destroy();
-    var log: Log = .init(&out.writer, {});
+    var log: Log = .init(&out.writer, {}, null);
     rt.inner.recorder = log.recorder();
     _ = rt.start();
     _ = rt.send(.signIn, {}, null);
@@ -175,7 +175,7 @@ test "a log holds no part of a secret, only whether it is empty, and a replay ag
     defer again.destroy();
     var out_again: std.Io.Writer.Allocating = .init(gpa);
     defer out_again.deinit();
-    var log_again: Log = .init(&out_again.writer, read.settings.?);
+    var log_again: Log = .init(&out_again.writer, read.settings.?, null);
     again.recorder = log_again.recorder();
     var replay = try read.replaying(again);
     var count: usize = 0;

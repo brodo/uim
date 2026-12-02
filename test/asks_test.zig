@@ -906,7 +906,7 @@ test "12. a session with a question answered records, holds no part of the secre
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     {
-        var log: Log = .init(&out.writer, {});
+        var log: Log = .init(&out.writer, {}, null);
         var d: Driven = undefined;
         try d.initRecorded(log.recorder());
         defer d.deinit();

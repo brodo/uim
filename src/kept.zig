@@ -6,10 +6,13 @@
 const std = @import("std");
 
 /// Where a session keeps its history: a directory, and the `Io` that writes real files there,
-/// whatever `Io` the session runs on.
+/// whatever `Io` the session runs on; and the build the session runs on, which the head of its
+/// history names.
 pub const Keep = struct {
     io: std.Io,
     dir: std.Io.Dir,
+    /// A text the project's build hands in, such as the commit it was made from; null names none.
+    build: ?[]const u8 = null,
 };
 
 /// The file of a session's history. It stays where it is while it is open: its writer points

@@ -76,7 +76,7 @@ test "the log of a session of the large machine is written, read back and replay
     const gpa = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var log: uim.MessageLog(g) = .init(&out.writer, {});
+    var log: uim.MessageLog(g) = .init(&out.writer, {}, null);
     var core: Core = .{};
     const rt = Rt.create(gpa, .of(&core));
     defer rt.destroy();

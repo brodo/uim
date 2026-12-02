@@ -410,12 +410,16 @@ and its history on the standard error as it ends (architecture.md, section 5.1).
 To run such a session again in a later process, keep its history in a file as it goes: a
 session on real threads with `S.simulateHostedKeeping(gpa, io, &maker, seed, budget, .{}, keep,
 &reached)`,
-an exploration with `.keep = keep` in its budget, where `keep` is `.{ .io = io, .dir = dir }`. A
-session that ends at a violation leaves `history-<seed>.jsonl` (`history-round-of-<seed>.jsonl`
-for a round) in `dir`, and one an assertion ends leaves it as far as it came; `S.readKept` reads
-it back, `kept.replay(gpa, &maker)` replays its history, and a round's turns, with what each
-knew, run it again with `S.courseTurns`. A replay whose core or world answers otherwise than the
-file holds ends at the entry where the two part. A file holds what a log holds of a value, so a
+an exploration with `.keep = keep` in its budget, where `keep` is
+`.{ .io = io, .dir = dir, .build = build }`, and `build` is a text the app's build hands in, such
+as the commit it was made from, or null. A session that ends at a violation leaves
+`history-<seed>.jsonl` (`history-round-of-<seed>.jsonl` for a round) in `dir`, its head naming
+the build, and one an assertion ends leaves it as far as it came; `S.readKept` reads it back,
+`kept.replay(gpa, &maker, build)` replays its history on the build that replays, and a round's
+turns, with what each knew, run it again with `S.courseTurns`. A replay whose core or world
+answers otherwise than the file holds ends at the entry where the two part, and names the build
+the file was kept on and the one that replays it: on another build, a change between them may
+have led it otherwise, and on the same one it is a fault. A file holds what a log holds of a value, so a
 secret is `"•"` there: where a core or a world answered by a secret's letters, the replay ends
 where the two part and says so.
 

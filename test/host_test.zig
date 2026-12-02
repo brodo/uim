@@ -2261,7 +2261,7 @@ test "the C ABI: a session it records, read back and replayed on a fresh runtime
     defer rt.destroy();
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var again: uim.MessageLog(g) = .init(&out.writer, read.settings.?);
+    var again: uim.MessageLog(g) = .init(&out.writer, read.settings.?, null);
     rt.recorder = again.recorder();
     const last = (try read.replay(rt)).?;
     try expect(last.event == .finished);

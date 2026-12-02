@@ -8691,6 +8691,7 @@ pub fn Simulation(comptime M: type) type {
             if (asked.keep) |keep| {
                 session.keeper = try Keeper.create(a, keep, asked.kept, .{
                     .machine = M.digest,
+                    .build = keep.build,
                     .seed = seed,
                     .budget = budget,
                     .options = options,
@@ -8911,6 +8912,9 @@ pub fn Simulation(comptime M: type) type {
         pub const Head = struct {
             /// The digest of the machine (`M.digest`): a history of another is refused.
             machine: u64,
+            /// The build the session ran on, as its `Keep` named it; null where it named none. A
+            /// history of another build replays as one of the same does.
+            build: ?[]const u8 = null,
             /// The seed of the session: of its first turn.
             seed: u64,
             /// How many messages it chose before a quit of its own.
@@ -9015,14 +9019,20 @@ pub fn Simulation(comptime M: type) type {
                 k.arena.deinit();
             }
 
-            /// Replays the history as `replayHosted` does. Where the replay takes another course
-            /// than the history holds, at or after the entry that `hides` names, its violation
-            /// says so: an app core or a world that answered by more of the value than the file
-            /// holds answered otherwise in the session, and no replay from the file comes to the
-            /// same answer, as the file never holds a secret.
-            pub fn replay(k: *const Kept, gpa: Allocator, maker: anytype) !?HostedViolation {
+            /// Replays the history as `replayHosted` does, on `build`, the build that replays, as
+            /// a `Keep` names it. Where the replay takes another course than the history holds,
+            /// its violation names the build the history was recorded on and the one that
+            /// replays, so that a person knows whether a change between them or a fault led it
+            /// otherwise. At or after the entry that `hides` names, it says too that an app core
+            /// or a world that answered by more of the value than the file holds answered
+            /// otherwise in the session, and that no replay from the file comes to the same
+            /// answer, as the file never holds a secret.
+            pub fn replay(k: *const Kept, gpa: Allocator, maker: anytype, build: ?[]const u8) !?HostedViolation {
                 var reached: PointSet = .{};
-                return replayOn(gpa, maker, k.history, &reached, .{ .hides = k.hides });
+                return replayOn(gpa, maker, k.history, &reached, .{
+                    .hides = k.hides,
+                    .builds = .{ .recorded = k.head.build, .replays = build },
+                });
             }
         };
 
@@ -9160,6 +9170,26 @@ pub fn Simulation(comptime M: type) type {
             /// The first entry of a history read from a file that holds a value the file holds
             /// what a log holds of (`Kept.hides`).
             hides: ?usize = null,
+            /// The builds of a history read from a file and of its replay (`Kept.replay`).
+            builds: ?Builds = null,
+        };
+
+        /// The build a history read from a file was recorded on, and the one that replays it,
+        /// each null where it names none.
+        const Builds = struct {
+            recorded: ?[]const u8,
+            replays: ?[]const u8,
+
+            /// What a replay that takes another course than its history says of them.
+            fn parted(b: Builds, a: Allocator) Allocator.Error![]const u8 {
+                const recorded = b.recorded orelse
+                    return "; the history names no build it was recorded on: a change of the code since, or a fault";
+                const replays = b.replays orelse "one that names none";
+                if (b.replays != null and std.mem.eql(u8, recorded, replays)) return std.fmt.allocPrint(a, "; recorded and replayed on build {s}: the app core or the world decided by something the " ++
+                    "history does not hold, which is a fault", .{recorded});
+                return std.fmt.allocPrint(a, "; recorded on build {s}, replayed on {s}: a change between them may " ++
+                    "lead the replay otherwise; replay it on {s}", .{ recorded, replays, recorded });
+            }
         };
 
         /// How a replay holds the checks of a history's messages.
@@ -9195,6 +9225,7 @@ pub fn Simulation(comptime M: type) type {
                 .checks = how.checks,
                 .renumber = renumber,
                 .hides = how.hides,
+                .builds = how.builds,
             };
             // The violation holds the entries as the replay sent them, with the ids it handed out.
             const recorded = if (renumber) |n| n.out else history;
@@ -9599,16 +9630,19 @@ pub fn Simulation(comptime M: type) type {
             renumber: ?*Renumber = null,
             /// `How.hides`.
             hides: ?usize = null,
+            /// `How.builds`.
+            builds: ?Builds = null,
 
-            /// What a replay that takes another course than its history holds says besides,
-            /// where the history was read from a file and an entry up to here holds a value the
-            /// file holds less of (`Kept.hides`).
-            fn hidden(r: *const Replay, a: Allocator) Allocator.Error![]const u8 {
-                const from = r.hides orelse return "";
-                if (r.at < from) return "";
+            /// What a replay that takes another course than its history holds says besides, where
+            /// the history was read from a file: where an entry up to here holds a value the file
+            /// holds less of (`Kept.hides`), so, and the builds it was recorded and replayed on.
+            fn besides(r: *const Replay, a: Allocator) Allocator.Error![]const u8 {
+                const builds = if (r.builds) |b| try b.parted(a) else "";
+                const from = r.hides orelse return builds;
+                if (r.at < from) return builds;
                 return std.fmt.allocPrint(a, "; the history was read from a file, which holds of a value such " ++
                     "as a secret what a log holds, from its entry {d} on: an app core or a world that answered " ++
-                    "by more of it answers otherwise in a replay from the file", .{from});
+                    "by more of it answers otherwise in a replay from the file{s}", .{ from, builds });
             }
 
             fn run(r: *Replay, given: HistoryEntry) Err!void {
@@ -9643,7 +9677,7 @@ pub fn Simulation(comptime M: type) type {
                                 if (Log.Check.differs(check, .of(led))) |part| return sim.violate(
                                     "replayed, the message of entry {d} led otherwise than in its history, in " ++
                                         "its {t}: the replay takes another course from there{s}",
-                                    .{ r.at, part, try r.hidden(a) },
+                                    .{ r.at, part, try r.besides(a) },
                                 );
                             },
                             .ignored => {},
@@ -9683,7 +9717,7 @@ pub fn Simulation(comptime M: type) type {
                         }, &aiming);
                         const otherwise = "replayed, the effect at step {d} of #{d} ended otherwise{s}";
                         if (!typed.eql(outcome, x.outcome))
-                            return sim.violate(otherwise, .{ x.step, x.id, try r.hidden(a) });
+                            return sim.violate(otherwise, .{ x.step, x.id, try r.besides(a) });
                         sim.effectEnded(std.meta.activeTag(x.effect), outcome);
                     },
                     .fail => |x| {

@@ -140,7 +140,7 @@ const Explorer = struct {
 
     fn init(e: *Explorer, seed: u64) void {
         e.* = .{ .rt = undefined, .prng = .init(seed), .written = .init(gpa), .recorded = undefined };
-        e.recorded = .init(&e.written.writer, {});
+        e.recorded = .init(&e.written.writer, {}, null);
         e.rt = Rt.create(gpa, .of(&e.core));
         e.rt.probe = .{ .ptr = e, .took = took };
         e.rt.recorder = e.recorded.recorder();

@@ -914,6 +914,13 @@ pub fn Runtime(comptime M: type) type {
             message: Message,
             reason: RejectedReason,
             detail: []const u8 = "",
+
+            /// As a log holds it (`typed.logged`): without `detail`, so the check of a message
+            /// holds that it was refused, and why, by the reason, and a change of the words alone
+            /// changes no check.
+            pub fn logged(r: Rejected) Rejected {
+                return .{ .message = r.message, .reason = r.reason };
+            }
         };
 
         /// The message a `Rejected` is about. `progress`, `resolve` and

@@ -439,7 +439,7 @@ test "a closing window takes the quit alone, and the save runs in no window" {
 test "a log of a session that decided, withdrew and quit replays with every check holding" {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var log: Log = .init(&out.writer, {});
+    var log: Log = .init(&out.writer, {}, null);
     var core: Core = .{ .asks = true };
     defer core.deinit();
     const rt = Rt.create(gpa, .of(&core));

@@ -453,7 +453,7 @@ test "a simulated session's log replays on a fresh core with every check holding
     for (0..4) |seed| {
         var out: std.Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        var log: Log = .init(&out.writer, {});
+        var log: Log = .init(&out.writer, {}, null);
         // The session passes what its runtime tells it on to the recorder the core had.
         const recording: World.Make = .{ .log = &log };
         try expect(try S.simulateScheduled(gpa, &recording, seed, 200) == null);

@@ -501,7 +501,7 @@ test "a simulated session's log replays on a fresh core, which is asked again fo
     for (0..4) |seed| {
         var out: std.Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        var log: Log = .init(&out.writer, {});
+        var log: Log = .init(&out.writer, {}, null);
         const recording: World.Make = .{ .log = &log };
         try expect(try S.simulateScheduled(gpa, &recording, seed, 200) == null);
 

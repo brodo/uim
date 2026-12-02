@@ -245,7 +245,7 @@ test "a log of a session with a task run once more replays with every check hold
     defer c.destroy();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var log: Log = .init(&out.writer, {});
+    var log: Log = .init(&out.writer, {}, null);
     c.runtime.recorder = log.recorder();
     _ = c.one().start();
     const run = watchRun(c);
@@ -271,7 +271,7 @@ test "a log of a session with a task run once more replays with every check hold
     defer copy.destroy();
     var again_out: std.Io.Writer.Allocating = .init(gpa);
     defer again_out.deinit();
-    var again_log: Log = .init(&again_out.writer, {});
+    var again_log: Log = .init(&again_out.writer, {}, null);
     copy.runtime.recorder = again_log.recorder();
     var replay = try reader.replaying(copy.runtime);
     var messages: usize = 0;

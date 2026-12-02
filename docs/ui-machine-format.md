@@ -128,7 +128,8 @@ pub const M = uim.Compiled(machine);
   one subject that write it run one at a time (section 5)
 - `settings` (optional): The type of the settings a shell creates a core with, a struct. The C
   ABI hands them to the project; the runtime never reads them. The first line of a log holds
-  them as JSON, and a replay makes its core from them (architecture.md, section 5.2)
+  them as JSON, beside the machine's digest and the build the project names, and a replay makes
+  its core from them (architecture.md, section 5.2)
 - `texts` (optional): The namespace of the app's words that never change (section 1.3)
 
 ### 1.1 Syntax
@@ -2113,8 +2114,9 @@ These are the events the runtime produces:
 - `Rejected(message, reason, detail)`: The message was refused and nothing ran. It is the one
   way a message is refused. `message` says which message it was and what it was about.
   `reason` is one of the library's reasons, which a shell and a test compare; `detail` is text
-  that says more, for logs. A submit whose form is not valid is not one of them: the form
-  refuses it, and the event is `Shown` (section 8). The reasons:
+  that says more, for logs, which the check of a message in a log leaves out. A submit whose
+  form is not valid is not one of them: the form refuses it, and the event is `Shown`
+  (section 8). The reasons:
   - `not_running`: a message before `start`, or an action or a task after the session finished
   - `already_started`: a second `start`
   - `stale`: sent for an older view stack of its window (below), or to a window that closed, or a

@@ -202,8 +202,9 @@ The API of each part is described at the top of its file and on its declarations
   threads and a round of an exploration write their history to a file as they go (`Keep`), which
   a process an assertion ended leaves, and which a later one reads back (`readKept`), replays,
   holding each message to the check of what it led to, and runs again by the round's turns,
-  with what each knew; a replay from a file that takes another course where the file holds what
-  a log holds of a value, as of a secret, says so (`Kept.replay`). A violation is made shorter by
+  with what each knew; a replay from a file that takes another course names the build the file
+  was kept on and the one that replays it, and where the file holds what a log holds of a value,
+  as of a secret, says so (`Kept.replay`). A violation is made shorter by
   replays (`shrinkHosted`): after measuring how often a replay of the whole comes to it again, it
   leaves out a round's turns, a script's round's too, and then runs of messages while the same
   invariant still fails, handing out the ids of calls, runs and windows anew, so a call left out
@@ -227,11 +228,13 @@ The API of each part is described at the top of its file and on its declarations
   (`Scheduled.supported`), and not under the thread sanitizer
 - `src/message_log.zig`: `MessageLog(M)`, the messages of a session recorded through the
   runtime's `recorder`, written to an `Io.Writer` as lines of JSON as each is done, after a
-  first line that names the machine and holds the settings, each with a check of what it led
+  first line that names the machine and the build the project hands in and holds the settings,
+  each with a check of what it led
   to, each value written and hashed as a log holds it (`logged`); `MessageLog(M).Reader`,
   which reads them back a line at a time and replays them on a
-  fresh core, the times a source posted among them, refusing a log of another machine and
-  stopping at the first message whose check differs; `messagesOnly` and `Reader.initMessages`
+  fresh core, the times a source posted among them, refusing a log of another machine,
+  replaying one of another build as one of the same, and stopping at the first message whose
+  check differs, which holds of a refusal its reason and not its words; `messagesOnly` and `Reader.initMessages`
   write and read the lines of messages without the first line, as the simulator does
 - `src/layers.zig`: `layers.Layering(Layer)`, which checks that a project's files keep to their
   layers: from their source, their imports, their IO and what they read of the process, with

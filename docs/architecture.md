@@ -1474,7 +1474,8 @@ A **history kept in a file** is what a later process runs a session again from, 
 assertion that ends the process leaves it:
 
 - **Where.** `Keep` names a directory and the `Io` that writes real files there, whatever `Io`
-  the session runs on. `simulateHostedKeeping(gpa, io, &maker, seed, budget, options, keep,
+  the session runs on, and the build the session runs on, a text the project's build hands in,
+  or none. `simulateHostedKeeping(gpa, io, &maker, seed, budget, options, keep,
   &reached)`, which counts its points as `simulateHostedCounting` does,
   keeps the history of a session on real threads in `history-<seed>.jsonl`, and
   `Budget.keep` that of each round of an exploration in `history-round-of-<seed>.jsonl` of
@@ -1483,7 +1484,8 @@ assertion that ends the process leaves it:
   one an assertion ends leaves it as far as it came. A file that can't be written is left out,
   and the session runs on.
 - **The form.** Lines of JSON, each ended by a newline and flushed as it is written, each an
-  object of one member: `head` first, what ran (`Head`: the digest of the machine, the seed, the
+  object of one member: `head` first, what ran (`Head`: the digest of the machine, the build its
+  `Keep` named, null for none and none where the head has no such member, the seed, the
   budget, the options, the turns with what each knew, whether it ran on real threads, the
   script by its place and the round of an exploration), then an `entry` of the history as the
   session records it, `own`, the answer its own message must lead to, and `check`, the hash of
@@ -1499,17 +1501,22 @@ assertion that ends the process leaves it:
   assertion cut off left out, refuses one of another machine (`error.OtherMachine`) and one
   without its head (`error.NoFirstLine`), and returns the head, the history and how it ended
   (`Kept`), with the first entry that holds a value of a type that declares `logged`
-  (`Kept.hides`). `kept.replay(gpa, &maker)` replays the history as `replayHosted` does, and
-  where the replay takes another course from that entry on, its violation says that the file
-  holds what a log holds of such a value, and that an app core or a world that answered by more
-  of it answers otherwise from the file. `courseTurns` with the head's turns, budget and
-  options runs a round again, with what each turn knew, and no exploration. `writeKept` writes a
-  violation's history in the same form.
+  (`Kept.hides`). `kept.replay(gpa, &maker, build)` replays the history as `replayHosted` does,
+  on `build`, the build that replays, as a `Keep` names it. A history of another build replays
+  as one of the same does, and where the replay takes another course, its violation names the
+  build the head names and the one that replays: where they differ, a change between them may
+  lead it otherwise, and it says to replay on the head's; where they are the same, the app core
+  or the world decided by something the history does not hold, which is a fault; and a head
+  that names none is said to name none. Where it takes another course from the entry `hides`
+  names on, the violation says too that the file holds what a log holds of such a value, and
+  that an app core or a world that answered by more of it answers otherwise from the file.
+  `courseTurns` with the head's turns, budget and options runs a round again, with what each
+  turn knew, and no exploration. `writeKept` writes a violation's history in the same form.
 - **Another course.** Each message of a history holds the check of what it led to, the hashes a
   line of a message log holds, and `replayHosted` holds what each message leads to to it: a
   replay that takes another course, of an app core or a world that answers otherwise, ends as
-  the violation that names the entry of the message where the two part, and the part
-  (`test/history_test.zig`).
+  the violation that names the entry of the message where the two part, and the part, and,
+  replayed from a file, the builds (`test/history_test.zig`).
 
 The simulator is part of the library (`src/sim.zig`): `sim.Simulation(M)` for the compiled
 machine `M`. What it needs to know about a project comes from the project's `World`.
@@ -1608,8 +1615,8 @@ on, so a replay refuses a log of another machine and says where it takes another
   (§5.1). What a driver drops before the runtime, such as a host's outcome for a call
   nobody waits for, is not recorded. A host sets no recorder; a driver that records sets one
   before `start`. A runtime without one costs what it does without a log.
-- **The log.** `uim.MessageLog(M).init(writer, settings)` writes to the `std.Io.Writer` it is
-  given, and keeps nothing: the first line when it is made, and a message's line when the
+- **The log.** `uim.MessageLog(M).init(writer, settings, build)` writes to the `std.Io.Writer`
+  it is given, and keeps nothing: the first line when it is made, and a message's line when the
   message is done, each flushed with its newline. `log.recorder()` is the runtime's recorder. A
   driver that wants the log in memory gives it a writer into memory; a host calls it on its
   core thread. A write that fails sets `log.failed`, and no line is written after it.
@@ -1635,10 +1642,19 @@ on, so a replay refuses a log of another machine and says where it takes another
   changed only what a view under the top one shows differs in it, and whether a quit waits. The digest
   takes in the reasons of the conditions, the actions each view accepts, the quit among them,
   the turns, with the one each effect takes, the kinds of windows, the app's actions and the
-  targets of the windows. The event's hash takes in every window.
+  targets of the windows. The event's hash takes in every window. The hash of a refusal takes in
+  the message and the reason, and not `detail`, the words the runtime gives it for the log
+  (`Rejected.logged`), so a change of those words changes no check.
+
+  The first line names the build the session was recorded on, `build`, where the project hands
+  one in: a text its build gives it at compile time, such as the commit the app was made from
+  (§6.5, `build` of the project). The library reads nothing of its process for it, and a project
+  that hands in none writes a first line without it. The digest sees a change of the machine's
+  names, types and tables, and not of the code that runs on them, its conditions, the app core
+  and the runtime; the build names that code.
 
   ```json
-  {"machine":"5e0c7d2a91f3b4e8","settings":{"dir":"/tmp/app"}}
+  {"machine":"5e0c7d2a91f3b4e8","build":"69a82c9d","settings":{"dir":"/tmp/app"}}
   {"message":{"start":{}},"check":{"event":"…","effects":"…","sources":"…"}}
   {"message":{"post":{"run":1,"notification":{"tick":{"milliseconds":1767225600000}}}},"check":{…}}
   {"message":{"send":{"window":1,"action":"pick","payload":{"Pick":{"path":"a.txt"}},"revision":1}},"check":{…}}
@@ -1665,7 +1681,8 @@ on, so a replay refuses a log of another machine and says where it takes another
   [ui-machine-format.md, section 8](ui-machine-format.md#8-forms)). A value `jsonStringify` leaves
   out is still hashed whole. A machine with no such type writes the same lines and hashes.
 - **Reading.** `MessageLog(M).Reader.init(gpa, text)` reads the first line: `machine`, the
-  digest of the machine the log was recorded on, and `settings`, the session's, null for a log
+  digest of the machine the log was recorded on, `build`, the build, null for a log that names
+  none, and `settings`, the session's, null for a log
   of another machine, whose settings this one may not read. `reader.next()` reads a message at
   a time, with its check. A text cut off in a line reads up to the last whole one, and
   `reader.cutOff()` is what follows it. A line with a member it doesn't know is refused, and so
@@ -1678,7 +1695,11 @@ on, so a replay refuses a log of another machine and says where it takes another
   driver does, compares what it led to with the check of its line, and returns the message's
   place in the log, the message and its line, the event it led to, valid until the next
   message, and `differs`, the first part that differs, or null. It stops after the first that
-  differs: every message after it is another course. `rt` is fresh, on an app core made from
+  differs: every message after it is another course. A log of the same machine and another
+  build replays as one of the same build does; the replay says nothing of the build, and a
+  driver reads `reader.build` and says at the start and at a message that differs which build
+  the log was recorded on and which replays it: a change between two builds may lead a message
+  otherwise, and on the same build a message that differs is a fault. `rt` is fresh, on an app core made from
   the log's settings. The replay runs no effect, since the log holds how each ended, under the
   call ids and the steps the replay hands out again, and no source: the runtime turns the same
   runs on and off under the same ids, and the log holds what each posted, the time among it, so a replay
@@ -1694,6 +1715,8 @@ on, so a replay refuses a log of another machine and says where it takes another
   which records the same log again and reaches the same state and view, and whose hooks were
   handed the same values; it reads a log cut off in a line, refuses one of another machine
   before any message, and stops a replay at the message whose check differs, in each part. It
+  reads the build of a first line that names one and replays its log as one that names none,
+  and replays a log whose refusal is worded otherwise with every check holding. It
   replays a session of two windows whose edit no driver could read went to the one not in
   front, and reads the line of such an edit without its window.
   `test/host_test.zig` records a session a shell drives through the C functions, a line at a
@@ -2019,6 +2042,9 @@ the project's, which declares, with `M` its compiled machine:
 - and, where it has one, `pub fn allocator() Allocator`, which takes no project: the allocator
   of the core, of everything the C ABI allocates and of `create`'s `gpa`;
   `std.heap.smp_allocator` without it
+- and, where it has one, `pub const build: []const u8` (or `?[]const u8`), a text the project's
+  build hands in at compile time, such as the commit the app was made from, which the first line
+  of a log names (§5.2); without it, or null, a log names no build
 
 The machine
 is compiled into the core, so the shell doesn't pass it. The shell passes the settings the
@@ -2294,8 +2320,9 @@ app_range *app_slice(app_core *, app_window_id window,      // a range of a long
 
 // Recording, for a bug report (§5.2). Before app_start, from the thread that calls it;
 // after it, and a second time, it is ignored. `on_line` is called on the core thread with
-// each line of the log: the first, which names the machine and holds the settings, with the
-// message of app_start, and each one after as its message is done, before its event.
+// each line of the log: the first, which names the machine and the project's build and holds
+// the settings, with the message of app_start, and each one after as its message is done,
+// before its event.
 void app_record(app_core *, app_line_fn on_line, void *ctx);
 
 // What the shell gives back, from any thread, also after app_destroy. What each points to
