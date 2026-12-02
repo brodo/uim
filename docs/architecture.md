@@ -1273,7 +1273,11 @@ not compile, and a test asks first and is skipped:
   (`courseTurns`) comes to the invariant with a history no longer. Then it leaves out messages,
   each with the hooks of the world that follow it, in runs that halve from half the messages
   down to one, the start never, and keeps a history without a run where its replay still comes
-  to the invariant, up to where it does. A replay of a history with entries left out sends an
+  to the invariant, up to where it does. A single message is also left out alone, its hooks kept:
+  those that follow a message may be of a call another message made, as an executor's that ran
+  on while the session sent something else. Where a single message went, the runs are tried
+  again from the longest, as messages that only go together, a view opened and closed again
+  before a message sent stale to the revision between, may go now. A replay of a history with entries left out sends an
   action and an edit at the revision their window shows then, as the session would on the view
   before it, but one sent stale on purpose, and reads no check of a message; a message that
   names a call by its id stays as it is, so a run that leaves out a call before it is kept. Once

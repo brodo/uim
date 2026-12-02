@@ -8860,7 +8860,9 @@ pub fn Simulation(comptime M: type) type {
         /// first, one at a time, where the session of the rest comes to the same invariant
         /// (`courseTurns`). Then it leaves out messages, each with the hooks of the world that
         /// follow it, in runs that halve until a single message, where the replay without them
-        /// still comes to the invariant, and the history ends where it does. What it returns has
+        /// still comes to the invariant, and the history ends where it does; a single message
+        /// also alone, its hooks kept, and where one went, the runs from the longest again. What
+        /// it returns has
         /// the check of what each of its messages leads to there, and replays to the same
         /// invariant with the checks held. `violation` stays the caller's.
         pub fn shrinkHosted(
@@ -8937,19 +8939,28 @@ pub fn Simulation(comptime M: type) type {
                 var removed = false;
                 var i: usize = 0;
                 while (i < units.len) {
-                    if (replays >= shrinking.most) break :search;
-                    const end = @min(i + chunk, units.len);
-                    const from = units[i].begin;
-                    const to = units[end - 1].end;
                     const a = scratch.allocator();
-                    const candidate = try a.alloc(HistoryEntry, cur.history.len - (to - from));
-                    @memcpy(candidate[0..from], cur.history[0..from]);
-                    @memcpy(candidate[from..], cur.history[to..]);
-                    const found = for (0..tries) |_| {
-                        replays += 1;
-                        const again = try replayIgnoring(gpa, maker, candidate) orelse continue;
-                        if (sameInvariant(problem, again.problem)) break again;
-                        again.deinit();
+                    const end = @min(i + chunk, units.len);
+                    // The run of units, then, of a single unit, its message alone: the hooks that
+                    // follow a message may be of a call another message made, as an executor's
+                    // that ran on as the session sent something else.
+                    const spans: [2]Unit = .{
+                        .{ .begin = units[i].begin, .end = units[end - 1].end },
+                        .{ .begin = units[i].begin, .end = units[i].begin + 1 },
+                    };
+                    const tried = if (chunk == 1 and units[i].end - units[i].begin > 1) spans[0..2] else spans[0..1];
+                    const found = for (tried) |span| {
+                        if (replays >= shrinking.most) break :search;
+                        const candidate = try a.alloc(HistoryEntry, cur.history.len - (span.end - span.begin));
+                        @memcpy(candidate[0..span.begin], cur.history[0..span.begin]);
+                        @memcpy(candidate[span.begin..], cur.history[span.end..]);
+                        const shorter = for (0..tries) |_| {
+                            replays += 1;
+                            const again = try replayIgnoring(gpa, maker, candidate) orelse continue;
+                            if (sameInvariant(problem, again.problem)) break again;
+                            again.deinit();
+                        } else null;
+                        if (shorter) |s| break s;
                     } else null;
                     if (found) |shorter| {
                         cur.deinit();
@@ -8961,6 +8972,11 @@ pub fn Simulation(comptime M: type) type {
                 if (!removed) {
                     if (chunk == 1) break;
                     chunk /= 2;
+                } else if (chunk == 1) {
+                    // What a single message left out lets go may be a run of messages that only
+                    // go together, as a view opened and closed again before a message sent stale
+                    // to the revision between: the runs are tried again from the longest.
+                    chunk = std.math.maxInt(usize);
                 }
             }
 
