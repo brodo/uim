@@ -9,6 +9,9 @@
 //!     ends_in_session kept|kept_turns <dir> <file>
 //!
 //! `explored` runs an exploration of sessions through a host on a scheduler (`exploreScheduled`).
+//! `overflow` runs a session on a scheduler whose world's third put needs more than its task's
+//! stack, with the assertion off: it faults at the page that guards the stack's end, and the
+//! process ends by the abort that follows Zig's message of the fault.
 //! With `<dir>`, `explored` and `threads` keep the history of their session in a file there as
 //! it goes (`Keep`), which the assertion leaves.
 //!
@@ -79,6 +82,8 @@ const Core = struct {
     world: S.World,
     /// Whether the app core asserts.
     asserts: *const bool,
+    /// Whether the world's third put needs more stack than there is.
+    overflows: bool,
     /// The app core: how many puts it has seen.
     seen: i64 = 0,
     /// The world: how many puts it made.
@@ -121,26 +126,42 @@ const Core = struct {
 
     pub fn execute(c: *Core, _: Allocator, comptime effect: M.Effect, _: *S.Job) !M.ResultOf(effect) {
         c.made += 1;
+        if (c.overflows and c.made > most_puts) _ = deeper(0);
         return .{ .n = c.made };
+    }
+
+    /// Calls itself in frames of 64 KiB until the stack ends.
+    fn deeper(depth: usize) usize {
+        var frame: [64 * 1024]u8 = undefined;
+        const lowest: *volatile u8 = &frame[0];
+        lowest.* = @truncate(depth);
+        return deeper(depth + 1) +% lowest.*;
     }
 
     pub fn check(_: *Core, _: *const S.Simulator, _: *const Rt.Shown, _: *uim.sim.Problems) !void {}
 
     const Make = struct {
         asserts: *const bool,
+        overflows: bool = false,
 
         pub fn make(mk: *const Make, a: Allocator) !*Core {
             const c = try a.create(Core);
-            c.* = .{ .gpa = a, .runtime = undefined, .world = .of(c), .asserts = mk.asserts };
+            c.* = .{
+                .gpa = a,
+                .runtime = undefined,
+                .world = .of(c),
+                .asserts = mk.asserts,
+                .overflows = mk.overflows,
+            };
             c.runtime = Rt.create(a, .of(c));
             return c;
         }
     };
 };
 
-const Kind = enum { explored, scheduled, threads, replay, kept, kept_turns };
+const Kind = enum { explored, scheduled, threads, replay, overflow, kept, kept_turns };
 
-const usage = "usage: ends_in_session explored|scheduled|threads|replay <seed> <budget> [<dir>]\n" ++
+const usage = "usage: ends_in_session explored|scheduled|threads|replay|overflow <seed> <budget> [<dir>]\n" ++
     "       ends_in_session kept|kept_turns <dir> <file>\n";
 
 pub fn main(init: std.process.Init) !u8 {
@@ -158,8 +179,8 @@ pub fn main(init: std.process.Init) !u8 {
         return 3;
     }
 
-    var asserts = true;
-    const maker: Core.Make = .{ .asserts = &asserts };
+    var asserts = kind != .overflow;
+    const maker: Core.Make = .{ .asserts = &asserts, .overflows = kind == .overflow };
     if (reads) {
         var dir = try std.Io.Dir.cwd().openDir(io, args[2], .{});
         defer dir.close(io);
@@ -191,7 +212,7 @@ pub fn main(init: std.process.Init) !u8 {
             });
             found.deinit();
         },
-        .scheduled => if (comptime uim.sim.Scheduled.supported) {
+        .scheduled, .overflow => if (comptime uim.sim.Scheduled.supported) {
             if (try S.simulateScheduled(gpa, &maker, seed, budget)) |v| v.deinit();
         },
         .threads => if (keep) |k| {

@@ -106,10 +106,11 @@ by itself, `std.log` and what of `std.debug` prints, dumps or locks it, and allo
 assertion. So the check a test makes of a machine's stacks, which logs the stack too deep, is in
 a file of the testing layer (`src/stacks_expect.zig`), beside the listing, which does no IO.
 The simulator runs the seeds of an exploration on threads of the `Io` it is handed, and does no
-other IO (§5.1), but in two files of a layer of its own, of what the process leaves as it ends:
+other IO (§5.1), but in three files of a layer of its own, of what the process leaves as it ends:
 what names its sessions (`src/sessions.zig`) handles the signal of an abort and writes to the
-standard error, and the file a session keeps its history in (`src/kept.zig`) is created,
-written, closed and deleted in a directory a caller names.
+standard error, the file a session keeps its history in (`src/kept.zig`) is created,
+written, closed and deleted in a directory a caller names, and the page that guards a task's
+stack on the scheduler (`src/guard.zig`) is made one that may not be read or written.
 
 "Pure" means no IO, no clock and no randomness. Time and ids come in as data. The runtime plus the
 app core is a deterministic function of the messages it receives: the simulator relies on it to
@@ -1065,8 +1066,18 @@ seed gives (**On a scheduler**, below):
   sanitizer, which does not follow a change of stack (`Scheduled.supported`): elsewhere
   `Scheduled.create` and `simulateScheduled` do not compile, and a test asks first and is
   skipped. A task's stack is 16 MiB unless `Scheduled.create` is given another size
-  (`test/scheduled_test.zig`). The host's `slice` answers `error.WouldDeadlock` to every task
-  on it once the core thread runs, as it tells the core thread by a variable of the thread.
+  (`test/scheduled_test.zig`), in whole pages, and below its end is a page that may not be read
+  or written (`src/guard.zig`, `std.process.protectMemory`): a task that needs more than its stack
+  faults there, where its stack grows into the page; a frame larger than a page that touches
+  nothing in it jumps over it unless the compiler probes the stack. In a build with Zig's
+  handler of a fault (`Debug`, `ReleaseSafe`), the process writes "Segmentation fault" or "Bus
+  error at address …" and the stack trace, and aborts, and the
+  abort names the session the task was of, as an assertion does (below); without it, the process
+  ends by the fault's signal, and names nothing. The scheduler also looks at the word at each
+  stack's end at each change of task, and panics where it was written: on a platform that
+  protects no memory, that is all that holds a stack to its end. The host's `slice` answers
+  `error.WouldDeadlock` to every task on it once the core thread runs, as it tells the core
+  thread by a variable of the thread.
 - **Turns.** A session on a scheduler takes turns (`Turn`): where it comes to choose its next
   message with `at` messages chosen, its generator, its features and the scheduler's generator
   become those of the turn's `seed`. Its first turn is at 0 and holds the seed it starts with, of
@@ -1377,7 +1388,10 @@ the library's while it runs, by one compare and swap, with a function that write
 - **Checked.** The build runs `test/ends_in_session.zig`, a program whose app core asserts what
   the third put of a session breaks, once for each kind, and expects the signal, Zig's panic
   line and the session's name on its standard error; `test/ends_in_session_panic.zig` is the
-  same program with the panic handler in its root, which runs a session on real threads. They run
+  same program with the panic handler in its root, which runs a session on real threads; and a
+  session on a scheduler whose world's third put needs more than its task's stack (`overflow`)
+  ends by the abort of Zig's message of the fault at the page that guards the stack, with its
+  session named. They run
   where assertions are on (`Debug`, `ReleaseSafe`), and the kinds on a scheduler, a round of
   `exploreScheduled` among them, where the target has one. A session on real threads and a round
   of an exploration run once more keeping their histories in a directory of the build's; a

@@ -3,7 +3,8 @@
 //! IO; the simulator runs the seeds of an exploration on threads, and a session through a host, on
 //! threads or on its scheduler, an `Io` of fibers for threading and the time, and what names its
 //! sessions as the process ends handles a signal and writes to the standard error, and the file a
-//! session keeps its history in writes to a directory; the host
+//! session keeps its history in writes to a directory, and the page that guards a task's stack is
+//! protected; the host
 //! runs threads and timers and no IO of an app's own; the C ABI sits on the host, and records a session in a
 //! message log when a shell asks it to. The build copies `src/` beside
 //! this file, so `@embedFile` reads it, and gives the copy's path as
@@ -21,8 +22,9 @@ const Layer = enum {
     runtime,
     simulator,
     /// What names the sessions that run as the process ends: it handles the signal of an abort
-    /// and writes to the standard error; and the file a session keeps its history in, which
-    /// the process leaves as it ends.
+    /// and writes to the standard error; the file a session keeps its history in, which
+    /// the process leaves as it ends; and the page that guards a task's stack on the scheduler,
+    /// which ends the process where the stack overflows.
     crash,
     /// The log that records the messages of a session and replays them.
     message_log,
@@ -62,6 +64,7 @@ const files = [_]check.File{
     file("scheduled.zig", .simulator),
     file("sessions.zig", .crash),
     file("kept.zig", .crash),
+    file("guard.zig", .crash),
     file("message_log.zig", .message_log),
     file("host.zig", .host),
     file("abi.zig", .c_abi),

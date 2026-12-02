@@ -35,11 +35,18 @@ const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const Io = std.Io;
 const fiber = Io.fiber;
+const guard = @import("guard.zig");
 
 pub const Scheduled = struct {
     gpa: Allocator,
     prng: std.Random.DefaultPrng,
+    /// The size of a task's stack, whole pages, without the page that guards it.
     stack_size: usize,
+    /// The size of the page that guards the end of each stack, which comes first in its block.
+    guard_size: usize,
+    /// The pages that guard the stacks may not be read or written: the platform protects
+    /// memory. Where it does not, the word at a stack's end is all that is looked at.
+    guarded: ?bool = null,
     /// The task of the thread that made it: it has the thread's own stack.
     main: Task,
     current: *Task,
@@ -75,9 +82,11 @@ pub const Scheduled = struct {
     pub const start: i96 = 1_767_225_600 * std.time.ns_per_s;
 
     pub const Options = struct {
-        /// The size of the stack of each task, in bytes. A task that needs more than its stack
-        /// writes past it: the scheduler looks at the word at the stack's end at each change of
-        /// task and panics where it was written.
+        /// The size of the stack of each task, in bytes, rounded up to whole pages. Below its
+        /// end is a page that may not be read or written, where the platform protects memory:
+        /// a task that needs more than its stack faults there, and the process ends. The
+        /// scheduler also looks at the word at the stack's end at each change of task, and
+        /// panics where it was written.
         stack_size: usize = default_stack_size,
     };
 
@@ -91,7 +100,6 @@ pub const Scheduled = struct {
         EveryTaskWaits,
     };
 
-    const stack_alignment: Alignment = .@"16";
     /// What the word at the end of a stack holds.
     const canary: u64 = 0x5ca1ab1e_0ddba11;
 
@@ -108,8 +116,8 @@ pub const Scheduled = struct {
         /// It took a cancel in an await, and passed it on to the task or the group it awaits.
         cancel_passed: bool = false,
         protection: Io.CancelProtection = .unblocked,
-        /// Null for the task of the thread, and once the task ended and its stack is kept in
-        /// `spare`.
+        /// The block of its stack, the page that guards it first: null for the task of the
+        /// thread, and once the task ended and its stack is kept in `spare`.
         stack: ?[]u8 = null,
         /// The copy of what the task was started with and, for a future, room for its result.
         closure: []u8 = &.{},
@@ -149,10 +157,12 @@ pub const Scheduled = struct {
         if (!supported) @compileError("uim.sim.Scheduled has no fibers on this target: ask Scheduled.supported first");
         std.debug.assert(options.stack_size >= 4096);
         const s = try gpa.create(Scheduled);
+        const page = guard.size();
         s.* = .{
             .gpa = gpa,
             .prng = .init(seed),
-            .stack_size = std.mem.alignForward(usize, options.stack_size, stack_alignment.toByteUnits()),
+            .stack_size = std.mem.alignForward(usize, options.stack_size, page),
+            .guard_size = page,
             .main = .{ .id = 0, .scheduled = s, .kind = .main },
             .current = undefined,
         };
@@ -167,7 +177,7 @@ pub const Scheduled = struct {
         s.reap();
         for (s.tasks.items) |task| s.free(task);
         s.tasks.deinit(s.gpa);
-        for (s.spare.items) |stack| s.gpa.rawFree(stack, stack_alignment, @returnAddress());
+        for (s.spare.items) |stack| s.freeStack(stack);
         s.spare.deinit(s.gpa);
         s.gpa.destroy(s);
     }
@@ -308,14 +318,19 @@ pub const Scheduled = struct {
         errdefer s.gpa.rawFree(closure[0..closure_size], closure_alignment, @returnAddress());
         @memcpy(closure[0..context.len], context);
         // Not through `alloc`, which fills what it hands out in a safe build: a stack is large,
-        // and a task writes a small part of it.
-        const stack = if (s.spare.pop()) |kept|
-            kept.ptr
-        else
-            s.gpa.rawAlloc(s.stack_size, stack_alignment, @returnAddress()) orelse return error.OutOfMemory;
+        // and a task writes a small part of it. A stack kept in `spare` keeps its guard.
+        const stack = if (s.spare.pop()) |kept| kept.ptr else made: {
+            const block = s.gpa.rawAlloc(s.blockSize(), s.blockAlignment(), @returnAddress()) orelse
+                return error.OutOfMemory;
+            const protected = guard.protect(block[0..s.guard_size]);
+            if (s.guarded == null) s.guarded = protected;
+            // A platform protects every page or none.
+            std.debug.assert(s.guarded == protected);
+            break :made block;
+        };
         errdefer comptime unreachable;
-        @as(*align(1) u64, @ptrCast(stack)).* = canary;
-        const slot: **Task = @ptrFromInt(@intFromPtr(stack) + s.stack_size - 16);
+        @as(*align(1) u64, @ptrCast(stack + s.guard_size)).* = canary;
+        const slot: **Task = @ptrFromInt(@intFromPtr(stack) + s.blockSize() - 16);
         slot.* = task;
         // The address a fiber's first function would return to is 0, where a walk of its stack
         // ends: an allocator that checks for leaks walks it at every allocation.
@@ -326,7 +341,7 @@ pub const Scheduled = struct {
             .id = s.started,
             .scheduled = s,
             .kind = kind,
-            .stack = stack[0..s.stack_size],
+            .stack = stack[0..s.blockSize()],
             .closure = closure[0..closure_size],
             .closure_alignment = closure_alignment,
             .context = switch (builtin.cpu.arch) {
@@ -399,8 +414,23 @@ pub const Scheduled = struct {
 
     fn checkStack(task: *const Task) void {
         const stack = task.stack orelse return;
-        if (@as(*align(1) const u64, @ptrCast(stack.ptr)).* != canary)
-            std.debug.panic("task {d} wrote past its stack of {d} bytes", .{ task.id, stack.len });
+        const s = task.scheduled;
+        if (@as(*align(1) const u64, @ptrCast(stack.ptr + s.guard_size)).* != canary)
+            std.debug.panic("task {d} wrote past its stack of {d} bytes", .{ task.id, s.stack_size });
+    }
+
+    /// A stack's block: the page that guards it, then the stack.
+    fn blockSize(s: *const Scheduled) usize {
+        return s.guard_size + s.stack_size;
+    }
+
+    fn blockAlignment(s: *const Scheduled) Alignment {
+        return .fromByteUnits(s.guard_size);
+    }
+
+    fn freeStack(s: *Scheduled, stack: []u8) void {
+        if (s.guarded == true) guard.release(stack[0..s.guard_size]);
+        s.gpa.rawFree(stack, s.blockAlignment(), @returnAddress());
     }
 
     /// Frees `task`, which is one of `tasks`.
@@ -411,7 +441,7 @@ pub const Scheduled = struct {
     }
 
     fn free(s: *Scheduled, task: *Task) void {
-        if (task.stack) |stack| s.gpa.rawFree(stack, stack_alignment, @returnAddress());
+        if (task.stack) |stack| s.freeStack(stack);
         s.gpa.rawFree(task.closure, task.closure_alignment, @returnAddress());
         s.gpa.destroy(task);
     }

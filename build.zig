@@ -134,6 +134,21 @@ pub fn build(b: *std.Build) void {
                     "    start, seed 1, the world's 14971601782005023387\n",
                 "      execute Put #3 at step 1\n      check\n    result of #3 at step 1\n\n",
             } },
+            // A task that needs more than its stack faults at the page that guards its end, and
+            // Zig's message of the fault aborts: the session on the thread that faulted is named.
+            .{
+                .root = "test/ends_in_session.zig",
+                .kind = "overflow",
+                .scheduler = true,
+                .names = &.{
+                    " at address 0x",
+                    "\nuim: the process ends in a session of the simulator, on its thread:\n" ++
+                        "  a session through a host on a scheduler, seed 1\n",
+                    // The third put's execute faulted before the history recorded it.
+                    "  its history, 16 entries, the last the newest:\n",
+                    "    send put, revision 2\n\n",
+                },
+            },
             .{ .root = "test/ends_in_session.zig", .kind = "replay", .scheduler = true, .names = &.{
                 "panic: reached unreachable code",
                 "  a replay of a history of 58 entries on one thread, at entry 19\n" ++
