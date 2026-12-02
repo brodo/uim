@@ -62,11 +62,11 @@ const Core = struct {
         if (c.keeps == .more_and_shows) c.rows += 1;
     }
 
-    fn bytes(c: *Core) u64 {
+    fn bytes(c: *Core, _: *const uim.sim.Work) u64 {
         return c.kept.items.len;
     }
 
-    fn shown(c: *Core) u64 {
+    fn shown(c: *Core, _: *const uim.sim.Work) u64 {
         return c.rows;
     }
 

@@ -204,7 +204,11 @@ The hooks a world may declare, each typed per effect, error or source as an app 
   world reads of what it holds after each check, such as the bytes its app core holds, each held
   against one of what the app shows, such as the rows of its lists; a session fails where a
   measure grows past the limit over a window of checks while what it is held against stays as
-  large, and names the measure and both ends of the window.
+  large, and names the measure and both ends of the window. Each reads, beside the world, the
+  work of the events since the last check (`uim.sim.Work`): per view, the view models built,
+  their rows, and those of them that changed. A measure with a `uim.sim.Bound` is held at each
+  check to what it is held against, as the rows built to the rows that changed, and needs no
+  `growth`.
 
 **Threads.** The session holds one lock around every hook of the world: `execute` on an executor's
 thread of the host, or on the core thread where the session runs the effect as the shell, and

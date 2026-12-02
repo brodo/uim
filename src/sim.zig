@@ -212,17 +212,152 @@ pub const Options = struct {
 };
 
 /// A number a world reads of its app after each check, such as the bytes its app core holds or
-/// the work the last event took, held against what the app shows, such as the rows its lists
-/// show (`World.of`, `measures`). `T` is the world's own type.
+/// the work the events since the last check took, held against what the app shows, such as the
+/// rows its lists show or the rows that changed (`World.of`, `measures`). `T` is the world's own
+/// type. Each function is handed the world and the work of the events since the last check.
 pub fn Measure(comptime T: type) type {
     return struct {
         /// What it measures, as a violation names it: "the bytes the app core holds".
         name: []const u8,
-        read: fn (world: *T) u64,
+        read: fn (world: *T, work: *const Work) u64,
         /// What it is held against, as a violation names it: "the rows the lists show".
         against: []const u8,
-        shown: fn (world: *T) u64,
+        shown: fn (world: *T, work: *const Work) u64,
+        /// Where set, the measure is held at each check to what it is held against (`Bound`),
+        /// and not to the world's `growth`.
+        bound: ?Bound = null,
     };
+}
+
+/// How much a measure may be at each check, against what it is held against: at most `percent`
+/// percent of it and `by` besides. A session fails as a violation at the check where a measure
+/// is more: as the rows an event built, held against the rows that changed, fail where one row
+/// changed and every row was built again, and pass where ten rows came and ten were built.
+pub const Bound = struct {
+    percent: u32 = 100,
+    /// What the measure may be besides, in its own units: the work no change needs.
+    by: u64 = 0,
+};
+
+/// What the events since the last check made the app core build, per view of the machine by
+/// its place among the views (`of`): the view models of each open view of each window, which
+/// the runtime builds for each event it shows, and of them those that differ from what the
+/// same entry of the same window showed in the event before, or that the entry did not show.
+/// A row is an item of a list of a view model, any slice but a text, and each row an item holds
+/// in turn; a row that changed is one at a place of its list where the event before showed
+/// another, or none.
+pub const Work = struct {
+    views: []const Built,
+
+    pub const Built = struct {
+        /// The view models built.
+        models: u64 = 0,
+        /// Their rows.
+        rows: u64 = 0,
+        /// The view models built that changed.
+        changed_models: u64 = 0,
+        /// The rows that changed in them.
+        changed_rows: u64 = 0,
+
+        fn add(b: *Built, other: Built) void {
+            b.models += other.models;
+            b.rows += other.rows;
+            b.changed_models += other.changed_models;
+            b.changed_rows += other.changed_rows;
+        }
+    };
+
+    /// What was built for the view `view`, a value of the machine's `View`.
+    pub fn of(work: *const Work, view: anytype) Built {
+        return work.views[@backingInt(view)];
+    }
+
+    /// What was built for every view.
+    pub fn all(work: *const Work) Built {
+        var out: Built = .{};
+        for (work.views) |b| out.add(b);
+        return out;
+    }
+};
+
+/// The rows of `x`, a value of a view model: the items of each list it holds, any slice but a
+/// text, and the rows of each item (`Work`).
+fn rowsOf(x: anytype) u64 {
+    const T = @TypeOf(x);
+    switch (@typeInfo(T)) {
+        .optional => return if (x) |value| rowsOf(value) else 0,
+        .pointer => |p| switch (p.size) {
+            .slice => {
+                if (p.child == u8 or comptime typed.impossible(p.child)) return 0;
+                var n: u64 = x.len;
+                for (x) |item| n += rowsOf(item);
+                return n;
+            },
+            .one => return rowsOf(x.*),
+            else => @compileError("no rows of a " ++ @typeName(T)),
+        },
+        .@"struct" => |s| {
+            var n: u64 = 0;
+            inline for (s.field_names) |name| n += rowsOf(@field(x, name));
+            return n;
+        },
+        .array => {
+            var n: u64 = 0;
+            for (x) |item| n += rowsOf(item);
+            return n;
+        },
+        .@"union" => switch (x) {
+            inline else => |case| return rowsOf(case),
+        },
+        else => return 0,
+    }
+}
+
+/// The rows of `x` that differ from those of `y`, which it took the place of (`Work`): an item
+/// of a list at a place where `y` holds another or none is a row that changed, with its rows
+/// where `y` held none and those of its own that changed otherwise.
+fn changedRows(x: anytype, y: @TypeOf(x)) u64 {
+    const T = @TypeOf(x);
+    switch (@typeInfo(T)) {
+        .optional => {
+            const now = x orelse return 0;
+            const was = y orelse return rowsOf(now);
+            return changedRows(now, was);
+        },
+        .pointer => |p| switch (p.size) {
+            .slice => {
+                if (p.child == u8 or comptime typed.impossible(p.child)) return 0;
+                var n: u64 = 0;
+                for (x, 0..) |item, i| {
+                    if (i >= y.len) {
+                        n += 1 + rowsOf(item);
+                    } else if (!typed.eql(item, y[i])) {
+                        n += 1 + changedRows(item, y[i]);
+                    }
+                }
+                return n;
+            },
+            .one => return changedRows(x.*, y.*),
+            else => @compileError("no rows of a " ++ @typeName(T)),
+        },
+        .@"struct" => |s| {
+            var n: u64 = 0;
+            inline for (s.field_names) |name| n += changedRows(@field(x, name), @field(y, name));
+            return n;
+        },
+        .array => {
+            var n: u64 = 0;
+            for (x, y) |a, b| n += changedRows(a, b);
+            return n;
+        },
+        .@"union" => {
+            if (std.meta.activeTag(x) != std.meta.activeTag(y)) return rowsOf(x);
+            switch (x) {
+                inline else => |case, tag| return changedRows(case, @field(y, @tagName(tag))),
+            }
+        },
+        else => return 0,
+    }
 }
 
 /// How much a world's measure may grow over a session (`World.of`, `growth`). A session fails
@@ -1787,12 +1922,12 @@ pub fn Simulation(comptime M: type) type {
             /// What each of its `measures` measures and is held against, in their order: none
             /// where it declares none.
             measures: []const MeasureName = &.{},
-            /// How much its measures may grow, where it declares `measures`.
+            /// How much its measures without a bound may grow, where it declares one.
             growth: ?Growth = null,
 
             const no_aims: [effect_count]u16 = @splat(0);
 
-            pub const MeasureName = struct { name: []const u8, against: []const u8 };
+            pub const MeasureName = struct { name: []const u8, against: []const u8, bound: ?Bound = null };
             /// A measure's value and the value of what it is held against, read after a check.
             pub const Sample = struct { value: u64, shown: u64 };
 
@@ -1835,7 +1970,7 @@ pub fn Simulation(comptime M: type) type {
                 left: *const fn (Allocator, *anyopaque, *const Request, OpError, std.Random) anyerror!void,
                 calls: *const fn (*anyopaque, []const Rt.InTurn) anyerror!void,
                 ended: *const fn (Allocator, *anyopaque, Rt.Run, M.Error) anyerror!?OpError,
-                measure: *const fn (*anyopaque, usize) Sample,
+                measure: *const fn (*anyopaque, usize, *const Work) Sample,
             };
 
             /// Wraps a pointer to an implementation. Each hook about an
@@ -1940,12 +2075,14 @@ pub fn Simulation(comptime M: type) type {
             ///   aim is the session's, and a replay hands `execute` the same. Default: none, and
             ///   no effect is aimed.
             /// - `measures`, a list of `uim.sim.Measure(T)`, and `growth`, a `uim.sim.Growth`:
-            ///   numbers it reads of its app after each check, each held against one of what the
-            ///   app shows, and how much a measure may grow over a window of checks while what it
-            ///   is held against stays as large (`Growth`). A measure reads the world and what it
-            ///   holds, on the core thread, and changes nothing; it reads what the messages of the
-            ///   session made, so a replay of its history reads the same. Default: none, and
-            ///   nothing is measured.
+            ///   numbers it reads of its app and of the work of the events since the last check
+            ///   (`Work`) after each check, each held against one of what the app shows, and how
+            ///   much a measure may grow over a window of checks while what it is held against
+            ///   stays as large (`Growth`), or, for one with a `Bound`, how much it may be against
+            ///   it at each check. `growth` is declared where a measure has no bound. A measure
+            ///   reads the world and what it holds, on the core thread, and changes nothing; it
+            ///   reads what the messages of the session made, so a replay of its history reads
+            ///   the same. Default: none, and nothing is measured.
             pub fn of(impl: anytype) World {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 comptime {
@@ -1959,8 +2096,12 @@ pub fn Simulation(comptime M: type) type {
                             @tagName(executor_data_errors[0]) ++ ", an error of error_data an executor fails with");
                     if (@hasDecl(T, "Change") != @hasDecl(T, "disturbAs"))
                         @compileError(@typeName(T) ++ " declares one of `Change` and `disturbAs` without the other");
-                    if (@hasDecl(T, "measures") != @hasDecl(T, "growth"))
-                        @compileError(@typeName(T) ++ " declares one of `measures` and `growth` without the other");
+                    if (@hasDecl(T, "growth") and !@hasDecl(T, "measures"))
+                        @compileError(@typeName(T) ++ " declares `growth` without `measures`");
+                    if (@hasDecl(T, "measures") and !@hasDecl(T, "growth")) for (T.measures) |measured| {
+                        if (measured.bound == null) @compileError(@typeName(T) ++ " declares the measure \"" ++
+                            measured.name ++ "\" without a bound, and no `growth`");
+                    };
                     if (@hasDecl(T, "growth") and T.growth.window < 8)
                         @compileError(@typeName(T) ++ ".growth.window is less than 8 checks");
                 }
@@ -2082,17 +2223,17 @@ pub fn Simulation(comptime M: type) type {
                             },
                         }
                     }
-                    fn measure(p: *anyopaque, k: usize) Sample {
+                    fn measure(p: *anyopaque, k: usize, work: *const Work) Sample {
                         if (comptime !@hasDecl(T, "measures")) unreachable;
                         inline for (T.measures, 0..) |measured, i| if (i == k) {
-                            return .{ .value = measured.read(self(p)), .shown = measured.shown(self(p)) };
+                            return .{ .value = measured.read(self(p), work), .shown = measured.shown(self(p), work) };
                         };
                         unreachable;
                     }
                     const names: []const MeasureName = if (@hasDecl(T, "measures")) names: {
                         var out: [T.measures.len]MeasureName = undefined;
                         for (T.measures, &out) |measured, *n| {
-                            n.* = .{ .name = measured.name, .against = measured.against };
+                            n.* = .{ .name = measured.name, .against = measured.against, .bound = measured.bound };
                         }
                         const done = out;
                         break :names &done;
@@ -2612,6 +2753,10 @@ pub fn Simulation(comptime M: type) type {
             /// (`Growth.after`).
             measured: u64 = 0,
             unmeasured: u64 = 0,
+            /// Where the world declares measures: what the events since the last check built, per
+            /// view (`Work`), and the checks that read the measures.
+            work: [tables.views.len]Work.Built = @splat(.{}),
+            checks: u64 = 0,
 
             /// A simulator for a runtime that has not been started. `rt` and
             /// what `world` points to must outlive it. While it runs, it is the
@@ -4089,7 +4234,10 @@ pub fn Simulation(comptime M: type) type {
                 try sim.tookEnding(ev);
                 switch (ev) {
                     .rejected => |refused| try sim.heldToLast(refused, last),
-                    .shown => sim.refused_edits = 0,
+                    .shown => |now| {
+                        sim.refused_edits = 0;
+                        if (sim.world.measures.len != 0) sim.built(now, last);
+                    },
                     .finished, .failed => {},
                 }
                 const taken = ev != .rejected;
@@ -4130,6 +4278,36 @@ pub fn Simulation(comptime M: type) type {
                     _ = s.decided.remove(key);
                 };
                 sim.tally.forget();
+            }
+
+            /// Counts the work of the shown event `now` (`Work`): every view model of it was built
+            /// for it, and those changed that differ from what the same entry of the same window
+            /// showed in `before`, the shown event before it, or that it did not show.
+            fn built(sim: *Simulator, now: *const Shown, before: ?*const Shown) void {
+                for (now.windows) |*w| {
+                    const was: ?*const OpenWindow = was: {
+                        const b = before orelse break :was null;
+                        for (b.windows) |*other| if (other.id == w.id) break :was other;
+                        break :was null;
+                    };
+                    for (w.stack, 0..) |*open, i| {
+                        const counted = &sim.work[@backingInt(open.view)];
+                        counted.models += 1;
+                        counted.rows += rowsOf(open.view_model);
+                        const old: ?*const Rt.OpenView = if (was) |o|
+                            (if (i < o.stack.len and o.stack[i].view == open.view) &o.stack[i] else null)
+                        else
+                            null;
+                        if (old) |o| {
+                            if (typed.eql(open.view_model, o.view_model)) continue;
+                            counted.changed_models += 1;
+                            counted.changed_rows += changedRows(open.view_model, o.view_model);
+                        } else {
+                            counted.changed_models += 1;
+                            counted.changed_rows += rowsOf(open.view_model);
+                        }
+                    }
+                }
             }
 
             /// A message the runtime refused, as `refused` says, changed nothing shown: the
@@ -4524,9 +4702,23 @@ pub fn Simulation(comptime M: type) type {
                 try sim.reachedNamed();
             }
 
-            /// Reads the world's measures after a check, and fails where one grew past the
+            /// Reads the world's measures after a check, with the work of the events since the
+            /// check before, and fails where one with a bound is past it, or one grew past the
             /// world's `growth` over its window while what it is held against stayed as large.
             fn measure(sim: *Simulator) Err!void {
+                if (sim.world.measures.len == 0) return;
+                defer sim.work = @splat(.{});
+                sim.checks += 1;
+                const work: Work = .{ .views = &sim.work };
+                for (sim.world.measures, 0..) |declared, k| {
+                    const bound = declared.bound orelse continue;
+                    const now = sim.world.vtable.measure(sim.world.ptr, k, &work);
+                    const most = now.shown / 100 * bound.percent +| now.shown % 100 * bound.percent / 100 +| bound.by;
+                    if (now.value <= most) continue;
+                    return sim.violate("{s} was {d} at the check {d}, more than {d} percent of {s}, {d}, and {d}", .{
+                        declared.name, now.value, sim.checks, bound.percent, declared.against, now.shown, bound.by,
+                    });
+                }
                 const growth = sim.world.growth orelse return;
                 if (sim.unmeasured < growth.after) {
                     sim.unmeasured += 1;
@@ -4536,8 +4728,8 @@ pub fn Simulation(comptime M: type) type {
                 const window: u64 = growth.window;
                 if (sim.samples.len == 0) sim.samples = try sim.gpa.alloc(World.Sample, growth.window * n);
                 const at: usize = @intCast(sim.measured % window);
-                for (sim.samples[at * n ..][0..n], 0..) |*sample, k| {
-                    sample.* = sim.world.vtable.measure(sim.world.ptr, k);
+                for (sim.samples[at * n ..][0..n], sim.world.measures, 0..) |*sample, declared, k| {
+                    if (declared.bound == null) sample.* = sim.world.vtable.measure(sim.world.ptr, k, &work);
                 }
                 sim.measured += 1;
                 if (sim.measured < window) return;
@@ -4545,6 +4737,7 @@ pub fn Simulation(comptime M: type) type {
                 const first = sim.measured - window + 1;
                 const eighth: u64 = window / 8;
                 for (sim.world.measures, 0..) |declared, k| {
+                    if (declared.bound != null) continue;
                     const early = sim.endOf(first, eighth, k);
                     const late = sim.endOf(sim.measured - eighth + 1, eighth, k);
                     if (late.shown > early.shown) continue;

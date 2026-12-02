@@ -825,6 +825,23 @@ notebook, or a menu-bar action used while a context menu is open.
   was: it implements no hook more (Bombadil's `noResourceLeak`, a window of time over the heap
   and the DOM, is the model; a window of checks takes the place of time). `test/growth_test.zig`
   plants a leak.
+- **The work of an event.** Each function of a measure is handed, beside the world, the work of
+  the events since the last check (`uim.sim.Work`), per view of the machine: the view models
+  built, which are those of every open view of every window of each shown event, as the
+  runtime builds them, their rows, and of them the view models and the rows that changed. A
+  row is an item of a list of a view model, any slice but a text, and each row an item holds;
+  a view model changed where it differs from what the same entry of the same window showed in
+  the shown event before, or the entry is new, and a row where its list held another at its
+  place, or none. The session counts them from the events, as the runtime tells its recorder
+  what a message led to, in a session and in its replay alike, and only for a world that
+  declares measures; the runtime counts nothing. A measure with a `uim.sim.Bound` is held at
+  each check to at most a percent of what it is held against and a number besides, and not to
+  `growth`, which a world then needs only for its other measures: the rows built held against
+  the rows that changed fail where one row changed and every row was built again, and pass
+  where ten rows came and ten were built. The violation names the measure, the check and both
+  numbers. `test/work_test.zig` holds an app core whose view model holds every row of a list to
+  it, and passes the one whose view model holds the ten that came last and leaves the rest to
+  `slice`. What a shell asks of `slice` is not counted: a session asks for none.
 - **What a failure left.** An executor that fails or is cancelled may have done some of its
   work. Where the simulator fails an effect, or cancels its call, it first asks the world's
   optional `left(arena, effect, job, failure, random)` what the effect left, with a generator
