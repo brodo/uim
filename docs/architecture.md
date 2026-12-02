@@ -1306,6 +1306,17 @@ not compile, and a test asks first and is skipped:
   call waits for an effect an executor runs, a session chooses nothing, as likely as an effect
   of the shell's is answered at once (`Options.hold_chance`), and chooses at the event its
   outcome leads to: so a session spends fewer of its messages while the calls it started run.
+- **Directed rounds.** One round in `budget.directed`, 0 for none, is directed from its last turn
+  on (`Known.directed`): where no action in view is one the session prefers, it sends, of the
+  actions offered, one that leads nearest to a view where something is not reached yet, the view
+  itself, an action it offers that a round prefers, or its form valid. Nearest is counted in
+  actions over the machine's graph, built at compile time: where an action of a view may lead,
+  through every way of its routes and every end of its operations, their error routes, those of
+  the kinds and the machine's, and the views they ask with, and, by the window's stack, `back` and
+  `home`. An action that leads no nearer than the view on top is not sent so; the random choice
+  fills in its payload, and what the graph can't arrange: a condition that withholds the action
+  on the way, the outcome of an effect, and a reason, which only a state of the world gives
+  (`test/directed_spike_test.zig`).
 - **The points no round can reach.** What the machine says makes no point: an action whose
   condition can't hold in a view, a way no place takes, a source of one run on twice and a report
   late for an effect that ends its call. What only the app core keeps out, the project names: its

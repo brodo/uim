@@ -1296,6 +1296,131 @@ pub fn Simulation(comptime M: type) type {
             }
         }
 
+        // ---- the graph a directed round follows ----
+
+        const view_count = tables.views.len;
+        const ViewSet = std.bit_set.Static(view_count);
+
+        /// Where a target may lead, as a directed round reads it (`Simulator.toward`): the views it
+        /// may show, through each way of its routes and each end of its operations, and whether it
+        /// goes back or home in its window, which only the window's stack says.
+        const Reach = struct {
+            views: ViewSet = .empty,
+            back: bool = false,
+            home: bool = false,
+
+            fn add(r: *Reach, other: Reach) void {
+                r.views.setUnion(other.views);
+                r.back = r.back or other.back;
+                r.home = r.home or other.home;
+            }
+        };
+
+        /// A target's views and moves of its own, and the routes and operations it goes through,
+        /// each a node: the routes first, then the operations.
+        const Parts = struct { reach: Reach = .{}, nodes: []const usize = &.{} };
+
+        fn partsOf(comptime target: m.Target) Parts {
+            comptime {
+                var out: Parts = .{};
+                switch (target) {
+                    .view => |v| out.reach.views.set(v),
+                    .route => |r| out.nodes = &.{r},
+                    .operation => |o| out.nodes = &.{tables.routes.len + o},
+                    .back => out.reach.back = true,
+                    .home => out.reach.home = true,
+                    .stay, .quit, .close => {},
+                    .replace => |inner| out = partsOf(inner.*),
+                    .cancel_of => |x| out = partsOf(x.target.*),
+                    .open, .open_each, .reopen, .reopen_with => |k| out = partsOf(tables.windows[k].start),
+                    .open_at => |x| {
+                        out = partsOf(tables.windows[x.kind].start);
+                        const inner = partsOf(x.target.*);
+                        out.reach.add(inner.reach);
+                        out.nodes = out.nodes ++ inner.nodes;
+                    },
+                }
+                return out;
+            }
+        }
+
+        /// Where each route and operation may lead (`Reach`): a route through each of its ways, an
+        /// operation through its `then`, its error routes, those of every kind and the machine's,
+        /// and the views it asks with.
+        const node_reach: []const Reach = blk: {
+            @setEvalBranchQuota(100_000_000);
+            const n = tables.routes.len + tables.operations.len;
+            var direct: [n]Parts = @splat(.{});
+            var fallbacks: Parts = .{};
+            for (tables.errors) |e| fallbacks = joined(fallbacks, partsOf(e.target));
+            for (tables.windows) |k| for (k.errors) |e| {
+                fallbacks = joined(fallbacks, partsOf(e.target));
+            };
+            for (tables.routes, 0..) |r, i| {
+                for (r.cases) |c| direct[i] = joined(direct[i], partsOf(c));
+                direct[i] = joined(direct[i], partsOf(r.otherwise));
+            }
+            for (tables.operations, 0..) |op, i| {
+                const at = tables.routes.len + i;
+                direct[at] = joined(partsOf(op.then), fallbacks);
+                for (op.errors) |e| direct[at] = joined(direct[at], partsOf(e.target));
+                for (op.asks) |v| direct[at].reach.views.set(v);
+            }
+            var out: [n]Reach = undefined;
+            for (&out, direct) |*r, d| r.* = d.reach;
+            var changed = true;
+            while (changed) {
+                changed = false;
+                for (&out, direct) |*r, d| for (d.nodes) |next| {
+                    const before = r.*;
+                    r.add(out[next]);
+                    if (!before.views.eql(r.views) or before.back != r.back or before.home != r.home) changed = true;
+                };
+            }
+            const done = out;
+            break :blk &done;
+        };
+
+        fn joined(comptime a: Parts, comptime b: Parts) Parts {
+            comptime {
+                var out = a;
+                out.reach.add(b.reach);
+                for (b.nodes) |x| if (std.mem.indexOfScalar(usize, out.nodes, x) == null) {
+                    out.nodes = out.nodes ++ .{x};
+                };
+                return out;
+            }
+        }
+
+        fn reachOf(comptime target: m.Target) Reach {
+            comptime {
+                const parts = partsOf(target);
+                var out = parts.reach;
+                for (parts.nodes) |x| out.add(node_reach[x]);
+                return out;
+            }
+        }
+
+        /// For each view, where each action it accepts may lead, by its place among the actions
+        /// the view accepts: through its `do` and its `then`.
+        const action_reach: [view_count][]const Reach = blk: {
+            @setEvalBranchQuota(100_000_000);
+            var out: [view_count][]const Reach = undefined;
+            for (tables.views, &out) |v, *list| {
+                var each: [v.accepts.len]Reach = undefined;
+                for (v.accepts, &each) |info, *r| {
+                    r.* = reachOf(info.def.do);
+                    if (info.def.then) |then| r.add(reachOf(then));
+                }
+                const done = each;
+                list.* = &done;
+            }
+            break :blk out;
+        };
+
+        /// How many actions a view is from one where something is not reached yet, at most.
+        const far: u16 = std.math.maxInt(u16);
+
         // ---- the values the conditions read ----
 
         /// Does the explorer read `v` at the end of a message? The view, a
@@ -1794,6 +1919,10 @@ pub fn Simulation(comptime M: type) type {
             /// For each operation, of a task's call or another, and case of the world's `Aim`,
             /// whether an effect of such a call ended as it (`aimIndex`).
             aimed: std.bit_set.Static(aim_slots) = .empty,
+            /// The turn is directed: where no action in view is one never sent, the session sends
+            /// the action that leads nearest to a view where something is not reached yet
+            /// (`Budget.directed`, `Simulator.toward`).
+            directed: bool = false,
         };
 
         /// The operation of a call, and whether it is a task's: a task's call goes otherwise
@@ -2747,6 +2876,14 @@ pub fn Simulation(comptime M: type) type {
             /// the world's `Aim`, whether an effect of such a call ended as it in the session
             /// (`aimIndex`).
             aimed_here: std.bit_set.Static(aim_slots) = .empty,
+            /// In a directed turn (`Known.directed`): how many actions each view is from one where
+            /// something is not reached yet, `far` for none, worked out again where the session
+            /// reached a point new to it or took a turn since (`distancesNow`).
+            distances: [view_count]u16 = @splat(far),
+            /// How many points the session reached that it had not, and that number and the turn's
+            /// `known` where `distances` were worked out.
+            news: u64 = 0,
+            distances_at: ?struct { news: u64, known: *const Known } = null,
             /// Where the world declares measures: what each read after each of the last
             /// `growth.window` checks, a ring of the checks, each with a sample of every measure
             /// in their order; empty before the first.
@@ -3060,6 +3197,89 @@ pub fn Simulation(comptime M: type) type {
                 return false;
             }
 
+            /// Is the turn the session is in directed (`Known.directed`)?
+            fn directing(sim: *const Simulator) bool {
+                const known = sim.known orelse return false;
+                return known.directed;
+            }
+
+            /// Is something not reached yet where the view at `v` is on top: the view, an action
+            /// it offers that a round wants sent (`wants`), or its form valid?
+            fn frontier(sim: *const Simulator, v: usize) bool {
+                if (!sim.reachedAt(v)) return true;
+                for (offered[v], 0..) |_, n| {
+                    const i = layout.action[v] + n;
+                    if (!sim.reachedAt(i)) return true;
+                    for (leads_to[i]) |p| if (!sim.reachedAt(p)) return true;
+                }
+                if (comptime !has_forms) return false;
+                const f = tables.views[v].form orelse return false;
+                return !sim.wasReached(.{ .valid = @fromBackingInt(@intCast(f)) });
+            }
+
+            /// How many actions each view is from one where something is not reached yet
+            /// (`frontier`), through the actions it offers and where each may lead (`action_reach`),
+            /// worked out again where the session reached a point new to it or took a turn since.
+            fn distancesNow(sim: *Simulator) *const [view_count]u16 {
+                const known = sim.known.?;
+                if (sim.distances_at) |at| if (at.news == sim.news and at.known == known) return &sim.distances;
+                sim.distances_at = .{ .news = sim.news, .known = known };
+                const d = &sim.distances;
+                for (d, 0..) |*x, v| x.* = if (sim.frontier(v)) 0 else far;
+                var changed = true;
+                while (changed) {
+                    changed = false;
+                    for (d, 0..) |*x, v| for (offered[v]) |k| {
+                        var it = action_reach[v][k].views.iterator(.{});
+                        while (it.next()) |w| if (d[w] != far and d[w] + 1 < x.*) {
+                            x.* = d[w] + 1;
+                            changed = true;
+                        };
+                    };
+                }
+                return d;
+            }
+
+            /// In a directed turn, an action offered now that leads nearer to a view where something
+            /// is not reached yet than the top view of its window is, of those nearest, by the
+            /// session's generator; null for none. A `back` or `home` leads to the view under the
+            /// top one or to the first of its window.
+            fn toward(sim: *Simulator, shown: *const Shown) Allocator.Error!?Aimed {
+                if (!sim.directing()) return null;
+                const d = sim.distancesNow();
+                const a = sim.scratch.allocator();
+                var best: u32 = far;
+                var nearest: std.ArrayList(Aimed) = .empty;
+                for (shown.windows) |*w| {
+                    if (w.closing) continue;
+                    const stack = w.stack;
+                    if (stack.len == 0) continue;
+                    const here: u32 = d[@backingInt(stack[stack.len - 1].view)];
+                    for (w.actions) |action| {
+                        if (!sim.keepsAction(action) or defOf(w, action).?.do == .quit) continue;
+                        const taker = takerIn(w, action) orelse continue;
+                        const v = @backingInt(taker.view);
+                        const k = for (tables.views[v].accepts, 0..) |info, i| {
+                            if (info.def.action == @backingInt(action)) break i;
+                        } else continue;
+                        const r = action_reach[v][k];
+                        var to: u32 = far;
+                        var it = r.views.iterator(.{});
+                        while (it.next()) |x| to = @min(to, d[x]);
+                        if (r.back and stack.len > 1) to = @min(to, d[@backingInt(stack[stack.len - 2].view)]);
+                        if (r.home) to = @min(to, d[@backingInt(stack[0].view)]);
+                        if (to == far or to >= here or to > best) continue;
+                        if (to < best) {
+                            best = to;
+                            nearest.clearRetainingCapacity();
+                        }
+                        try nearest.append(a, .{ .window = w, .action = action });
+                    }
+                }
+                if (nearest.items.len == 0) return null;
+                return sim.pickFrom(Aimed, nearest.items);
+            }
+
             /// In an exploration, the form of the top view of the window `w` of `shown` if an
             /// edit is what is missing there: the form is not valid, the view accepts an action
             /// that needs a valid form and was never sent there, or that answers a question no
@@ -3108,6 +3328,7 @@ pub fn Simulation(comptime M: type) type {
             /// Counts `p` as reached by the message that runs, in an exploration, and notes it
             /// where the maker names it as one no round can reach.
             fn reach(sim: *Simulator, p: Point) void {
+                if (pointIndex(p)) |i| sim.news += @intFromBool(!sim.reached.at[i]);
                 sim.reached.put(p);
                 if (sim.never.len != 0 and sim.reached_named == null) if (pointIndex(p)) |i| if (sim.never[i]) {
                     sim.reached_named = p;
@@ -3232,7 +3453,8 @@ pub fn Simulation(comptime M: type) type {
                 // In an exploration, what was never done comes first: an edit where an action
                 // never sent waits for a valid form, before an action that is available.
                 const to_fill: u32 = @intFromBool(sim.keepsKind(.edit) and try sim.editMissing());
-                const unsent: u32 = @intFromBool(to_fill == 0 and try sim.unsentAvailable());
+                const unsent: u32 = @intFromBool(to_fill == 0 and (try sim.unsentAvailable() or
+                    (if (sim.shownNow()) |shown| try sim.toward(shown) != null else false)));
                 const to_fail: u32 = @intFromBool(sim.keepsKind(.fail) and sim.heldUnfailed() != null);
                 const runs_on: u32 = @intFromBool(has_sources and sim.rt.runs.items.len != 0);
                 // A run that ends by itself is on, and, in an exploration, one of a source no run
@@ -3664,6 +3886,7 @@ pub fn Simulation(comptime M: type) type {
                 try sim.sortOffered(a, shown, null, shown.app_actions, &fresh, &quits, &places);
                 sim.shuffle(Aimed, fresh.items);
                 for (fresh.items) |x| if (try sim.trySend(shown, x.window, x.action)) |sent| return sent;
+                if (try sim.toward(shown)) |x| if (try sim.trySend(shown, x.window, x.action)) |sent| return sent;
                 if (quits.items.len != 0 and sim.random().uintLessThan(u32, quit_weight) == 0) {
                     sim.shuffle(Aimed, quits.items);
                     for (quits.items) |x| if (try sim.trySend(shown, x.window, x.action)) |sent| return sent;
@@ -5695,6 +5918,9 @@ pub fn Simulation(comptime M: type) type {
             /// One round in this many starts from nothing, as the first does,
             /// with a seed for the world of its own; 0 for the first alone.
             starts: usize = 16,
+            /// One round in this many is directed from its last turn on (`Known.directed`); 0 for
+            /// none.
+            directed: usize = 0,
             /// The features each round leaves out after its last turn (`Swarm`).
             swarm: Swarm = .{},
             /// Each round whose number this divides is replayed through its message log
@@ -6054,7 +6280,7 @@ pub fn Simulation(comptime M: type) type {
             /// round that kept the prefix or, at the end of a script, in a round that went on from
             /// it (`learnAfter`), the round will likely come to it: it aims at one of those three
             /// times in four. Otherwise one round in two aims at one of all.
-            fn knownNow(ex: *Explorer, from: ?*const Entry) Allocator.Error!*const Known {
+            fn knownNow(ex: *Explorer, from: ?*const Entry) Allocator.Error!*Known {
                 const known = try ex.corpus.allocator().create(Known);
                 known.* = .{};
                 for (0..points.len) |i| if (ex.reachedAt(i)) known.points.set(i);
@@ -8501,11 +8727,13 @@ pub fn Simulation(comptime M: type) type {
                     try turns.append(gpa, .{ .at = 0, .seed = scripts[i].seed });
                 } else if (chosen) |i| {
                     const known = try ex.knownNow(&ex.entries.items[i]);
+                    known.directed = budget.directed != 0 and after % budget.directed == 0;
                     const entry = &ex.entries.items[i];
                     try turns.appendSlice(gpa, entry.turns);
                     try turns.append(gpa, .{ .at = entry.at, .seed = r.int(u64), .known = known });
                 } else {
                     const known = try ex.knownNow(null);
+                    known.directed = budget.directed != 0 and after % budget.directed == 0;
                     try turns.append(gpa, .{ .at = 0, .seed = r.int(u64), .known = known });
                 }
                 const takes: ?u32 = script orelse if (chosen) |i| ex.entries.items[i].script else null;
