@@ -689,7 +689,9 @@ pub fn build(b: *std.Build) void {
 
     // The shelf of docs/getting-started.md over its C ABI: the header of its machine, its core as
     // a library and a shell in C on both, which the test runs on a transcript in a folder of its
-    // own. `zig build shelf-c` runs that shell in a terminal, on the folder it runs in.
+    // own. `zig build shelf-c` runs that shell in a terminal, on the folder it runs in. Under the
+    // thread sanitizer the shell is built with it too, which links its runtime: the core's
+    // threads run under it behind the C ABI as they do in the tests.
     if (target.result.os.tag != .windows) {
         const shelf_h = headerOf(b, b.path("src"), "shelf.h", b.path("examples/shelf/machine.zig"), &.{}, "shelf");
         const shelf_core = b.addLibrary(.{
@@ -699,12 +701,18 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("examples/shelf/abi.zig"),
                 .target = target,
                 .optimize = optimize,
+                .sanitize_thread = sanitize_thread,
                 .imports = &.{.{ .name = "uim", .module = uim }},
             }),
         });
         const shelf_c = b.addExecutable(.{
             .name = "shelf_c",
-            .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+            .root_module = b.createModule(.{
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .sanitize_thread = sanitize_thread,
+            }),
         });
         shelf_c.root_module.addCSourceFile(.{ .file = b.path("examples/shelf/shell.c"), .flags = &c_flags });
         shelf_c.root_module.addIncludePath(shelf_h.dirname());
