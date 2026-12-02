@@ -5,6 +5,7 @@
 //! one.
 
 const std = @import("std");
+const Always = @import("assertions.zig").Always;
 
 /// The size of the page that guards a stack: the platform's page.
 pub fn size() usize {
@@ -24,6 +25,6 @@ pub fn release(page: []u8) void {
 }
 
 fn aligned(page: []u8) []align(std.heap.page_size_min) u8 {
-    std.debug.assert(page.len == size());
+    Always.at(.guard_page_is_a_page, page.len == size());
     return @alignCast(page);
 }

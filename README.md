@@ -248,7 +248,9 @@ The API of each part is described at the top of its file and on its declarations
   of a generic type of a module it knows by the path of its function
 - `src/must.zig`: `uim.must`, how the library and an app core's hooks allocate: a result, or
   the end of the process where memory ran out
-- `src/assertions.zig`: `uim.Sometimes(M).at(.name, condition)`, by which an app core states,
+- `src/assertions.zig`: `uim.Always.at(.name, condition)`, the assertion of what must always
+  hold, by its name, which the library asserts with too: where the condition fails the process
+  ends with a panic that names it; and `uim.Sometimes(M).at(.name, condition)`, by which an app core states,
   in any function, that what a name of its machine's `sometimes` names is so: the runtime
   installs its record on the thread while it handles a message and tells its probe each name
   stated, and the simulator and a counter count each as a point. It is nothing outside a test,

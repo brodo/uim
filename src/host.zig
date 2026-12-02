@@ -53,7 +53,7 @@ const def = @import("def.zig");
 const m = @import("machine.zig");
 const check = @import("check.zig");
 const must = @import("must.zig").must;
-const assert = std.debug.assert;
+const Always = @import("assertions.zig").Always;
 
 /// Messages in arrival order. Queuing never fails and never waits for the
 /// core thread. Each message is numbered as it is queued, under the lock:
@@ -90,10 +90,10 @@ fn Mailbox(comptime Message: type) type {
             msg.number = number;
             // The queue has a head where it has a tail, the message is not its last already, and
             // the numbers are in the order of the queue.
-            assert((mb.head == null) == (mb.tail == null));
+            Always.at(.mailbox_head_with_tail, (mb.head == null) == (mb.tail == null));
             if (mb.tail) |t| {
-                assert(t != msg and t.next == null);
-                if (number != 0) assert(t.number < number);
+                Always.at(.message_queued_once, t != msg and t.next == null);
+                if (number != 0) Always.at(.mailbox_numbers_in_order, t.number < number);
             }
             if (mb.tail) |t| t.next = msg else mb.head = msg;
             mb.tail = msg;
@@ -115,20 +115,20 @@ fn Mailbox(comptime Message: type) type {
                 while (mb.head == null) mb.filled.waitUncancelable(io, &mb.mutex);
             }
             // A message was queued, and so the core thread no longer waits.
-            assert(!mb.core_waits);
+            Always.at(.core_waits_no_longer, !mb.core_waits);
             return mb.take().?;
         }
 
         /// The next message if there is one. The caller holds the mutex or is the only thread left.
         fn take(mb: *Self) ?*Message {
             const msg = mb.head orelse {
-                assert(mb.tail == null);
+                Always.at(.empty_mailbox_has_no_tail, mb.tail == null);
                 return null;
             };
             // The last of the queue is the one with none after it, and none has a number the
             // mailbox did not give.
-            assert(mb.tail != null and (msg.next == null) == (mb.tail == msg));
-            assert(msg.number <= mb.numbered);
+            Always.at(.mailbox_tail_is_its_last, mb.tail != null and (msg.next == null) == (mb.tail == msg));
+            Always.at(.message_number_given, msg.number <= mb.numbered);
             mb.head = msg.next;
             if (mb.head == null) mb.tail = null;
             return msg;
@@ -329,8 +329,8 @@ pub fn Host(comptime M: type) type {
             fn reportProgress(ptr: ?*anyopaque, job: *Job, data: M.Progress) void {
                 const host: *Self = @ptrCast(@alignCast(ptr.?));
                 // The job is one this host made, of a step of a call.
-                assert(Work.of(job).host == host);
-                assert(job.id != 0 and job.step != 0);
+                Always.at(.job_of_this_host, Work.of(job).host == host);
+                Always.at(.job_of_a_step, job.id != 0 and job.step != 0);
                 const d = host.draft();
                 const copy = typed.clone(d.arena, data);
                 _ = d.post(.{ .job_progress = .{ .id = job.id, .step = job.step, .data = copy } });
@@ -359,7 +359,7 @@ pub fn Host(comptime M: type) type {
                 if (work.turned_off.swap(true, .acq_rel)) return false;
                 work.run.off.set(work.run.io);
                 // Off before its runner is told, so what the runner wakes finds it off.
-                assert(work.run.isOff());
+                Always.at(.run_off_before_its_runner_hears, work.run.isOff());
                 work.runner.vtable.off(work.runner.ptr, &work.run);
                 return true;
             }
@@ -368,8 +368,8 @@ pub fn Host(comptime M: type) type {
             fn reportPost(ptr: ?*anyopaque, run: *Run, posted: Run.Posted) u64 {
                 const host: *Self = @ptrCast(@alignCast(ptr.?));
                 // The run is one this host runs, under an id the runtime gave it.
-                assert(RunWork.of(run).host == host);
-                assert(run.id != 0);
+                Always.at(.run_of_this_host, RunWork.of(run).host == host);
+                Always.at(.run_id_given, run.id != 0);
                 const d = host.draft();
                 return switch (posted) {
                     .notification => |n| d.post(.{ .post = .{
@@ -912,7 +912,7 @@ pub fn Host(comptime M: type) type {
         /// twice are refused before anything starts.
         pub fn create(gpa: Allocator, io: Io, runtime: *Rt, options: Options) CreateError!*Self {
             // The session is the host's to start: nothing ran in the runtime yet.
-            assert(runtime.status == .new);
+            Always.at(.host_starts_the_session, runtime.status == .new);
             if (options.twice()) |twice| return switch (twice) {
                 .effect => error.EffectRoutedTwice,
                 .source => error.SourceRoutedTwice,
@@ -950,21 +950,21 @@ pub fn Host(comptime M: type) type {
 
         fn shutDown(host: *Self) void {
             // The stop is queued once: a host is destroyed once, after its drivers.
-            assert(host.stop.number == 0 and host.stop.next == null and host.stop.arena == null);
-            assert(host.drivers.list.items.len == 0);
+            Always.at(.stop_queued_once, host.stop.number == 0 and host.stop.next == null and host.stop.arena == null);
+            Always.at(.drivers_gone_before_host, host.drivers.list.items.len == 0);
             _ = host.mailbox.push(host.io, &host.stop);
             host.core.await(host.io);
             if (has_effects) for (host.jobs.values()) |work| {
                 work.cancel();
-                assert(work.job.isCancelled() and work.host == host);
+                Always.at(.job_cancelled_at_shutdown, work.job.isCancelled() and work.host == host);
             };
             // A run is left until its runner's return is handled, so the runtime turned it off by a message,
             // or held it as on at the stop: either way it is off.
-            for (host.runs.values()) |work| assert(work.turned_off.load(.acquire));
+            for (host.runs.values()) |work| Always.at(.run_off_at_shutdown, work.turned_off.load(.acquire));
             host.group.cancel(host.io);
             while (host.mailbox.take()) |msg| {
                 // The stop was the last the core thread took.
-                assert(msg != &host.stop);
+                Always.at(.stop_taken_last, msg != &host.stop);
                 switch (msg.body) {
                     .slice => |q| q.done.set(host.io),
                     // A driver waits for its query, and no driver outlives its host.
@@ -972,7 +972,7 @@ pub fn Host(comptime M: type) type {
                     else => host.release(msg),
                 }
             }
-            assert(host.mailbox.head == null and host.mailbox.tail == null);
+            Always.at(.mailbox_empty_at_shutdown, host.mailbox.head == null and host.mailbox.tail == null);
             host.drivers.list.deinit(host.gpa);
             if (has_effects) for (host.jobs.values()) |work| host.freeWork(work);
             host.jobs.deinit(host.gpa);
@@ -997,10 +997,10 @@ pub fn Host(comptime M: type) type {
                 d.message.body = body;
                 // A draft owns its memory, and is a message: it takes a number. What a job, a
                 // run or a query holds as a part of itself is no draft.
-                assert(d.message.arena != null and d.message.takesNumber());
-                assert(body != .done and body != .run_done);
+                Always.at(.draft_owns_its_memory, d.message.arena != null and d.message.takesNumber());
+                Always.at(.draft_is_a_message, body != .done and body != .run_done);
                 const number = d.host.mailbox.push(d.host.io, d.message);
-                assert(number != 0);
+                Always.at(.draft_numbered, number != 0);
                 return number;
             }
 
@@ -1268,7 +1268,7 @@ pub fn Host(comptime M: type) type {
                 const ds = &host.drivers;
                 ds.mutex.lockUncancelable(host.io);
                 // No wait of the driver runs: it waits for nothing.
-                assert(d.awaited == 0 and d.call == 0);
+                Always.at(.driver_waits_for_nothing, d.awaited == 0 and d.call == 0);
                 while (d.queued) ds.changed.waitUncancelable(host.io, &ds.mutex);
                 const index = std.mem.findScalar(*Driver, ds.list.items, d).?;
                 _ = ds.list.swapRemove(index);
@@ -1357,7 +1357,7 @@ pub fn Host(comptime M: type) type {
                 // Queued under the lock: the core thread hands the driver the event of the message
                 // however soon it handles it.
                 const number: u64 = @call(.auto, message, .{host} ++ args);
-                assert(number != 0);
+                Always.at(.message_numbered, number != 0);
                 d.awaited = number;
                 defer d.awaited = 0;
                 while (!d.answered) try ds.changed.waitTimeout(host.io, &ds.mutex, deadline);
@@ -1450,7 +1450,7 @@ pub fn Host(comptime M: type) type {
                 }
                 if (d.awaited == answers.number) {
                     // A message leads to one event or none.
-                    assert(!d.answered);
+                    Always.at(.one_event_per_message, !d.answered);
                     d.answer = typed.clone(d.returned.allocator(), event);
                     d.answered = true;
                 }
@@ -1481,7 +1481,7 @@ pub fn Host(comptime M: type) type {
             const ds = &host.drivers;
             ds.mutex.lockUncancelable(host.io);
             defer ds.mutex.unlock(host.io);
-            assert(d.queued);
+            Always.at(.driver_queued, d.queued);
             d.queued = false;
             if (d.call != 0 and !host.runtime.isInFlight(d.call)) d.ended = true;
             ds.changed.broadcast(host.io);
@@ -1509,9 +1509,9 @@ pub fn Host(comptime M: type) type {
                 // The messages are handled in the order of their numbers, none left out; a query
                 // and the stop have none, and own no memory.
                 if (msg.takesNumber()) {
-                    assert(msg.number == handled + 1);
+                    Always.at(.messages_handled_in_order, msg.number == handled + 1);
                     handled = msg.number;
-                } else assert(msg.number == 0 and !owned);
+                } else Always.at(.unnumbered_owns_nothing, msg.number == 0 and !owned);
                 // Handling a message that is part of a job or a run frees it.
                 const number = msg.number;
                 host.handle(msg);
@@ -1579,7 +1579,8 @@ pub fn Host(comptime M: type) type {
                 },
                 .run_done => |work| {
                     // A run is the host's from when it is turned on until its runner returned.
-                    assert(work.host == host and host.runs.get(work.run.id) == work);
+                    const held = work.host == host and host.runs.get(work.run.id) == work;
+                    Always.at(.run_held_until_its_runner_returned, held);
                     _ = host.runs.swapRemove(work.run.id);
                     defer host.freeRunWork(work);
                     // A run the host turned off is off in the runtime already.
@@ -1589,11 +1590,11 @@ pub fn Host(comptime M: type) type {
                 },
                 .done => |work| {
                     if (comptime !has_effects) unreachable;
-                    assert(work.host == host and work.job.id != 0 and work.job.step != 0);
+                    Always.at(.done_job_of_this_host, work.host == host and work.job.id != 0 and work.job.step != 0);
                     // The job is its call's until its outcome is handled (`newWork`). It leaves
                     // the jobs before the outcome is, which may ask for the call's next effect.
                     const kept = host.jobs.fetchSwapRemove(work.job.id);
-                    assert(kept != null and kept.?.value == work);
+                    Always.at(.done_job_was_held, kept != null and kept.?.value == work);
                     defer host.freeWork(work);
                     if (rt.awaits(work.job.id)) host.emit(msg, rt.resolve(work.job.id, work.job.step, work.outcome));
                 },
@@ -1719,7 +1720,7 @@ pub fn Host(comptime M: type) type {
         /// Runs `r` on a thread of its own, with a copy of its request.
         fn startRun(host: *Self, r: Rt.Run, runner: Runner) void {
             // The runtime turns a run on once, under an id of its own that is never 0.
-            assert(r.id != 0 and !host.runs.contains(r.id));
+            Always.at(.run_turned_on_once, r.id != 0 and !host.runs.contains(r.id));
             const work = must(host.gpa.create(RunWork));
             work.* = .{
                 .run = .{
@@ -1747,7 +1748,7 @@ pub fn Host(comptime M: type) type {
         /// On the thread of a run.
         fn runSource(work: *RunWork) void {
             // Nothing ended the run before its runner ran.
-            assert(work.ended == null);
+            Always.at(.run_not_ended_before_its_runner, work.ended == null);
             work.ended = work.runner.vtable.run(work.runner.ptr, &work.run);
             // The core thread may free the run as soon as it is queued.
             _ = work.host.mailbox.push(work.run.io, &work.done);
@@ -1776,13 +1777,13 @@ pub fn Host(comptime M: type) type {
             const effect = request.waitsFor().?;
             // What the runtime hands out is a step of a call, numbered from 1, under the id of
             // the call, which is never 0.
-            assert(request.call.id != 0 and request.step != 0);
+            Always.at(.handed_out_a_step, request.call.id != 0 and request.step != 0);
             const executor = host.executors[@backingInt(effect)] orelse {
                 const onEffect = host.options.onEffect orelse
                     return host.failLater(request, "no executor and no shell runs this effect");
                 const key: StepOf = .{ .id = request.call.id, .step = request.step };
                 // A step of a call is handed out once.
-                assert(!host.shell_effects.contains(key));
+                Always.at(.shell_step_handed_out_once, !host.shell_effects.contains(key));
                 must(host.shell_effects.put(host.gpa, key, false));
                 onEffect(host.options.ctx, request);
                 // Handed, then told at once, as an executor's job starts cancelled.
@@ -1805,7 +1806,7 @@ pub fn Host(comptime M: type) type {
             told.* = true;
             const key = host.shell_effects.keys()[index];
             // It names a step of a call, as the shell was handed it.
-            assert(key.id != 0 and key.step != 0);
+            Always.at(.shell_effect_of_a_step, key.id != 0 and key.step != 0);
             if (host.options.onEffectStop) |onEffectStop| onEffectStop(host.options.ctx, key.id, key.step);
         }
 
@@ -1842,7 +1843,7 @@ pub fn Host(comptime M: type) type {
         fn failLater(host: *Self, request: *const Request, cause: []const u8) void {
             const work = host.newWork(request, null);
             // No executor runs it: its outcome is the host's.
-            assert(work.executor == null);
+            Always.at(.hosts_own_outcome_has_no_executor, work.executor == null);
             work.outcome = .{ .failure = .{ .name = .Internal, .cause = cause } };
             _ = host.mailbox.push(host.io, &work.done);
         }
@@ -1881,14 +1882,14 @@ pub fn Host(comptime M: type) type {
             work.job.payload = typed.clone(arena, request.effect.?);
             work.job.subject = typed.clone(arena, request.subject);
             // The job is of the step the call waits at, and its request the case of its effect.
-            assert(work.job.id != 0 and work.job.step != 0);
-            assert(std.meta.activeTag(work.job.payload) == work.job.effect);
+            Always.at(.job_of_the_step_waited_at, work.job.id != 0 and work.job.step != 0);
+            Always.at(.job_request_of_its_effect, std.meta.activeTag(work.job.payload) == work.job.effect);
             // A call has one job at a time: the runtime hands out a call's next step only with
             // the outcome of the one it waits at, which a shell can't report for a call of a
             // job, and ids are never handed out twice. So the job of a step is the call's from
             // here until its `done` is handled, and nothing replaces it in the jobs.
             const slot = must(host.jobs.getOrPut(host.gpa, work.job.id));
-            assert(!slot.found_existing);
+            Always.at(.job_held_once, !slot.found_existing);
             slot.value_ptr.* = work;
             return work;
         }

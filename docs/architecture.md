@@ -122,7 +122,9 @@ run a seed again and replay a session's history (§5.1), and a message log on it
 the state of a recorded session (§5.2).
 
 **The runtime and the host assert what they need and what they leave.** A function of theirs
-that changes state says so with `std.debug.assert`, from what it has at hand: that a call is
+that changes state says so with `uim.Always.at(.name, condition)`, which names what must hold and
+ends the process with a panic that names it where it fails (`src/assertions.zig`), from what it
+has at hand: that a call is
 handed no step at its first and the effect it waited for at each after, that a slot holds one
 call, that the id of a call, a window or a run is never 0 and never given twice, that a view
 opens over what its kind opens over and within the stack's bound, that the mailbox hands the

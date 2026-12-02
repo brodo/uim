@@ -114,11 +114,11 @@ pub fn build(b: *std.Build) void {
 
     // A process that ends in a session names it (src/sessions.zig): test/ends_in_session.zig
     // runs a session of each kind on a machine whose app core asserts what the third put
-    // breaks. Each run passes only if it ends by the signal of an abort, with Zig's panic line
-    // and with what names the session on its standard error, which the build shows for no run
-    // that passes. A session on a scheduler names the same history each time; the others are
-    // held to what every course of theirs prints. Where assertions are off, or the platform has
-    // no such signal, nothing is run.
+    // breaks (`uim.Always`). Each run passes only if it ends by the signal of an abort, with the
+    // panic line that names the assertion and with what names the session on its standard
+    // error, which the build shows for no run that passes. A session on a scheduler names the
+    // same history each time; the others are held to what every course of theirs prints. Where
+    // assertions are off, or the platform has no such signal, nothing is run.
     const os = target.result.os.tag;
     const signalled = os == .linux or os.isDarwin() or os.isBSD();
     if (signalled and (optimize == .debug or optimize == .safe)) {
@@ -132,7 +132,7 @@ pub fn build(b: *std.Build) void {
         var programs: std.ArrayList(Program) = .empty;
         for ([_]Ends{
             .{ .root = "test/ends_in_session.zig", .kind = "explored", .scheduler = true, .names = &.{
-                "panic: reached unreachable code",
+                "panic: assertion puts_within_most failed",
                 "\nuim: the process ends in a session of the simulator, on its thread:\n" ++
                     "  round 4 of an exploration through a host, seed 1, of at most 50\n" ++
                     "  it runs again in its round 4 by: exploreScheduled(gpa, io, &maker, &.{1}, .{ .rounds = 50, " ++
@@ -144,7 +144,7 @@ pub fn build(b: *std.Build) void {
                     "    result of #3 at step 1\n\n",
             } },
             .{ .root = "test/ends_in_session.zig", .kind = "scheduled", .scheduler = true, .names = &.{
-                "panic: reached unreachable code",
+                "panic: assertion puts_within_most failed",
                 "\nuim: the process ends in a session of the simulator, on its thread:\n" ++
                     "  a session through a host on a scheduler, seed 1\n" ++
                     "  it runs again by: courseScheduledWith(gpa, &maker, 1, 60, " ++ swarm ++ ")\n",
@@ -168,14 +168,14 @@ pub fn build(b: *std.Build) void {
                 },
             },
             .{ .root = "test/ends_in_session.zig", .kind = "replay", .scheduler = true, .names = &.{
-                "panic: reached unreachable code",
+                "panic: assertion puts_within_most failed",
                 "  a replay of a history of 58 entries on one thread, at entry 19\n" ++
                     "  it runs again by: replayHosted(gpa, &maker, history), with its history\n",
                 "      execute Put #3 at step 1\n      check\n    result of #3 at step 1\n\n",
             } },
             // On the host's core thread, which entered no session: what lasts of the session.
             .{ .root = "test/ends_in_session.zig", .kind = "threads", .names = &.{
-                "panic: reached unreachable code",
+                "panic: assertion puts_within_most failed",
                 "\nuim: the process ends on a thread that entered no session of the simulator; 1 ran:\n" ++
                     "  a session through a host on real threads, seed 1\n" ++
                     "  on threads the seed may take another course; on a scheduler it runs by: " ++
@@ -187,7 +187,7 @@ pub fn build(b: *std.Build) void {
             // With the simulator's panic handler in the program's root: named before the panic.
             .{ .root = "test/ends_in_session_panic.zig", .kind = "threads", .names = &.{
                 "which a later process replays\n\nthread ",
-                "panic: reached unreachable code",
+                "panic: assertion puts_within_most failed",
             } },
         }) |case| {
             if (case.scheduler and !has_scheduler) continue;
@@ -242,7 +242,7 @@ pub fn build(b: *std.Build) void {
                 again.addDirectoryArg(dir);
                 again.addArg(case.file);
                 again.addCheck(.{ .expect_term = .{ .signal = .ABRT } });
-                again.expectStdErrMatch("panic: reached unreachable code");
+                again.expectStdErrMatch("panic: assertion puts_within_most failed");
                 again.expectStdErrMatch("    result of #3 at step 1\n\n");
                 if (std.mem.eql(u8, reads, "kept")) again.expectStdErrMatch("  a replay of a history of ");
                 test_step.dependOn(&again.step);

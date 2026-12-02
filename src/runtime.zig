@@ -92,7 +92,7 @@ const typed = @import("typed.zig");
 const check = @import("check.zig");
 const must = @import("must.zig").must;
 const assertions = @import("assertions.zig");
-const assert = std.debug.assert;
+const Always = assertions.Always;
 
 /// A message that takes more steps than this through routes, operations and
 /// error routes without showing a view fails the machine.
@@ -1270,9 +1270,9 @@ pub fn Runtime(comptime M: type) type {
                                 // The first step is handed no step and no effect, a step after an
                                 // effect the one that ended, and one after a question none.
                                 const after_effect = last != null and last.? == .ended;
-                                assert((call.step != null) == after_effect);
-                                assert((call.effect != null) == after_effect);
-                                assert(call.stopping == made.stopping);
+                                Always.at(.step_handed_after_an_effect, (call.step != null) == after_effect);
+                                Always.at(.effect_handed_after_an_effect, (call.effect != null) == after_effect);
+                                Always.at(.step_call_stops_as_made, call.stopping == made.stopping);
                                 const next: M.Next(op) = self(p).step(a, op, call, of_op);
                                 return askedOf(op, next);
                             },
@@ -1554,8 +1554,8 @@ pub fn Runtime(comptime M: type) type {
         /// operation without `keeps` has none.
         fn makeKept(box: *Box) void {
             // Made once, before the first step: what `step` reads there is `.{}`.
-            assert(box.kept == null);
-            assert(box.request.step == 0 and box.request.effect == null);
+            Always.at(.kept_made_once, box.kept == null);
+            Always.at(.kept_made_before_the_first_step, box.request.step == 0 and box.request.effect == null);
             switch (box.request.call.op) {
                 inline else => |op| {
                     const K = M.KeptOf(op);
@@ -2295,10 +2295,13 @@ pub fn Runtime(comptime M: type) type {
             if (rt.status == .failed) return rt.after(.{ .failed = rt.failed });
             if (rt.status != .new) return rt.after(reject(.start, .already_started, "the session has already started"));
             // Before the start nothing opened, no call was made and no run turned on.
-            assert(rt.opened.items.len == 0 and rt.next_window == main_window);
-            assert(rt.next_id == 1 and rt.next_run == 1 and rt.next_asked == 1);
-            assert(rt.app_slot.pending == null and rt.background.count() == 0 and rt.draining.count() == 0);
-            assert(rt.held.items.len == 0);
+            Always.at(.no_window_before_the_start, rt.opened.items.len == 0 and rt.next_window == main_window);
+            Always.at(.no_id_before_the_start, rt.next_id == 1 and rt.next_run == 1 and rt.next_asked == 1);
+            Always.at(
+                .no_call_before_the_start,
+                rt.app_slot.pending == null and rt.background.count() == 0 and rt.draining.count() == 0,
+            );
+            Always.at(.nothing_held_before_the_start, rt.held.items.len == 0);
             rt.status = .running;
             rt.begin();
             return rt.after(rt.guard(rt.resolveTarget(null, tables.start, null, .none, .{}, null, null, null)));
@@ -2331,7 +2334,7 @@ pub fn Runtime(comptime M: type) type {
         pub fn frameAt(rt: *const Self, window: u64, index: usize) Frame {
             const w = rt.openWindow(window).?;
             // Past the stack's length its array holds no view.
-            assert(index < w.stack.len);
+            Always.at(.view_at_index_open, index < w.stack.len);
             return w.stack.held[index].frame;
         }
 
@@ -2478,7 +2481,7 @@ pub fn Runtime(comptime M: type) type {
             const a = arena.allocator();
             const params: ?M.ViewParams = if (view) |v| blk: {
                 const frame = in.?.stack.held[at].frame;
-                assert(at < in.?.stack.len and frame.view == v);
+                Always.at(.given_view_at_its_place, at < in.?.stack.len and frame.view == v);
                 break :blk frame.params;
             } else null;
             const window: ?M.WindowRef = if (in) |w| w.ref() else null;
@@ -2630,7 +2633,7 @@ pub fn Runtime(comptime M: type) type {
             const id = box.request.call.id;
             const at = std.sort.lowerBound(*Box, rt.held.items, id, orderOfId);
             // Its id is its own: no call the runtime holds has it.
-            assert(at == rt.held.items.len or rt.held.items[at].request.call.id != id);
+            Always.at(.call_held_once, at == rt.held.items.len or rt.held.items[at].request.call.id != id);
             must(rt.held.insert(rt.gpa, at, box));
         }
 
@@ -2638,7 +2641,7 @@ pub fn Runtime(comptime M: type) type {
         /// drain.
         fn unhold(rt: *Self, box: *Box) void {
             const at = std.sort.binarySearch(*Box, rt.held.items, box.request.call.id, orderOfId).?;
-            assert(rt.held.items[at] == box);
+            Always.at(.unheld_call_was_held, rt.held.items[at] == box);
             _ = rt.held.orderedRemove(at);
         }
 
@@ -2879,8 +2882,8 @@ pub fn Runtime(comptime M: type) type {
             } else unreachable;
             const box = rt.runs.orderedRemove(at);
             // A run is on while the session runs, and nowhere else.
-            assert(rt.status == .running);
-            assert(box.run.id == run and box.run.id < rt.next_run);
+            Always.at(.session_running, rt.status == .running);
+            Always.at(.ended_run_is_the_one_named, box.run.id == run and box.run.id < rt.next_run);
             must(rt.ended_runs.append(rt.gpa, box));
             const checked: ?OpError = if (err) |e| rt.checkError(box.run.source, e) else null;
             rt.app.vtable.onSourceEnded(rt.app.ptr, rt.refOfRun(box.run), box.run.request, checked);
@@ -2931,7 +2934,10 @@ pub fn Runtime(comptime M: type) type {
             if (rt.findBox(request_id)) |box| {
                 const r = &box.request;
                 // At a step it reached, the call waits for an effect, which was handed out.
-                assert(r.step == step and box.turn == .begun and box.in_effect_turn != .waits);
+                Always.at(
+                    .reported_step_waits_for_its_effect,
+                    r.step == step and box.turn == .begun and box.in_effect_turn != .waits,
+                );
                 const effect = r.waitsFor().?;
                 if (std.meta.activeTag(data) != effect) return reject(message, .wrong_payload, print(
                     rt.scratch.allocator(),
@@ -2991,7 +2997,7 @@ pub fn Runtime(comptime M: type) type {
             }
             if (box.in_effect_turn == .waits) {
                 // It asked for the effect, so it has begun and is at that step.
-                assert(box.turn == .begun and box.request.step != 0);
+                Always.at(.turn_waiter_has_begun, box.turn == .begun and box.request.step != 0);
                 box.in_effect_turn = .none;
                 const cause = print(rt.scratch.allocator(), "{t} was cancelled while it waited for its turn", .{
                     box.request.waitsFor().?,
@@ -2999,7 +3005,7 @@ pub fn Runtime(comptime M: type) type {
                 return try rt.stepEnded(box, .{ .failure = .{ .name = .Cancelled, .cause = cause } });
             }
             // Only a call in flight is marked: one a newer call replaced is not among them.
-            assert(box.turn != .draining);
+            Always.at(.call_in_flight, box.turn != .draining);
             box.cancelling = true;
             rt.changed();
             return null;
@@ -3220,7 +3226,7 @@ pub fn Runtime(comptime M: type) type {
                 const r = &box.request;
                 if (r.effect == null or box.in_effect_turn == .waits) continue;
                 // What is handed out is a step of a call that has begun, numbered from 1.
-                assert(r.step != 0 and box.turn == .begun and r.call.id == id);
+                Always.at(.handed_out_a_step_of_a_begun_call, r.step != 0 and box.turn == .begun and r.call.id == id);
                 for (out.items) |seen| {
                     if (seen == r) break;
                 } else must(out.append(rt.scratch.allocator(), r));
@@ -3276,7 +3282,7 @@ pub fn Runtime(comptime M: type) type {
             _ = rt.query.reset(.retain_capacity);
             rt.changed();
             const w = rt.openWindow(window).?;
-            assert(index < w.stack.len);
+            Always.at(.view_at_index_open, index < w.stack.len);
             return rt.offerAt(w, index, rt.query.allocator(), false).actions;
         }
 
@@ -3288,7 +3294,7 @@ pub fn Runtime(comptime M: type) type {
             _ = rt.query.reset(.retain_capacity);
             rt.changed();
             const w = rt.openWindow(window).?;
-            assert(index < w.stack.len);
+            Always.at(.view_at_index_open, index < w.stack.len);
             return rt.offerAt(w, index, rt.query.allocator(), true).withheld;
         }
 
@@ -3314,7 +3320,7 @@ pub fn Runtime(comptime M: type) type {
             rt.stated_before = Stating.enter(&rt.stated);
             const r = rt.recorder orelse return;
             // The message before it was told what it led to.
-            assert(rt.heard_at == null);
+            Always.at(.recorder_told_what_it_led_to, rt.heard_at == null);
             rt.heard_at = .{ .started = rt.started.items.len, .switched = rt.switched.items.len };
             rt.reopened.clearRetainingCapacity();
             _ = rt.reopened_arena.reset(.retain_capacity);
@@ -3327,7 +3333,10 @@ pub fn Runtime(comptime M: type) type {
             const at = rt.heard_at orelse return;
             rt.heard_at = null;
             // A message only adds to what the driver takes after it.
-            assert(at.started <= rt.started.items.len and at.switched <= rt.switched.items.len);
+            Always.at(
+                .message_only_adds_what_the_driver_takes,
+                at.started <= rt.started.items.len and at.switched <= rt.switched.items.len,
+            );
             r.led(r.ptr, .{
                 .event = ev,
                 .started = rt.startedSince(at.started),
@@ -3371,11 +3380,12 @@ pub fn Runtime(comptime M: type) type {
             rt.begun = false;
             // Outside a running session every run is off, and no error route is followed
             // between two messages.
-            if (rt.status != .running) assert(rt.runs.items.len == 0 and rt.ended_runs.items.len == 0);
-            assert(rt.routing == 0);
+            if (rt.status != .running)
+                Always.at(.no_run_outside_a_session, rt.runs.items.len == 0 and rt.ended_runs.items.len == 0);
+            Always.at(.no_error_route_left_open, rt.routing == 0);
             rt.tellStated();
             rt.led(ev);
-            assert(rt.heard_at == null);
+            Always.at(.recorder_told_what_it_led_to, rt.heard_at == null);
             return ev;
         }
 
@@ -3487,9 +3497,10 @@ pub fn Runtime(comptime M: type) type {
                     continue;
                 // A run is turned on while the session runs. Its id is never 0, and greater than
                 // that of every run turned on before it: no id is given twice.
-                assert(rt.status == .running);
-                assert(rt.next_run != 0);
-                if (rt.runs.items.len != 0) assert(rt.runs.items[rt.runs.items.len - 1].run.id < rt.next_run);
+                Always.at(.session_running, rt.status == .running);
+                Always.at(.run_id_never_zero, rt.next_run != 0);
+                if (rt.runs.items.len != 0)
+                    Always.at(.run_id_given_once, rt.runs.items[rt.runs.items.len - 1].run.id < rt.next_run);
                 const box = must(rt.gpa.create(RunBox));
                 box.* = .{ .arena = .init(rt.gpa), .run = undefined };
                 const request_copy = typed.clone(box.arena.allocator(), wanted);
@@ -3507,8 +3518,8 @@ pub fn Runtime(comptime M: type) type {
             var on: usize = 0;
             for (rt.runs.items) |box| on += @intFromBool(scope.has(box.run));
             // No more runs than requests given, and one at most of a source of one run.
-            assert(on <= given.len);
-            if (tables.sources[indexOf(which.source)].runs == .one) assert(on <= 1);
+            Always.at(.runs_within_requests, on <= given.len);
+            if (tables.sources[indexOf(which.source)].runs == .one) Always.at(.one_run_of_a_source_of_one, on <= 1);
             if (on >= 2) rt.probed(.{ .source_twice = which.source });
         }
 
@@ -3543,8 +3554,8 @@ pub fn Runtime(comptime M: type) type {
 
         fn begin(rt: *Self) void {
             // A message begins in a session, with no error route of the one before it left open.
-            assert(rt.inSession());
-            assert(rt.routing == 0);
+            Always.at(.message_begins_in_a_session, rt.inSession());
+            Always.at(.no_error_route_left_open, rt.routing == 0);
             for (rt.closed.items) |f| rt.freeFrame(f);
             rt.closed.clearRetainingCapacity();
             for (rt.closed_windows.items) |w| rt.freeWindow(w);
@@ -3602,8 +3613,8 @@ pub fn Runtime(comptime M: type) type {
             const frame: ?Frame = if (at) |i| w.stack.held[i].frame else null;
 
             // The action is the window's own, and with no view open it is the one that closes.
-            assert(!info.app and (!w.slot.busy(info) or rt.quitAsksIn(w)));
-            if (frame == null) assert(info.def.do == .close);
+            Always.at(.action_of_the_window, !info.app and (!w.slot.busy(info) or rt.quitAsksIn(w)));
+            if (frame == null) Always.at(.only_close_with_no_view, info.def.do == .close);
             // The window's params, then the view's, then what the action is given, its
             // constants and the payload. It points into the params, which outlive this message
             // even if the view or the window closes, and into the message's copy of what the
@@ -3676,7 +3687,7 @@ pub fn Runtime(comptime M: type) type {
             const asker = if (rt.quitAsksIn(w)) rt.quitBox() else w.slot.pending;
             const box = asker orelse return rt.broken("an answer while no call asks");
             const view = box.asking orelse return rt.broken("an answer while no call asks");
-            assert(w.top().?.view == view);
+            Always.at(.asking_view_on_top, w.top().?.view == view);
             switch (end) {
                 .cancel => {
                     const cause = print(rt.scratch.allocator(), "the question {t} was cancelled", .{view});
@@ -3727,7 +3738,7 @@ pub fn Runtime(comptime M: type) type {
         /// quits quits in `to`, where the call a quit runs first is made.
         fn sendAppInner(rt: *Self, to: ?*Window, info: *const m.Accepted, payload: M.Payload) Broken!Event {
             const a = rt.scratch.allocator();
-            assert(info.app);
+            Always.at(.action_of_the_app, info.app);
             const action = toEnum(M.Action, info.def.action);
             const message: Message = .{ .send = action };
             if (rt.app_slot.busy(info)) return reject(message, .busy, rt.waitingFor(&rt.app_slot));
@@ -3756,7 +3767,7 @@ pub fn Runtime(comptime M: type) type {
         fn startTaskInner(rt: *Self, in: ?*Window, task: M.Task, message: Message) Broken!Event {
             const id: ?u64 = if (in) |w| w.id else null;
             // A task of a kind starts in a window of that kind, one of the app in none.
-            assert(M.kindOfTask(task) == if (in) |w| w.kind() else null);
+            Always.at(.task_in_a_window_of_its_kind, M.kindOfTask(task) == if (in) |w| w.kind() else null);
             if (in) |w| {
                 if (w.closing) return reject(message, .busy, "the window is closing");
                 if (w.top() == null) return reject(message, .busy, "no view is open yet");
@@ -3765,7 +3776,7 @@ pub fn Runtime(comptime M: type) type {
                 if (b.request.call.task != task or b.window != id) continue;
                 if (taskDef(task).while_running == .refused) return reject(message, .already_running, "");
                 // A call of a window a close waits for is not marked: the start was refused above.
-                assert(b.request.call.mode == .concurrent and !b.stopping);
+                Always.at(.marked_task_call_runs_on, b.request.call.mode == .concurrent and !b.stopping);
                 b.once_more = true;
                 rt.probed(.{ .while_running = task });
                 return rt.snapshot();
@@ -3783,7 +3794,7 @@ pub fn Runtime(comptime M: type) type {
         fn endedTask(rt: *Self, box: *const Box, cancelled: bool) Broken!void {
             if (!box.once_more or cancelled or rt.status != .running) return;
             // Only a call of a task is marked, and one that stops is not.
-            assert(box.request.background() and !box.stopping);
+            Always.at(.marked_call_of_a_task, box.request.background() and !box.stopping);
             const task = box.request.call.task.?;
             const in = rt.windowOfCall(box);
             if (in) |w| if (w.top() == null or w.closing) return;
@@ -3797,10 +3808,10 @@ pub fn Runtime(comptime M: type) type {
             const a = rt.scratch.allocator();
             // No task begins in a window a close waits for, and none while a quit waits or once
             // the session failed or finished.
-            assert(rt.status == .running);
-            if (in) |w| assert(!w.closing);
+            Always.at(.session_running, rt.status == .running);
+            if (in) |w| Always.at(.task_in_no_closing_window, !w.closing);
             // A task begins in a window with a view open.
-            if (in) |w| assert(w.top() != null);
+            if (in) |w| Always.at(.task_in_a_window_with_a_view, w.top() != null);
             if (!M.conditions.taskWhen(task, rt.stateCx(in))) return .not_available;
             const op = toEnum(M.Operation, taskDef(task).operation);
             const context: M.Context = if (in) |w| windowContext(w) else .{};
@@ -3838,7 +3849,7 @@ pub fn Runtime(comptime M: type) type {
         fn quit(rt: *Self, in: ?*Window) Broken!Event {
             // A session that failed or finished reaches no quit, nor one that quits already: no
             // call that ends then follows a target.
-            assert(rt.status == .running);
+            Always.at(.session_running, rt.status == .running);
             if (comptime M.at_quit) |op| return rt.decide(in, op);
             return rt.waitForCalls();
         }
@@ -3877,7 +3888,7 @@ pub fn Runtime(comptime M: type) type {
         /// quit is withdrawn (`withdraw`); ended any other way, the quit waits for the calls
         /// that run (`waitForCalls`).
         fn decided(rt: *Self, went: Went) Broken!Event {
-            assert(rt.status == .deciding and went != .going);
+            Always.at(.quit_decided_by_its_call, rt.status == .deciding and went != .going);
             // It follows no route, whether the quit goes on or is withdrawn.
             if (comptime M.at_quit) |op| rt.unrouted(op, went) else unreachable;
             rt.quit_call = 0;
@@ -3916,7 +3927,7 @@ pub fn Runtime(comptime M: type) type {
         /// or error route. One a newer one replaced is waited for until its
         /// effect ends. The session is finished when the last has ended.
         fn waitForCalls(rt: *Self) Broken!Event {
-            assert(rt.status == .running);
+            Always.at(.session_running, rt.status == .running);
             rt.status = .quitting;
             if (try rt.stopCalls(null)) |ev| return ev;
             rt.changed();
@@ -3953,8 +3964,8 @@ pub fn Runtime(comptime M: type) type {
                 box.stopping = true;
                 if (box.turn == .waiting) {
                     // It waits for its subject: no step of it was asked for, and no effect.
-                    assert(box.request.step == 0 and box.request.effect == null);
-                    assert(box.in_effect_turn == .none);
+                    Always.at(.subject_waiter_asked_nothing, box.request.step == 0 and box.request.effect == null);
+                    Always.at(.call_holds_no_turn, box.in_effect_turn == .none);
                     const cause = print(a, "{t} was stopped before it began", .{box.request.call.op});
                     const stopped_err: OpError = .{ .name = .Cancelled, .cause = cause };
                     rt.app.vtable.applyError(rt.app.ptr, &box.request.call, box, stopped_err);
@@ -3975,7 +3986,7 @@ pub fn Runtime(comptime M: type) type {
                     continue;
                 }
                 if (box.in_effect_turn != .waits) continue;
-                assert(box.turn == .begun and box.stopping);
+                Always.at(.stopping_turn_waiter_has_begun, box.turn == .begun and box.stopping);
                 box.in_effect_turn = .none;
                 const cause = print(a, "{t} was stopped while it waited for its turn", .{box.request.waitsFor().?});
                 const ev = try rt.stepEnded(box, .{ .failure = .{ .name = .Cancelled, .cause = cause } });
@@ -4013,7 +4024,7 @@ pub fn Runtime(comptime M: type) type {
         /// none of it left.
         fn stoppedEnded(rt: *Self, of: ?u64) Broken!Event {
             // A call stops for a quit, or for the close of its window.
-            assert(rt.status == .quitting or of != null);
+            Always.at(.stops_for_a_quit_or_a_close, rt.status == .quitting or of != null);
             if (rt.status == .quitting) {
                 if (rt.hasCalls()) return rt.snapshot();
                 rt.status = .finished;
@@ -4035,9 +4046,9 @@ pub fn Runtime(comptime M: type) type {
         /// are off, and it is freed when the next message begins.
         fn closeNow(rt: *Self, w: *Window) void {
             // A window's calls end before it closes.
-            assert(w.slot.pending == null);
+            Always.at(.window_calls_end_before_it_closes, w.slot.pending == null);
             while (w.stack.len != 0) rt.pop(w);
-            assert(w.stack.len == 0);
+            Always.at(.closed_window_shows_no_view, w.stack.len == 0);
             rt.app.vtable.onCloseWindow(rt.app.ptr, w.ref());
             rt.switchRuns(.{ .window = w.id }, &.{});
             rt.probed(.{ .window_closed = w.kind() });
@@ -4054,8 +4065,14 @@ pub fn Runtime(comptime M: type) type {
                 const of_window = entry.value.window;
                 const stopping = entry.value.stopping;
                 // It was replaced with an effect in flight, which it still waited for.
-                assert(entry.value.turn == .draining and entry.value.in_effect_turn != .waits);
-                assert(entry.value.request.effect != null and entry.value.request.background());
+                Always.at(
+                    .replaced_call_waits_for_its_effect,
+                    entry.value.turn == .draining and entry.value.in_effect_turn != .waits,
+                );
+                Always.at(
+                    .replaced_call_of_the_background,
+                    entry.value.request.effect != null and entry.value.request.background(),
+                );
                 rt.unhold(entry.value);
                 rt.release(entry.value);
                 rt.freeBox(entry.value);
@@ -4066,7 +4083,10 @@ pub fn Runtime(comptime M: type) type {
             }
             const box = rt.findBox(request_id) orelse return rt.snapshot(); // late: the call ended
             // The message named the step the call waits at, whose effect was handed out.
-            assert(box.turn == .begun and box.in_effect_turn != .waits and box.request.step != 0);
+            Always.at(
+                .resolved_step_was_handed_out,
+                box.turn == .begun and box.in_effect_turn != .waits and box.request.step != 0,
+            );
             rt.release(box);
             return rt.stepEnded(box, outcome);
         }
@@ -4076,8 +4096,8 @@ pub fn Runtime(comptime M: type) type {
         /// that stops goes nowhere: its window closes, or the app quits.
         fn stepEnded(rt: *Self, box: *Box, outcome: Outcome) Broken!Event {
             // At a step it reached, the call waits for an effect, which holds no turn any more.
-            assert(box.turn == .begun and box.request.step != 0);
-            assert(box.in_effect_turn == .none);
+            Always.at(.ended_step_was_reached, box.turn == .begun and box.request.step != 0);
+            Always.at(.call_holds_no_turn, box.in_effect_turn == .none);
             const effect = box.request.waitsFor().?;
             const checked: Outcome = switch (outcome) {
                 .failure => |e| .{ .failure = rt.reportedError(effect, e) },
@@ -4098,11 +4118,14 @@ pub fn Runtime(comptime M: type) type {
             // It asks at a step it reached, with no effect handed out, from the slot of its window
             // or as the call a quit runs first. A question asked while the app decided to quit
             // has not opened yet.
-            assert(box.turn == .begun and box.request.effect == null and box.in_effect_turn == .none);
-            assert(w.slot.pending == box or box.request.call.id == rt.quit_call);
+            Always.at(
+                .asking_call_waits_for_no_effect,
+                box.turn == .begun and box.request.effect == null and box.in_effect_turn == .none,
+            );
+            Always.at(.asking_call_in_its_slot, w.slot.pending == box or box.request.call.id == rt.quit_call);
             const open = box.ask_params == null;
             box.ask_params = null;
-            if (open) assert(w.top().?.view == view);
+            if (open) Always.at(.asking_view_on_top, w.top().?.view == view);
             box.asking = null;
             const cancelled = how == .cancelled;
             const asking: Way.Asking = .{ .op = box.request.call.op, .view = view };
@@ -4111,7 +4134,7 @@ pub fn Runtime(comptime M: type) type {
             const went = rt.advance(box, .{ .asked = how });
             // Nothing opens over the view a call asks with while it asks.
             if (open) {
-                assert(w.top().?.view == view);
+                Always.at(.asking_view_on_top, w.top().?.view == view);
                 rt.pop(w);
             }
             return rt.afterStep(box, went, cancelled);
@@ -4175,17 +4198,23 @@ pub fn Runtime(comptime M: type) type {
             const at = box.request.step;
             if (last) |handed| {
                 // It has begun, and is handed the effect it waited for, or the end of its question.
-                assert(box.turn == .begun and at != 0);
+                Always.at(.later_step_of_a_begun_call, box.turn == .begun and at != 0);
                 switch (handed) {
-                    .ended => |before| assert(box.request.waitsFor().? == before.effect),
-                    .asked => assert(box.request.effect == null and box.asking == null),
+                    .ended => |before| Always.at(
+                        .handed_the_effect_it_waited_for,
+                        box.request.waitsFor().? == before.effect,
+                    ),
+                    .asked => Always.at(
+                        .handed_the_end_of_its_question,
+                        box.request.effect == null and box.asking == null,
+                    ),
                 }
             } else {
                 // The first step: no effect was asked for, and a call that stops never begins.
-                assert(box.turn == .waiting and at == 0 and box.request.effect == null);
-                assert(!box.stopping and !box.request.stopping);
+                Always.at(.first_step_asked_nothing, box.turn == .waiting and at == 0 and box.request.effect == null);
+                Always.at(.stopping_call_never_begins, !box.stopping and !box.request.stopping);
             }
-            assert(box.in_effect_turn == .none);
+            Always.at(.call_holds_no_turn, box.in_effect_turn == .none);
             rt.probed(.{ .stepping = &box.request });
             const asked = rt.app.vtable.step(a, rt.app.ptr, box, last);
             rt.changed();
@@ -4252,10 +4281,10 @@ pub fn Runtime(comptime M: type) type {
                     box.progress = null;
                     _ = box.progress_arena.reset(.retain_capacity);
                     // Each step asks after every step before it, of its call and of every other.
-                    assert(box.asked < rt.next_asked);
+                    Always.at(.steps_asked_in_order, box.asked < rt.next_asked);
                     box.asked = rt.next_asked;
                     rt.next_asked += 1;
-                    assert(box.request.step == at + 1);
+                    Always.at(.steps_numbered_one_by_one, box.request.step == at + 1);
                     box.in_effect_turn = .none;
                     if (M.turnOf(std.meta.activeTag(copy))) |taken| {
                         // Behind an effect of its turn in flight, or a step that asked before it.
@@ -4281,8 +4310,8 @@ pub fn Runtime(comptime M: type) type {
         /// writer of its subject holds the turn, and then waits (`going`).
         fn firstStep(rt: *Self, box: *Box) Went {
             // It was just made, under an id the runtime handed out.
-            assert(box.turn == .waiting and box.request.step == 0);
-            assert(box.request.call.id != 0 and box.request.call.id < rt.next_id);
+            Always.at(.first_step_of_a_new_call, box.turn == .waiting and box.request.step == 0);
+            Always.at(.call_id_handed_out, box.request.call.id != 0 and box.request.call.id < rt.next_id);
             if (rt.turnTaken(box)) return .going;
             return rt.advance(box, null);
         }
@@ -4333,9 +4362,9 @@ pub fn Runtime(comptime M: type) type {
             const call = &box.request.call;
             // Only a blocking or detached call goes on from where it ended, and one that stops
             // goes nowhere. It is out of its slot by now.
-            assert(!box.request.background() and !box.stopping);
+            Always.at(.goes_on_from_a_slot_call, !box.request.background() and !box.stopping);
             const w = rt.windowOfCall(box);
-            assert(rt.slotOf(w).pending != box);
+            Always.at(.ended_call_out_of_its_slot, rt.slotOf(w).pending != box);
             switch (went) {
                 .fail => |e| return rt.onError(w, call.op, e, null, call.action, call.payload, box.context),
                 .done => {
@@ -4387,7 +4416,7 @@ pub fn Runtime(comptime M: type) type {
         fn release(rt: *Self, box: *Box) void {
             const held = box.in_effect_turn;
             // Only a call that asked for an effect holds a turn or waits for one.
-            if (held != .none) assert(box.turn != .waiting and box.request.effect != null);
+            if (held != .none) Always.at(.turn_held_by_an_effect, box.turn != .waiting and box.request.effect != null);
             box.in_effect_turn = .none;
             if (held != .holds) return;
             const freed = M.turnOf(box.request.waitsFor().?).?;
@@ -4395,13 +4424,16 @@ pub fn Runtime(comptime M: type) type {
             for (rt.held.items) |waiter| {
                 if (effectTurnOf(waiter) != freed) continue;
                 // One effect of a turn is in flight at a time: the one that ended was it.
-                assert(waiter.in_effect_turn == .waits);
+                Always.at(.one_effect_of_a_turn_in_flight, waiter.in_effect_turn == .waits);
                 if (next == null or waiter.asked < next.?.asked) next = waiter;
             }
             const handed = next orelse return;
             // It waited at a step it asked for, and is another call than the one that held.
-            assert(handed != box and handed.turn == .begun and handed.in_effect_turn == .waits);
-            assert(handed.request.step != 0 and handed.asked > box.asked);
+            Always.at(
+                .turn_handed_to_another_waiter,
+                handed != box and handed.turn == .begun and handed.in_effect_turn == .waits,
+            );
+            Always.at(.turn_handed_in_order, handed.request.step != 0 and handed.asked > box.asked);
             handed.in_effect_turn = .holds;
             must(rt.started.append(rt.gpa, handed.request.call.id));
             rt.changed();
@@ -4420,14 +4452,14 @@ pub fn Runtime(comptime M: type) type {
             box.cancelling = false;
             const slot = rt.slotOf(rt.windowOfCall(box));
             // It is in flight until now: in its slot, or among the calls of the background.
-            assert(box.turn != .draining);
+            Always.at(.call_in_flight, box.turn != .draining);
             if (slot.pending == box) {
-                assert(!box.request.background());
+                Always.at(.slot_call_not_of_the_background, !box.request.background());
                 slot.pending = null;
             } else {
-                assert(box.request.background());
+                Always.at(.call_of_the_background, box.request.background());
                 const listed = rt.background.orderedRemove(id);
-                assert(listed);
+                Always.at(.background_call_listed, listed);
             }
             rt.unhold(box);
             rt.changed();
@@ -4663,8 +4695,9 @@ pub fn Runtime(comptime M: type) type {
                 w.window = typed.clone(w.params_arena.allocator(), params);
                 // Its id is never 0, and greater than that of every window opened before it:
                 // no id is given twice.
-                assert(w.id >= main_window);
-                if (rt.opened.items.len != 0) assert(rt.opened.items[rt.opened.items.len - 1].id < w.id);
+                Always.at(.window_id_never_zero, w.id >= main_window);
+                if (rt.opened.items.len != 0)
+                    Always.at(.window_id_given_once, rt.opened.items[rt.opened.items.len - 1].id < w.id);
                 rt.next_window += 1;
                 must(rt.opened.append(rt.gpa, w));
                 rt.app.vtable.onOpenWindow(rt.app.ptr, w.ref());
@@ -4691,7 +4724,7 @@ pub fn Runtime(comptime M: type) type {
 
         fn toFront(rt: *Self, w: *Window) void {
             // No window came to the front after the last that was counted.
-            assert(w.front <= rt.fronts);
+            Always.at(.fronts_counted, w.front <= rt.fronts);
             rt.fronts += 1;
             w.front = rt.fronts;
         }
@@ -4700,8 +4733,8 @@ pub fn Runtime(comptime M: type) type {
         /// `start`, with its params as the context and nothing else.
         fn beginWindow(rt: *Self, w: *Window) Broken!Event {
             // It just opened or took new params: it shows no view and waits for no call.
-            assert(w.stack.len == 0 and w.slot.pending == null);
-            assert(w.id >= main_window and w.id < rt.next_window);
+            Always.at(.new_window_is_empty, w.stack.len == 0 and w.slot.pending == null);
+            Always.at(.window_id_handed_out, w.id >= main_window and w.id < rt.next_window);
             const start_of = tables.windows[indexOf(w.kind())].start;
             // A kind's `start` shows no error routed before it.
             const routed = rt.routed;
@@ -4716,9 +4749,9 @@ pub fn Runtime(comptime M: type) type {
         fn reopenWith(rt: *Self, in: ?*Window, box: *const Box, kind: m.Index) Broken!Event {
             const call = &box.request.call;
             // The call is a blocking one that is done, and out of its slot.
-            assert(call.mode == .blocking and box.turn != .draining);
+            Always.at(.reopening_call_blocks, call.mode == .blocking and box.turn != .draining);
             const w = in orelse return rt.broken("a `.reopenWith` with no window");
-            assert(w.slot.pending != box and box.window == w.id);
+            Always.at(.reopening_call_out_of_its_slot, w.slot.pending != box and box.window == w.id);
             const params = if (rt.reopens_given.len != 0) given: {
                 const first = rt.reopens_given[0];
                 rt.reopens_given = rt.reopens_given[1..];
@@ -4830,7 +4863,7 @@ pub fn Runtime(comptime M: type) type {
                         rt.holdInBackground(box);
                     } else {
                         // A slot holds one call: it was free before the call was prepared.
-                        assert(slot.pending == null);
+                        Always.at(.slot_holds_one_call, slot.pending == null);
                         box.then_override = then_override;
                         slot.pending = box;
                         rt.hold(box);
@@ -4879,8 +4912,8 @@ pub fn Runtime(comptime M: type) type {
                     continue;
                 }
                 // It is in flight, and was made before the call that replaces it.
-                assert(old.request.call.id < newer and old.turn != .draining);
-                assert(old.request.background());
+                Always.at(.replaced_call_is_older, old.request.call.id < newer and old.turn != .draining);
+                Always.at(.replaced_call_of_the_background, old.request.background());
                 rt.background.orderedRemoveAt(i);
                 old.cancelling = false;
                 const cause = print(a, "call {d} replaced it", .{newer});
@@ -4888,7 +4921,10 @@ pub fn Runtime(comptime M: type) type {
                 rt.app.vtable.applyError(rt.app.ptr, &old.request.call, old, superseded);
                 // A step that waits for the turn of its effect has none in flight: it ends here.
                 if (old.turn == .begun and old.in_effect_turn != .waits) {
-                    assert(old.request.effect != null and old.request.step != 0);
+                    Always.at(
+                        .replaced_call_has_an_effect_in_flight,
+                        old.request.effect != null and old.request.step != 0,
+                    );
                     old.turn = .draining;
                     must(rt.draining.put(rt.gpa, old.request.call.id, old));
                 } else {
@@ -4925,11 +4961,11 @@ pub fn Runtime(comptime M: type) type {
             box.ask_params = null;
             const w = rt.windowOfCall(box).?;
             // A call asks from the slot of its window, or as the call a quit runs first, over a view.
-            assert((w.slot.pending == box or of_quit) and w.stack.len != 0);
+            Always.at(.call_asks_from_its_slot_over_a_view, (w.slot.pending == box or of_quit) and w.stack.len != 0);
             const view = std.meta.activeTag(params);
-            assert(box.asking.? == view);
+            Always.at(.asks_with_its_view, box.asking.? == view);
             try rt.place(w, view, params);
-            assert(w.top().?.view == view);
+            Always.at(.asking_view_on_top, w.top().?.view == view);
         }
 
         /// Opens `view` in `w` with `params`, as its kind opens, holding the error whose route is
@@ -4977,11 +5013,11 @@ pub fn Runtime(comptime M: type) type {
             // The stack has room, and what is under the view is what its kind opens over: a
             // main view opens on none, a dialog over a main view or a dialog, and a transient
             // view over one of a lower rank.
-            assert(w.stack.len < M.max_depth);
+            Always.at(.stack_within_depth, w.stack.len < M.max_depth);
             if (w.top()) |under| {
                 const rank = viewDef(under.view).kind.rank();
-                assert(kind != .main);
-                assert(if (kind == .dialog) rank == 0 else rank < kind.rank());
+                Always.at(.main_view_opens_on_none, kind != .main);
+                Always.at(.view_opens_over_a_lower_rank, if (kind == .dialog) rank == 0 else rank < kind.rank());
             }
             const fb = must(rt.gpa.create(FrameBox));
             fb.arena = .init(rt.gpa);
@@ -5000,14 +5036,14 @@ pub fn Runtime(comptime M: type) type {
         /// Closes the top view of `w`. Its params stay until the next message
         /// begins: the context of the action that closed it may point into them.
         fn pop(rt: *Self, w: *Window) void {
-            assert(w.stack.len != 0);
+            Always.at(.popped_view_was_open, w.stack.len != 0);
             rt.takeOut(w, w.stack.len - 1);
         }
 
         /// Closes the view at `index` of the stack of `w`: the views over it are over the view
         /// under it. Its params stay until the next message begins, as `pop` keeps them.
         fn takeOut(rt: *Self, w: *Window, index: usize) void {
-            assert(index < w.stack.len and w.stack.len <= M.max_depth);
+            Always.at(.taken_out_view_was_open, index < w.stack.len and w.stack.len <= M.max_depth);
             const fb = w.stack.held[index];
             const held = &w.stack.held;
             std.mem.copyForwards(*FrameBox, held[index .. w.stack.len - 1], held[index + 1 .. w.stack.len]);
@@ -5022,8 +5058,8 @@ pub fn Runtime(comptime M: type) type {
         /// `takeOut` took from there: the views over that place stay over it.
         fn putIn(rt: *Self, w: *Window, index: usize, view: M.View, params: M.ViewParams) void {
             // It takes the place of one view, and stands where a view of its kind stood.
-            assert(index <= w.stack.len and w.stack.len < M.max_depth);
-            assert((index == 0) == (viewDef(view).kind == .main));
+            Always.at(.put_in_within_depth, index <= w.stack.len and w.stack.len < M.max_depth);
+            Always.at(.put_in_where_its_kind_stood, (index == 0) == (viewDef(view).kind == .main));
             const fb = must(rt.gpa.create(FrameBox));
             fb.arena = .init(rt.gpa);
             fb.frame = .{ .view = view, .params = typed.clone(fb.arena.allocator(), params) };
@@ -5108,7 +5144,7 @@ pub fn Runtime(comptime M: type) type {
                         break :q w.stack.held[w.stack.len];
                     } else null;
                     defer if (question) |q| {
-                        assert(w.stack.len < M.max_depth);
+                        Always.at(.stack_within_depth, w.stack.len < M.max_depth);
                         w.stack.held[w.stack.len] = q;
                         w.stack.len += 1;
                     };
@@ -5689,7 +5725,7 @@ pub fn Runtime(comptime M: type) type {
             for (rt.slotted(a)) |p| must(out.append(a, .of(in_flight[out.items.len], doing(a, rt.app.ptr, p))));
             for (rt.background.values()) |b|
                 must(out.append(a, .of(in_flight[out.items.len], doing(a, rt.app.ptr, b))));
-            assert(out.items.len == in_flight.len);
+            Always.at(.doing_of_each_call_in_flight, out.items.len == in_flight.len);
             return out.items;
         }
 
@@ -5775,7 +5811,7 @@ pub fn Runtime(comptime M: type) type {
                 .window = if (in) |w| typed.clone(ba, w.ref()) else null,
             };
             // An id is never 0 and never given twice.
-            assert(rt.next_id != 0);
+            Always.at(.call_id_never_zero, rt.next_id != 0);
             rt.next_id += 1;
             return box;
         }
@@ -5784,7 +5820,7 @@ pub fn Runtime(comptime M: type) type {
         fn holdInBackground(rt: *Self, box: *Box) void {
             const id = box.request.call.id;
             // Its id is its own: no call the runtime holds has it.
-            assert(!rt.background.contains(id) and !rt.draining.contains(id));
+            Always.at(.call_id_given_once, !rt.background.contains(id) and !rt.draining.contains(id));
             must(rt.background.put(rt.gpa, id, box));
             rt.hold(box);
         }
@@ -5796,9 +5832,9 @@ pub fn Runtime(comptime M: type) type {
             const def = opDef(call.op);
             // The call has the id `newCall` gave it, and the request is that of its operation.
             // It has not begun, and keeps nothing yet.
-            assert(call.id < rt.next_id and call.id != 0);
-            assert(std.meta.activeTag(request_of) == call.op);
-            assert(box.turn == .waiting and box.kept == null and !box.stopping);
+            Always.at(.made_call_has_its_id, call.id < rt.next_id and call.id != 0);
+            Always.at(.request_of_its_operation, std.meta.activeTag(request_of) == call.op);
+            Always.at(.made_call_not_begun, box.turn == .waiting and box.kept == null and !box.stopping);
             box.request.request = request_of;
             box.request.cancellable = def.cancellable;
             box.request.effect = null;

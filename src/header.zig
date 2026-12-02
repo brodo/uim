@@ -37,6 +37,7 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 const abi = @import("abi.zig");
+const Always = @import("assertions.zig").Always;
 const cabi = @import("cabi.zig");
 const check = @import("check.zig");
 const compile = @import("compile.zig");
@@ -90,7 +91,7 @@ pub fn writeDocumented(comptime M: type, prefix: []const u8, docs: ?*const Docs,
     const types = comptime typesOf(M);
     comptime checkNames(M, types);
     const d = M.definition;
-    std.debug.assert(isPrefix(prefix));
+    Always.at(.prefix_is_a_c_name, isPrefix(prefix));
     var upper_buffer: [max_prefix_len]u8 = undefined;
     const upper = std.ascii.upperString(&upper_buffer, prefix);
     const h: Header = .{ .prefix = prefix, .upper = upper, .w = w, .docs = docs };

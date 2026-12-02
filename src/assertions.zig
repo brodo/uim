@@ -1,4 +1,14 @@
-//! What an app core states is sometimes so, and the record a runtime keeps of it.
+//! What must always hold, by its name, and what an app core states is sometimes so, with the
+//! record a runtime keeps of it. The library and an app core write both the same way:
+//!
+//!     Always.at(.call_id_given_once, !rt.background.contains(id));
+//!     Sometimes.at(.many_pages, pages > 1);
+//!
+//! `Always.at` ends the process where its condition fails, with a panic that names the
+//! assertion, after which the simulator names the session it failed in (`sim.sessions`). It needs
+//! no record and no machine: its name is an enum literal, and names nothing else. Where the build
+//! has no safety checks (`ReleaseFast`, `ReleaseSmall`) the condition is taken as true, as Zig's
+//! own assertion takes it. Its condition reads what its function has at hand, and nothing else.
 //!
 //! A machine names, in its `sometimes`, what its app core states is sometimes so, and the app
 //! core writes one line where it holds, in whatever function it holds, however far from a hook:
@@ -26,7 +36,21 @@
 //! nothing, and it reads what its function has at hand, as an assertion does.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const options = @import("options.zig");
+
+/// What must always hold, by its name.
+pub const Always = struct {
+    /// Ends the process where `ok` is false, with a panic that names the assertion `name`.
+    /// Without safety checks, `ok` is taken as true.
+    pub inline fn at(comptime name: @EnumLiteral(), ok: bool) void {
+        if (!ok) {
+            @branchHint(.cold);
+            if (comptime builtin.mode.runtimeSafety()) @panic("assertion " ++ @tagName(name) ++ " failed");
+            unreachable;
+        }
+    }
+};
 
 /// What the app core of the compiled machine `M` states is sometimes so, by the names of
 /// `M.Sometimes`.
@@ -68,6 +92,16 @@ fn Stating(comptime Name: type, comptime switched_on: bool) type {
             current = before;
         }
     };
+}
+
+// Where its condition fails, the process ends: the build runs test/ends_in_session.zig, which
+// expects the panic line that names the assertion.
+test "an assertion whose condition holds does nothing, at run time and at compile time" {
+    var held: u32 = 1;
+    Always.at(.held_is_one, held == 1);
+    held += 1;
+    comptime Always.at(.compile_time, true);
+    try std.testing.expectEqual(2, held);
 }
 
 test "a call states into the record installed on its thread, and into none where none is" {

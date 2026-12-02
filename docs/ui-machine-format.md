@@ -1625,7 +1625,9 @@ of request, and how many runs it has, `runs`.
 .sometimes = &.{ .many_pages, .read_retried },
 ```
 
-What must always hold the app core asserts. What must sometimes be so, a list that runs to more
+What must always hold the app core asserts, by its name, with `uim.Always.at(.name, condition)`,
+which ends the process where the condition fails and names the assertion; its names are enum
+literals the machine doesn't declare. What must sometimes be so, a list that runs to more
 than one page, a read tried again, a branch only a rare course takes, the machine names in
 `sometimes`, and the app core states with one line where it holds, in whatever function it
 holds, however far from a hook:

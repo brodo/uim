@@ -1,7 +1,8 @@
 //! A program that ends in a session of the simulator, for the build to run (build.zig): its app
 //! core asserts what the third put breaks, so a session that puts three times ends the process
 //! at the assertion, on the thread that handles the result. The build expects it to end by the
-//! signal of an abort, with Zig's panic line and with the session named on its standard error
+//! signal of an abort, with the panic line that names the assertion (`uim.Always`) and with the
+//! session named on its standard error
 //! (`uim.sim.sessions`,architecture.md section 5.1): its kind, its seed, the call that runs it
 //! again and its messages or its history so far.
 //!
@@ -104,7 +105,7 @@ const Core = struct {
             .failure => |err| return .{ .fail = err },
             .result => |result| {
                 // What the third put breaks.
-                if (c.asserts.*) std.debug.assert(result.n <= most_puts);
+                if (c.asserts.*) uim.Always.at(.puts_within_most, result.n <= most_puts);
                 c.seen = @max(c.seen, result.n);
                 return .done;
             },

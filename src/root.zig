@@ -47,6 +47,9 @@ pub const FormStore = form_store.FormStore;
 /// app core allocates.
 pub const must = @import("must.zig").must;
 pub const assertions = @import("assertions.zig");
+/// What must always hold, by its name: `uim.Always.at(.name, condition)` ends the process
+/// where the condition fails, with a panic that names the assertion.
+pub const Always = assertions.Always;
 /// What the app core of a compiled machine states is sometimes so:
 /// `uim.Sometimes(M).at(.name, condition)`, by a name of the machine's `sometimes`.
 pub const Sometimes = assertions.Sometimes;

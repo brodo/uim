@@ -36,6 +36,7 @@ const Alignment = std.mem.Alignment;
 const Io = std.Io;
 const fiber = Io.fiber;
 const guard = @import("guard.zig");
+const Always = @import("assertions.zig").Always;
 const host = @import("host.zig");
 
 pub const Scheduled = struct {
@@ -159,7 +160,7 @@ pub const Scheduled = struct {
     /// A scheduler whose order is that of `seed`. It is freed with `destroy`.
     pub fn create(gpa: Allocator, seed: u64, options: Options) Allocator.Error!*Scheduled {
         if (!supported) @compileError("uim.sim.Scheduled has no fibers on this target: ask Scheduled.supported first");
-        std.debug.assert(options.stack_size >= 4096);
+        Always.at(.stack_of_a_page_at_least, options.stack_size >= 4096);
         const s = try gpa.create(Scheduled);
         const page = guard.size();
         s.* = .{
@@ -177,7 +178,7 @@ pub const Scheduled = struct {
     /// Frees the scheduler and the tasks that are left, each where it waits: none of them runs
     /// on. From the task of the thread that made it.
     pub fn destroy(s: *Scheduled) void {
-        std.debug.assert(s.current == &s.main);
+        Always.at(.destroyed_from_the_main_task, s.current == &s.main);
         s.reap();
         for (s.tasks.items) |task| s.free(task);
         s.tasks.deinit(s.gpa);
@@ -202,7 +203,7 @@ pub const Scheduled = struct {
     /// not ended: no task runs after that, and what is left is to ask `waits` and to `destroy`.
     /// While a task sleeps again and again, it does not return.
     pub fn drain(s: *Scheduled) Error!void {
-        std.debug.assert(s.current == &s.main);
+        Always.at(.drained_from_the_main_task, s.current == &s.main);
         if (!s.stuck) {
             s.main.state = .draining;
             s.yield();
@@ -329,7 +330,7 @@ pub const Scheduled = struct {
             const protected = guard.protect(block[0..s.guard_size]);
             if (s.guarded == null) s.guarded = protected;
             // A platform protects every page or none.
-            std.debug.assert(s.guarded == protected);
+            Always.at(.every_stack_guarded_or_none, s.guarded == protected);
             break :made block;
         };
         errdefer comptime unreachable;

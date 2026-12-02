@@ -116,6 +116,7 @@ const Instant = @import("def.zig").Instant;
 const Secret = @import("def.zig").Secret;
 const message_log = @import("message_log.zig");
 const kept_file = @import("kept.zig");
+const Always = @import("assertions.zig").Always;
 
 /// The `Io` a session through a host runs on where its seed gives its course
 /// (`Simulation(M).simulateScheduled`): see scheduled.zig.
@@ -7459,7 +7460,7 @@ pub fn Simulation(comptime M: type) type {
                 const sim = s.sim;
                 const key: Key = .{ .id = request.call.id, .step = request.step };
                 // A step of a call is handed out once.
-                std.debug.assert(!s.handed.contains(key) and !s.ran.contains(key));
+                Always.at(.step_handed_out_once, !s.handed.contains(key) and !s.ran.contains(key));
                 try s.handed.put(sim.gpa, key, {});
                 // While a script runs, the effect its step ends stays for the step, and any other is
                 // answered at once.
@@ -8010,8 +8011,11 @@ pub fn Simulation(comptime M: type) type {
                 if (s.arrived > s.sent) return;
                 // The session comes to each place once, in order, and takes each turn at its
                 // place, before its budget is sent.
-                std.debug.assert(s.arrived == s.sent);
-                std.debug.assert(s.turned == s.turns.len or s.turns[s.turned].at >= s.sent or s.sent >= s.budget);
+                Always.at(.each_place_once_in_order, s.arrived == s.sent);
+                Always.at(
+                    .each_turn_at_its_place,
+                    s.turned == s.turns.len or s.turns[s.turned].at >= s.sent or s.sent >= s.budget,
+                );
                 const sim = s.sim;
                 if (sim.explorer) |ex| {
                     // A round comes to each place of its prefix by the course of the session

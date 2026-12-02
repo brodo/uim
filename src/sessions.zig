@@ -1,10 +1,10 @@
 //! The sessions of the simulator that run now, for a process that ends in one.
 //!
-//! An assertion that fails in a session ends the process (`std.debug.assert`), and nothing a
-//! session would return is returned. So each session of the simulator is entered here while it
-//! runs, with a function that writes what names it: its kind, its seed, the call that runs it
-//! again and its messages or its history so far. As the process ends abnormally, they are
-//! written to the standard error:
+//! An assertion that fails in a session ends the process (`uim.Always`, `std.debug.assert`),
+//! and nothing a session would return is returned. So each session of the simulator is entered
+//! here while it runs, with a function that writes what names it: its kind, its seed, the call
+//! that runs it again and its messages or its history so far. As the process ends abnormally,
+//! they are written to the standard error:
 //!
 //! - **By the signal of an abort.** The first session a process enters installs a handler of
 //!   `SIGABRT`, which stays for the rest of the process. Zig's panic writes its line and its

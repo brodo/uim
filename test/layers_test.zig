@@ -86,15 +86,18 @@ const files = [_]check.File{
 const rules: std.enums.EnumFieldStruct(Layer, check.Rules, null) = .{
     .program = .{ .imports = &.{}, .modules = &.{"root"}, .io = .any, .reads_process = true },
     .assertions = .{ .imports = &.{.program}, .io = .none },
-    .machine = .{ .imports = &.{.machine}, .io = .none },
+    .machine = .{ .imports = &.{ .assertions, .machine }, .io = .none },
     .c_layout = .{ .imports = &.{}, .io = .none },
     .runtime = .{ .imports = &.{ .assertions, .machine }, .io = .none },
-    .simulator = .{ .imports = &.{ .machine, .runtime, .message_log, .host, .simulator, .crash }, .io = .threads },
-    .crash = .{ .imports = &.{}, .io = .any },
+    .simulator = .{
+        .imports = &.{ .assertions, .machine, .runtime, .message_log, .host, .simulator, .crash },
+        .io = .threads,
+    },
+    .crash = .{ .imports = &.{.assertions}, .io = .any },
     .message_log = .{ .imports = &.{ .machine, .runtime }, .io = .none },
-    .host = .{ .imports = &.{ .machine, .runtime }, .io = .threads },
+    .host = .{ .imports = &.{ .assertions, .machine, .runtime }, .io = .threads },
     .c_abi = .{ .imports = &.{ .machine, .c_layout, .runtime, .message_log, .host }, .io = .threads },
-    .header = .{ .imports = &.{ .machine, .c_layout, .runtime, .c_abi, .header }, .io = .none },
+    .header = .{ .imports = &.{ .assertions, .machine, .c_layout, .runtime, .c_abi, .header }, .io = .none },
     .library = .{
         .imports = &.{
             .program, .assertions, .machine, .c_layout, .runtime, .simulator, .crash, .message_log,
