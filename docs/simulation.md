@@ -200,6 +200,11 @@ The hooks a world may declare, each typed per effect, error or source as an app 
 - **`Aim`, an enum, and `aims(comptime effect) []const Aim`**: the ends of an effect, among those of
   its result, a session of an exploration may aim it at, as a result that leads the app core to
   ask the person; `execute` reads `job.aimedAt(Aim)` and says what it gave with `job.endAs(aim)`.
+- **`measures`, a list of `uim.sim.Measure(T)`, and `growth`, a `uim.sim.Growth`**: numbers the
+  world reads of what it holds after each check, such as the bytes its app core holds, each held
+  against one of what the app shows, such as the rows of its lists; a session fails where a
+  measure grows past the limit over a window of checks while what it is held against stays as
+  large, and names the measure and both ends of the window.
 
 **Threads.** The session holds one lock around every hook of the world: `execute` on an executor's
 thread of the host, or on the core thread where the session runs the effect as the shell, and

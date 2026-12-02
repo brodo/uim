@@ -211,6 +211,38 @@ pub const Options = struct {
     replay_log: bool = true,
 };
 
+/// A number a world reads of its app after each check, such as the bytes its app core holds or
+/// the work the last event took, held against what the app shows, such as the rows its lists
+/// show (`World.of`, `measures`). `T` is the world's own type.
+pub fn Measure(comptime T: type) type {
+    return struct {
+        /// What it measures, as a violation names it: "the bytes the app core holds".
+        name: []const u8,
+        read: fn (world: *T) u64,
+        /// What it is held against, as a violation names it: "the rows the lists show".
+        against: []const u8,
+        shown: fn (world: *T) u64,
+    };
+}
+
+/// How much a world's measure may grow over a session (`World.of`, `growth`). A session fails
+/// as a violation where, over the last `window` checks, the least value of a measure among the
+/// newest eighth of them is more than `percent` percent and `by` above the least among the
+/// oldest eighth, while the most it is held against among the newest is no more than the most
+/// among the oldest: the cost grew while what is shown stayed as large. The leasts of each end
+/// let a measure rise and fall within an end, as the work of one event does.
+pub const Growth = struct {
+    /// The checks of the window, one after each message's event: at least 8.
+    window: u32,
+    /// How much a measure may grow over the window, in percent of its value at its start.
+    percent: u32,
+    /// How much it may grow besides, in its own units: growth from a small value is none.
+    by: u64 = 0,
+    /// The checks of a session before its first window, whose measures are not read: those of
+    /// an app's start, which fills what it holds before it shows it.
+    after: u32 = 0,
+};
+
 /// Swarm testing (Groce, Zhang, Eide, Chen and Regehr, "Swarm Testing", ISSTA 2012): each random
 /// session, and each round of an exploration after its prefix, keeps a set of features of its own
 /// and leaves the others out, each by a fair coin, drawn from the session's seed. The features
@@ -1752,8 +1784,17 @@ pub fn Simulation(comptime M: type) type {
             /// The cases of its `Change`, which a script names: none where it declares no
             /// `Change`.
             changes: usize = 0,
+            /// What each of its `measures` measures and is held against, in their order: none
+            /// where it declares none.
+            measures: []const MeasureName = &.{},
+            /// How much its measures may grow, where it declares `measures`.
+            growth: ?Growth = null,
 
             const no_aims: [effect_count]u16 = @splat(0);
+
+            pub const MeasureName = struct { name: []const u8, against: []const u8 };
+            /// A measure's value and the value of what it is held against, read after a check.
+            pub const Sample = struct { value: u64, shown: u64 };
 
             /// Whether the world names `change`: a seed for its `disturb`, or a case of its
             /// `Change`.
@@ -1794,6 +1835,7 @@ pub fn Simulation(comptime M: type) type {
                 left: *const fn (Allocator, *anyopaque, *const Request, OpError, std.Random) anyerror!void,
                 calls: *const fn (*anyopaque, []const Rt.InTurn) anyerror!void,
                 ended: *const fn (Allocator, *anyopaque, Rt.Run, M.Error) anyerror!?OpError,
+                measure: *const fn (*anyopaque, usize) Sample,
             };
 
             /// Wraps a pointer to an implementation. Each hook about an
@@ -1897,6 +1939,13 @@ pub fn Simulation(comptime M: type) type {
             ///   call of an operation at an end no call of that operation was seen to give. The
             ///   aim is the session's, and a replay hands `execute` the same. Default: none, and
             ///   no effect is aimed.
+            /// - `measures`, a list of `uim.sim.Measure(T)`, and `growth`, a `uim.sim.Growth`:
+            ///   numbers it reads of its app after each check, each held against one of what the
+            ///   app shows, and how much a measure may grow over a window of checks while what it
+            ///   is held against stays as large (`Growth`). A measure reads the world and what it
+            ///   holds, on the core thread, and changes nothing; it reads what the messages of the
+            ///   session made, so a replay of its history reads the same. Default: none, and
+            ///   nothing is measured.
             pub fn of(impl: anytype) World {
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 comptime {
@@ -1910,6 +1959,10 @@ pub fn Simulation(comptime M: type) type {
                             @tagName(executor_data_errors[0]) ++ ", an error of error_data an executor fails with");
                     if (@hasDecl(T, "Change") != @hasDecl(T, "disturbAs"))
                         @compileError(@typeName(T) ++ " declares one of `Change` and `disturbAs` without the other");
+                    if (@hasDecl(T, "measures") != @hasDecl(T, "growth"))
+                        @compileError(@typeName(T) ++ " declares one of `measures` and `growth` without the other");
+                    if (@hasDecl(T, "growth") and T.growth.window < 8)
+                        @compileError(@typeName(T) ++ ".growth.window is less than 8 checks");
                 }
                 const Wrap = struct {
                     fn self(p: *anyopaque) *T {
@@ -2029,7 +2082,23 @@ pub fn Simulation(comptime M: type) type {
                             },
                         }
                     }
+                    fn measure(p: *anyopaque, k: usize) Sample {
+                        if (comptime !@hasDecl(T, "measures")) unreachable;
+                        inline for (T.measures, 0..) |measured, i| if (i == k) {
+                            return .{ .value = measured.read(self(p)), .shown = measured.shown(self(p)) };
+                        };
+                        unreachable;
+                    }
+                    const names: []const MeasureName = if (@hasDecl(T, "measures")) names: {
+                        var out: [T.measures.len]MeasureName = undefined;
+                        for (T.measures, &out) |measured, *n| {
+                            n.* = .{ .name = measured.name, .against = measured.against };
+                        }
+                        const done = out;
+                        break :names &done;
+                    } else &.{};
                     const vtable: VTable = .{
+                        .measure = measure,
                         .execute = execute,
                         .candidates = candidates,
                         .begin = begin,
@@ -2051,6 +2120,8 @@ pub fn Simulation(comptime M: type) type {
                     .ends_with_data = @hasDecl(T, "ended"),
                     .aims = if (@hasDecl(T, "Aim")) &AimsOf(T).table else &no_aims,
                     .changes = if (@hasDecl(T, "Change")) comptime changesOf(T.Change) else 0,
+                    .measures = Wrap.names,
+                    .growth = if (@hasDecl(T, "growth")) T.growth else null,
                 };
             }
 
@@ -2533,6 +2604,14 @@ pub fn Simulation(comptime M: type) type {
             /// the world's `Aim`, whether an effect of such a call ended as it in the session
             /// (`aimIndex`).
             aimed_here: std.bit_set.Static(aim_slots) = .empty,
+            /// Where the world declares measures: what each read after each of the last
+            /// `growth.window` checks, a ring of the checks, each with a sample of every measure
+            /// in their order; empty before the first.
+            samples: []World.Sample = &.{},
+            /// How many checks read the measures, and how many before them didn't
+            /// (`Growth.after`).
+            measured: u64 = 0,
+            unmeasured: u64 = 0,
 
             /// A simulator for a runtime that has not been started. `rt` and
             /// what `world` points to must outlive it. While it runs, it is the
@@ -2571,6 +2650,7 @@ pub fn Simulation(comptime M: type) type {
                     while (copies.next()) |copy| sim.freeCopied(copy.*);
                 }
                 sim.requests.deinit(sim.gpa);
+                sim.gpa.free(sim.samples);
                 sim.* = undefined;
             }
 
@@ -4440,7 +4520,61 @@ pub fn Simulation(comptime M: type) type {
                 if (sim.rt.status == .finished) try sim.leftHolds(&problems) else try sim.generic(s, calls, &problems);
                 sim.world.vtable.check(sim.world.ptr, sim, s, &problems) catch |e| return sim.hookFailed("check", e);
                 if (problems.list.items.len != 0) return sim.violate("{s}", .{problems.list.items[0]});
+                try sim.measure();
                 try sim.reachedNamed();
+            }
+
+            /// Reads the world's measures after a check, and fails where one grew past the
+            /// world's `growth` over its window while what it is held against stayed as large.
+            fn measure(sim: *Simulator) Err!void {
+                const growth = sim.world.growth orelse return;
+                if (sim.unmeasured < growth.after) {
+                    sim.unmeasured += 1;
+                    return;
+                }
+                const n = sim.world.measures.len;
+                const window: u64 = growth.window;
+                if (sim.samples.len == 0) sim.samples = try sim.gpa.alloc(World.Sample, growth.window * n);
+                const at: usize = @intCast(sim.measured % window);
+                for (sim.samples[at * n ..][0..n], 0..) |*sample, k| {
+                    sample.* = sim.world.vtable.measure(sim.world.ptr, k);
+                }
+                sim.measured += 1;
+                if (sim.measured < window) return;
+                // The window's checks are those from `first` on, counted from 1; each end is an eighth.
+                const first = sim.measured - window + 1;
+                const eighth: u64 = window / 8;
+                for (sim.world.measures, 0..) |declared, k| {
+                    const early = sim.endOf(first, eighth, k);
+                    const late = sim.endOf(sim.measured - eighth + 1, eighth, k);
+                    if (late.shown > early.shown) continue;
+                    const limit = early.value +| early.value / 100 * growth.percent +|
+                        early.value % 100 * growth.percent / 100 +| growth.by;
+                    if (late.value <= limit) continue;
+                    return sim.violate(
+                        "{s} grew from {d} to {d}, more than {d} percent and {d}, over the checks {d} to {d}, " ++
+                            "while {s} went from {d} to {d}",
+                        .{
+                            declared.name, early.value,            late.value,                    growth.percent,
+                            growth.by,     first + sim.unmeasured, sim.measured + sim.unmeasured, declared.against,
+                            early.shown,   late.shown,
+                        },
+                    );
+                }
+            }
+
+            /// The least value of the measure `k` over the `count` checks from the check `from`
+            /// on, counted from 1, and the most it was held against there.
+            fn endOf(sim: *const Simulator, from: u64, count: u64, k: usize) World.Sample {
+                const window: u64 = sim.world.growth.?.window;
+                const n = sim.world.measures.len;
+                var out: World.Sample = .{ .value = std.math.maxInt(u64), .shown = 0 };
+                for (from..from + count) |number| {
+                    const sample = sim.samples[@as(usize, @intCast((number - 1) % window)) * n + k];
+                    out.value = @min(out.value, sample.value);
+                    out.shown = @max(out.shown, sample.shown);
+                }
+                return out;
             }
 
             /// The invariants that hold for every machine. Beside them, a start of a task that
@@ -8501,6 +8635,8 @@ pub fn Simulation(comptime M: type) type {
                     .ends_with_data = t.inner.ends_with_data,
                     .aims = t.inner.aims,
                     .changes = t.inner.changes,
+                    .measures = t.inner.measures,
+                    .growth = t.inner.growth,
                 };
             }
 

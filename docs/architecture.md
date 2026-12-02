@@ -794,8 +794,9 @@ notebook, or a menu-bar action used while a context menu is open.
   `disturbAs(arena, change)`, the changes from outside a script names by what they are, each made
   from the world's state and nothing at random (**Scripts**, default none), `post` (**Sources**,
   default nothing), `ended`, `left` (**What a failure left**), `begin` (**A world that behaves at
-  random**), `candidates` (**Payloads**, default a value made from the type), `calls` and
-  `check`, the project's invariants, handed the last event with every window.
+  random**), `candidates` (**Payloads**, default a value made from the type), `calls`,
+  `check`, the project's invariants, handed the last event with every window, and `measures`
+  with `growth` (**A cost that grows**, default nothing measured).
   `post(arena, source, request, random)` hands back what a run that is on posts, or nothing; a
   `post` that declares `run: u64` before `random` is handed the id of the run it posts for too,
   as a world that holds what reached the core needs where several runs of a source are on.
@@ -808,6 +809,22 @@ notebook, or a menu-bar action used while a context menu is open.
   runtime and not the app core. What it needs to know of the calls, the world keeps from
   `calls(held)`, which is handed the calls the runtime holds, each with where it is in the turn
   of its subject, at each event; the world copies what it keeps of them.
+- **A cost that grows.** A world may declare `measures`, each a `uim.sim.Measure(T)`: a name, a
+  function that reads a number of the world and what it holds, such as the bytes its app core
+  holds or the work the last event took, and a second number it is held against, of what the
+  app shows, such as the rows its lists show. With them it declares `growth`, a
+  `uim.sim.Growth`: a window of checks, a limit in percent and in the measure's own units, and
+  the checks of a session's start to pass over. The simulator reads every measure after each
+  check that found nothing, and a session fails as a violation where, over the window, a
+  measure's least value among the newest eighth of its checks is past the limit above its least
+  among the oldest eighth, while the most it is held against among the newest is no more than
+  among the oldest. The violation names the measure, both values, the checks that begin and end
+  the window, and what it is held against at either end. The leasts let a measure rise and fall
+  within an end, as the work of one event does. A measure reads what the messages made, so a
+  replay of the history comes to the same violation, and a world that declares none is as it
+  was: it implements no hook more (Bombadil's `noResourceLeak`, a window of time over the heap
+  and the DOM, is the model; a window of checks takes the place of time). `test/growth_test.zig`
+  plants a leak.
 - **What a failure left.** An executor that fails or is cancelled may have done some of its
   work. Where the simulator fails an effect, or cancels its call, it first asks the world's
   optional `left(arena, effect, job, failure, random)` what the effect left, with a generator

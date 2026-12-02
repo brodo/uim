@@ -163,7 +163,10 @@ The API of each part is described at the top of its file and on its declarations
   naming the window of a problem, and counts per kind of window one opened, closed and reopened
   and a close that waited for calls as points, and per view an operation asks with a question
   asked, answered and cancelled. A world
-  that behaves at random is told its seed when a session starts. The time is the world's: it
+  that behaves at random is told its seed when a session starts. A world may declare measures,
+  numbers it reads after each check such as the bytes its app core holds, each held against one
+  of what is shown, and a session fails where one grows past a limit over a window of checks
+  while what is shown stays as large. The time is the world's: it
   says what a run of an interval posts whose kind carries a `uim.Instant`. It ends a run of a
   source that is not an interval by itself now and then, with an error a runner could end it
   with or none, the data of one that carries data from the world, and counts that as a point of
