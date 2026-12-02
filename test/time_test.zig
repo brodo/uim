@@ -28,7 +28,6 @@ pub const Nothing = struct {};
 pub const machine: uim.Machine = .{
     .start = .to(.Home),
     .state = struct {},
-    .errors = &.{.{ .name = .any, .do = .stay }},
     .notifications = &.{
         .{ .name = .tick, .type = uim.Instant },
         .{ .name = .beat, .type = Nothing },

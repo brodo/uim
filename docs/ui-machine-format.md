@@ -1886,11 +1886,12 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - `error_data` declares an error the runtime raises itself (section 5.3).
 - `core_errors` names an error the runtime raises itself, one twice, or one of `other_errors`
   (section 5.4).
-- A view, route or operation can't be reached from `start`, an app action or a task; a route of
-  a kind's `errors` or of the machine's is one no operation leaves an error to, where it is
-  reached (section 5), such as `windows.Panel.errors.any: no operation of a window of Panel
-  leaves an error to it` or `errors.any: no operation leaves an error to it`; no target opens a
-  kind of window.
+- A view, route or operation can't be reached from `start`, an app action or a task, where a
+  task reaches its operation and the views that ask, and not what the operation leads to, as its
+  call follows no target; a route of a kind's `errors` or of the machine's is one no operation
+  leaves an error to, where its call follows its routes (section 5), such as
+  `windows.Panel.errors.any: no operation of a window of Panel leaves an error to it` or
+  `errors.any: no operation leaves an error to it`; no target opens a kind of window.
 - Of the windows (section 3.5): a kind is named twice, or its params or state are not a struct;
   a task or a source names a kind the machine doesn't; a source of the app starts a task of a
   kind, or one of a kind a task of another; a machine that names no windows closes one; two

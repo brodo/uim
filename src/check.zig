@@ -42,8 +42,10 @@
 //!    projection or error; `in` names its kinds where the machine names windows; no target
 //!    opens it, and no action it takes goes `.back`, `.home` or `.replace`s.
 //! 2. Every view, route and operation can be reached from `start`, an app
-//!    action or a task, some operation leaves an error to each fallback route,
-//!    a kind's or the machine's, where it is reached (`fallbacksOf`), and some
+//!    action or a task, a task reaching its operation and not what that leads
+//!    to, as its call follows no target (`places`); some operation leaves an
+//!    error to each fallback route, a kind's or the machine's, where its call
+//!    follows its routes (`fallbacksOf`, `routedPlaces`), and some
 //!    target opens each kind of window. The
 //!    windows fit: what runs in no window goes on to no view and closes or
 //!    reopens none, a `.reopen` follows an action or an operation, a
@@ -53,8 +55,8 @@
 //!    global action closes a window at most, and a condition reads of a
 //!    window what its place has (`places`, `windowReadsOf`).
 //! 3. A detached operation doesn't continue with a blocking or detached one,
-//!    and its error routes, and the fallbacks it takes where it is reached,
-//!    don't close a view.
+//!    and its error routes, and the fallbacks it takes where its call follows
+//!    its routes, don't close a view.
 //! 4. Every required param is supplied on every way to a view or operation:
 //!    by the sender, by what the action is given, by a `?T` that its `when`
 //!    proves there (`conditions.proven`), or by a constant of a case or the
@@ -1328,7 +1330,7 @@ fn Checker(comptime compiled: Types) type {
             const reached = places(c.t);
             for (reached, 0..) |p, n| if (p.kinds == 0 and !p.none)
                 return say(c.nodeName(n), "can't be reached from \"start\", an app action or a task", .{});
-            if (c.unusedFallback(reached)) |p| return p;
+            if (c.unusedFallback(routedPlaces(c.t))) |p| return p;
             var opened: [c.t.windows.len]bool = @splat(false);
             for (c.allTargets()) |x| if (kindOpened(x.target)) |k| {
                 opened[k] = true;
@@ -1339,9 +1341,10 @@ fn Checker(comptime compiled: Types) type {
         }
 
         /// A fallback route is a way on only from an operation that leaves an error to it, in a
-        /// place it is reached in (`fallbacksOf`): one of a kind from an operation reached in a
-        /// window of the kind, one of the machine's from one reached anywhere. One that none
-        /// leaves an error to is reached by nothing, as a view is that nothing reaches.
+        /// place its call follows its routes in (`fallbacksOf`, `routedPlaces`): one of a kind
+        /// from an operation reached in a window of the kind, one of the machine's from one
+        /// reached anywhere. One that none leaves an error to is reached by nothing, as a view is
+        /// that nothing reaches; a task's call follows no route.
         fn unusedFallback(comptime c: Self, comptime reached: []const Places) ?[]const u8 {
             const t = c.t;
             const before = t.views.len + t.routes.len;
@@ -1455,8 +1458,9 @@ fn Checker(comptime compiled: Types) type {
                     .{t.windows[k].name},
                 );
             };
-            // What runs in no window goes on to no target that needs one.
-            const reached = places(t);
+            // What runs in no window goes on to no target that needs one: a task's call goes on
+            // to none.
+            const reached = routedPlaces(t);
             const operations = t.views.len + t.routes.len;
             var none: []const Found = &.{};
             for (m.targetsOf(t)) |x| if (switch (x.place) {
@@ -1624,7 +1628,7 @@ fn Checker(comptime compiled: Types) type {
         /// may be gone when it ends.
         fn detached(comptime c: Self) ?[]const u8 {
             var any = false;
-            const reached = places(c.t);
+            const reached = routedPlaces(c.t);
             for (c.d.operations, c.t.operations, 0..) |o, op, oi| {
                 if (op.mode != .detached) continue;
                 any = true;
@@ -1634,7 +1638,7 @@ fn Checker(comptime compiled: Types) type {
                     "the error route of a detached operation can't close a view",
                     .{},
                 );
-                // The fallback routes it takes where it is reached.
+                // The fallback routes it takes where its call follows its routes.
                 const at = reached[c.t.views.len + c.t.routes.len + oi];
                 for (at.each()) |kind| for (fallbacksOf(c.t, oi, kind)) |f| {
                     if (closes(m.routeOf(c.t, oi, kind, f).target)) return say(
@@ -1744,10 +1748,14 @@ fn Checker(comptime compiled: Types) type {
             for (c.t.windows, kind_required) |k, r| {
                 if (c.follow("windows." ++ k.name ++ ".start", &.{k.start}, r, &required, &kind_required)) |p| return p;
             }
+            // A task's call follows no target: its operation alone gets what the task supplies.
             for (c.t.tasks) |task| {
-                const first: []const m.Target = &.{.{ .operation = task.operation }};
-                const given = if (task.window) |k| kind_required[k] else 0;
-                if (c.follow("tasks." ++ task.name, first, given, &required, &kind_required)) |p| return p;
+                const given: Names = if (task.window) |k| kind_required[k] else 0;
+                const missing = required[c.t.views.len + c.t.routes.len + task.operation] & ~given;
+                if (missing != 0) return say("tasks." ++ task.name, "reaches {s} without its required params: {s}", .{
+                    c.t.operations[task.operation].name,
+                    listOf(missing),
+                });
             }
             return null;
         }
@@ -1852,8 +1860,10 @@ fn Checker(comptime compiled: Types) type {
                     todo = todo ++ .{Way{ .target = t.otherwise, .given = given | constantNames(r.otherwise_params) }};
                     continue;
                 }
-                // An operation's fallback routes, those it takes in a place it is reached in.
-                for (successorsOf(c.t, n, places(c.t)[n])) |to| todo = todo ++ .{Way{ .target = to, .given = given }};
+                // An operation's fallback routes, those it takes where its call follows its routes.
+                for (successorsOf(c.t, n, routedPlaces(c.t)[n])) |to| {
+                    todo = todo ++ .{Way{ .target = to, .given = given }};
+                }
             }
             return null;
         }
@@ -2200,22 +2210,24 @@ pub fn successorsOf(comptime t: *const m.Tables, comptime n: usize, comptime at:
 /// from a task of a kind in a window of it, and from a dialog the model opens
 /// in each kind it opens in. What a node leads to is
 /// reached where the node is: of an operation's fallback routes, those it
-/// takes there.
+/// takes there. A task's call follows no target (the runtime's `beginTask`): its
+/// operation is reached where the task runs, and the views it asks with, but
+/// not its `then`, its error routes or its fallbacks.
 pub fn places(comptime t: *const m.Tables) []const Places {
-    return placesWalked(t, true);
+    return placesWalked(t).reached;
 }
 
-/// The places each node of `t` is reached in as `places` finds them, but for a task's call, which
-/// follows no target: its operation's `then`, its error routes and its fallbacks lead nowhere from
-/// where only a task runs it, and the views it asks with are shown there all the same. Of an
-/// operation, the places its call follows its routes in.
+/// The places each node of `t` is reached in as `places` finds them, but of an operation, the
+/// places its call follows its routes in: not where only a task runs it.
 pub fn routedPlaces(comptime t: *const m.Tables) []const Places {
-    return placesWalked(t, false);
+    return placesWalked(t).routed;
 }
 
-/// The walk of `places`, where a task's call leads to what its operation leads to for
-/// `tasks_go_on`, and to the views it asks with alone otherwise (`routedPlaces`).
-fn placesWalked(comptime t: *const m.Tables, comptime tasks_go_on: bool) []const Places {
+/// The places of each node of `t`, where it is reached and where it goes on.
+const Walked = struct { reached: []const Places, routed: []const Places };
+
+/// The walk of `places` and `routedPlaces`.
+fn placesWalked(comptime t: *const m.Tables) Walked {
     @setEvalBranchQuota(100_000_000);
     // A hop that doesn't go on reaches its node and the views a call asks with, and nothing else.
     const Hop = struct { target: m.Target, kind: ?usize, goes_on: bool = true };
@@ -2229,7 +2241,7 @@ fn placesWalked(comptime t: *const m.Tables, comptime tasks_go_on: bool) []const
     }
     for (t.tasks) |task| {
         const kind: ?usize = if (task.window) |k| k else null;
-        todo = todo ++ .{Hop{ .target = .{ .operation = task.operation }, .kind = kind, .goes_on = tasks_go_on }};
+        todo = todo ++ .{Hop{ .target = .{ .operation = task.operation }, .kind = kind, .goes_on = false }};
     }
     // A dialog the model opens is shown in each kind it opens in.
     for (t.opened) |o| for (o.kinds) |k| {
@@ -2277,8 +2289,9 @@ fn placesWalked(comptime t: *const m.Tables, comptime tasks_go_on: bool) []const
             },
         }
     }
-    const done = out;
-    return &done;
+    const routed = out;
+    const reached = seen;
+    return .{ .reached = &reached, .routed = &routed };
 }
 
 /// Adds the place `kind`, or no window for null, to `p`: is it new there?

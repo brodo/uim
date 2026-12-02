@@ -76,6 +76,24 @@ test "everything can be reached from start or a task" {
     );
     machine.tasks = comptime &.{.{ .name = .Tick, .op = .@"Op.Bg", .when = .ok }};
     try expectFine(machine);
+    // A task's call follows no target: what only its operation leads to is reached by nothing,
+    // its `then` and its error routes alike, and so is a fallback only it would leave an error to.
+    comptime var task_then = machineOf(&.{
+        home(&.{}),
+        .{ .name = .Done, .kind = .dialog, .actions = &.{close} },
+    }, &.{.{ .name = .@"Op.Bg", .then = .to(.Done) }});
+    task_then.tasks = comptime &.{.{ .name = .Tick, .op = .@"Op.Bg" }};
+    try expectProblem(task_then, "views.Done: can't be reached from \"start\", an app action or a task");
+    comptime var task_error = machineOf(&.{
+        home(&.{}),
+        .{ .name = .Err, .kind = .dialog, .actions = &.{close} },
+    }, &.{.{ .name = .@"Op.Bg", .then = .stay, .errors = &.{.{ .name = .any, .do = .to(.Err) }} }});
+    task_error.tasks = comptime &.{.{ .name = .Tick, .op = .@"Op.Bg" }};
+    try expectProblem(task_error, "views.Err: can't be reached from \"start\", an app action or a task");
+    comptime var task_fallback = machineOf(&.{home(&.{})}, &.{.{ .name = .@"Op.Bg", .then = .stay }});
+    task_fallback.tasks = comptime &.{.{ .name = .Tick, .op = .@"Op.Bg" }};
+    task_fallback.errors = &.{.{ .name = .any, .do = .stay }};
+    try expectProblem(task_fallback, "errors.any: no operation leaves an error to it");
 }
 
 test "an action has one payload type in the whole machine" {
