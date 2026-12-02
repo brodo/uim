@@ -402,7 +402,26 @@ window (`Runtime(M).One`).
     use, followed through aliases, other files and the modules whose root file is listed; and
     what the public types of each layer hold, take and return, a type of `std` or of a module the
     project names known by its path. A file imported without a layer fails, and so does a file
-    of the source folder that has none
+    of the source folder that has none.
+    A constant is followed whether its value is a chain of names, an expression, where it names
+    every path the expression names (`if (c) std.Io else void`), or a constant of a nested
+    container, which other files reach by its path (`e.Outer.Io`). A `@field` whose name is
+    computed fails where its layer refuses a path under what it begins at (`@field(std, name)`
+    in a layer that does no IO). An import of a module fails in a layer that refuses anything
+    where the check isn't given the module's root file, as `File.ofModule` or the root of a
+    `readFolder`, since what the module re-exports can't be followed: a project lists each
+    module such a layer imports, a generated one by the file the build writes, and there is no
+    way to name one it doesn't want followed. A layer that refuses nothing, such as one that
+    may do any IO and read the process, may import any module it names. An instance of a
+    generic type of a module the check knows is known by the path of the function that makes
+    it (`uim.host.Host`); Zig doesn't say which function made an instance, so a type of another
+    module whose name gives the same chain is taken for it.
+    What the check doesn't see: what a function does behind a pointer to it or an
+    `*anyopaque`, which is how an executor is injected, until a file names the type it casts
+    back to; a value of a refused type that comes in through an `anytype` and is used without a
+    name, until a project checks the instance by type; and a private declaration whose type
+    no public declaration reaches and no name in the source gives, as Zig shows a namespace's
+    public declarations alone. `test/layers_planted_test.zig` plants each
   - Uses: `uim.layers.Layering(Layer)` on every file of the library or the project, with its
     source from `@embedFile`, or from `readFolder` for a folder whose files are all of one
     layer, read when the test runs; the build copies `src/` beside the test and gives it the
@@ -416,7 +435,7 @@ window (`Runtime(M).One`).
     stack of its own, so its work grows with the types and places it reaches, and a chain of
     types as long as a project makes is no deeper for the compiler; it raises the compiler's
     limit of branches by that work itself
-  - Zig: `src/layers.zig`, `test/layers_test.zig`
+  - Zig: `src/layers.zig`, `test/layers_test.zig`, `test/layers_planted_test.zig`
 - Machine
   - What: What a machine compiles into, and the mistakes that keep one from compiling
   - Uses: Small machines, each with one mistake

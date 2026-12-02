@@ -22,6 +22,14 @@
 //! whose root file is listed (`File.ofModule`), goes on through the constants
 //! of that file: `b.Dir` is `std.Io.Dir` when `b.zig` has
 //! `pub const Dir = std.Io.Dir;`. A rule names a path and everything under it.
+//! A constant whose value is an expression names every path in it, and one of a
+//! nested container is known by its path in the file too (`Outer.Io`). A
+//! `@field` whose name is computed breaks a rule that refuses a path under the
+//! one it begins at.
+//!
+//! A layer that refuses anything may import a module only where its root file
+//! is listed, so that what the module re-exports is followed: there is no way
+//! to name a module that isn't to be followed.
 //!
 //! `readFolder` lists every file of a folder under one layer, read when the
 //! test runs, so that a module of another package or a folder of a project's
@@ -161,6 +169,30 @@ pub fn Layering(comptime Layer: type) type {
                 }
                 return refusedBy(path, rule.refused, &.{});
             }
+
+            /// The rule that `path` or a path under it breaks, or null: what a name
+            /// computed under `path` may reach.
+            fn refusalUnder(rule: Rules, path: []const u8) ?[]const u8 {
+                if (rule.refusal(path)) |r| return r;
+                const lists = [_][]const []const u8{
+                    switch (rule.io) {
+                        .none => &pure_refused,
+                        .threads => &threads_refused,
+                        .any => &.{},
+                    },
+                    if (rule.reads_process) &.{} else &process_refused,
+                    rule.refused,
+                };
+                for (lists) |list| for (list) |r| {
+                    if (under(r, path) and rule.refusal(r) != null) return r;
+                };
+                return null;
+            }
+
+            /// Whether the rules refuse anything at all.
+            fn refusesAny(rule: Rules) bool {
+                return rule.io != .any or !rule.reads_process or rule.refused.len != 0;
+            }
         };
 
         pub const File = struct {
@@ -269,6 +301,18 @@ pub fn Layering(comptime Layer: type) type {
                         }),
                     });
                 }
+                for (uses.computed) |use| {
+                    const named = for (try follow(arena, files, scans, use.text)) |path| {
+                        if (rule.refusalUnder(path)) |r| break .{ path, r };
+                    } else continue;
+                    const what = "{s} uses a name of {s} that it computes, which may be {s}, " ++
+                        "which its layer {t} may not";
+                    try out.append(arena, .{
+                        .path = file.path,
+                        .line = use.line,
+                        .what = try std.fmt.allocPrint(arena, what, .{ file.path, named[0], named[1], file.layer }),
+                    });
+                }
                 if (rule.io == .none) for (uses.foreign) |line| {
                     try out.append(arena, .{
                         .path = file.path,
@@ -295,7 +339,8 @@ pub fn Layering(comptime Layer: type) type {
         /// of what `rule` refuses, by type: a field, a parameter, a return
         /// type, a constant, through pointers, optionals, arrays, error unions
         /// and the fields of other types. A type of `std` is known by the path
-        /// its name gives, and is not looked into; a type nested in a
+        /// its name gives, and is not looked into, but for an instance of a
+        /// generic type, known by the path of its function; a type nested in a
         /// namespace is checked as a namespace too. A generic function, a
         /// body and an `anytype` say nothing, and nor does the function a
         /// pointer points at. A private declaration says nothing either: Zig
@@ -310,8 +355,9 @@ pub fn Layering(comptime Layer: type) type {
 
         /// `typeViolations`, where a type of one of `modules` is known by its path too, as
         /// one of `std` is: a rule that refuses `lib.host` finds a type of `lib.host` by
-        /// type. Unlike one of `std`, a type of a module that the rule doesn't refuse is
-        /// looked into. Its work and its limit are those of `typeViolations`.
+        /// type, and an instance of `lib.host.Host` too. Unlike one of `std`, a type of a
+        /// module that the rule doesn't refuse is looked into. Its work and its limit are those
+        /// of `typeViolations`.
         pub fn typeViolationsKnowing(
             comptime rule: Rules,
             comptime modules: []const Module,
@@ -426,11 +472,15 @@ pub fn Layering(comptime Layer: type) type {
 
                 fn value(comptime w: *Walk, comptime T: type, comptime at: u32) void {
                     if (!w.seen.add(T)) return;
-                    if (pathIn(T, "std", std)) |path| {
-                        if (rule.refusal(path) != null) w.found = w.found ++ .{w.words(at) ++ " holds " ++ path};
-                        return;
-                    }
-                    for (modules) |m| if (pathIn(T, m.name, m.root)) |path| {
+                    if (pathIn(T, "std", std)) |known| {
+                        const path, const instance = known;
+                        if (rule.refusal(path) != null) {
+                            w.found = w.found ++ .{w.words(at) ++ " holds " ++ path};
+                            return;
+                        }
+                        if (!instance) return;
+                    } else for (modules) |m| if (pathIn(T, m.name, m.root)) |known| {
+                        const path, _ = known;
                         if (rule.refusal(path) != null) {
                             w.found = w.found ++ .{w.words(at) ++ " holds " ++ path};
                             return;
@@ -535,7 +585,17 @@ pub fn Layering(comptime Layer: type) type {
         ) Allocator.Error!void {
             if (!std.mem.endsWith(u8, use.text, ".zig")) {
                 if (std.mem.eql(u8, use.text, "std") or std.mem.eql(u8, use.text, "builtin")) return;
-                for (rule.modules) |module| if (std.mem.eql(u8, use.text, module)) return;
+                for (rule.modules) |module| if (std.mem.eql(u8, use.text, module)) {
+                    // What the module re-exports is followed only into its root file.
+                    if (!rule.refusesAny() or moduleRoot(files, module) != null) return;
+                    const what = "{s} imports the module {s}, whose root file the check isn't given, " ++
+                        "so what it re-exports isn't followed";
+                    return out.append(arena, .{
+                        .path = file.path,
+                        .line = use.line,
+                        .what = try std.fmt.allocPrint(arena, what, .{ file.path, use.text }),
+                    });
+                };
                 return out.append(arena, .{
                     .path = file.path,
                     .line = use.line,
@@ -565,8 +625,9 @@ pub fn Layering(comptime Layer: type) type {
 
         /// The paths from a module that `text` names, as the constants of the
         /// files it goes through are followed: each one it passes, and the one
-        /// it ends at. A path that ends at a declaration of a file names none
-        /// past the last module it passed.
+        /// it ends at, along each path a constant names where it names more than
+        /// one. A path that ends at a declaration of a file names none past the
+        /// last module it passed.
         fn follow(
             arena: Allocator,
             files: []const File,
@@ -574,29 +635,36 @@ pub fn Layering(comptime Layer: type) type {
             text: []const u8,
         ) Allocator.Error![]const []const u8 {
             var named: std.ArrayList([]const u8) = .empty;
-            var path = text;
-            // A chain of constants longer than this goes round in a cycle.
-            for (0..64) |_| {
+            var todo: std.ArrayList([]const u8) = .empty;
+            try todo.append(arena, text);
+            // Constants that name each other in a cycle go round until this many steps.
+            var steps: usize = 0;
+            while (todo.pop()) |path| : (steps += 1) {
+                if (steps == 256) break;
                 if (inFile(path)) |at| {
                     const index = for (files, 0..) |f, k| {
                         if (std.mem.eql(u8, f.path, at.file)) break k;
-                    } else break;
-                    if (at.rest.len == 0) break;
-                    const end = std.mem.indexOfScalar(u8, at.rest, '.') orelse at.rest.len;
-                    const target = for (scans[index].aliases) |a| {
-                        if (std.mem.eql(u8, a.name, at.rest[0..end])) break a.path;
-                    } else break;
-                    path = try std.mem.concat(arena, u8, &.{ target, at.rest[end..] });
+                    } else continue;
+                    if (at.rest.len == 0) continue;
+                    const hit = scans[index].aliases.at(at.rest) orelse continue;
+                    for (hit.paths) |target| {
+                        try todo.append(arena, try std.mem.concat(arena, u8, &.{ target, at.rest[hit.len..] }));
+                    }
                 } else {
                     try named.append(arena, path);
                     const end = std.mem.indexOfScalar(u8, path, '.') orelse path.len;
-                    const root = for (files) |f| {
-                        if (f.module) |m| if (std.mem.eql(u8, m, path[0..end])) break f;
-                    } else break;
-                    path = try std.mem.concat(arena, u8, &.{ try fileRoot(arena, root.path), path[end..] });
+                    const root = moduleRoot(files, path[0..end]) orelse continue;
+                    const into = try fileRoot(arena, root.path);
+                    try todo.append(arena, try std.mem.concat(arena, u8, &.{ into, path[end..] }));
                 }
             }
             return named.items;
+        }
+
+        /// The root file of `module` among `files`, or null.
+        fn moduleRoot(files: []const File, module: []const u8) ?File {
+            for (files) |f| if (f.module) |m| if (std.mem.eql(u8, m, module)) return f;
+            return null;
         }
     };
 }
@@ -671,16 +739,24 @@ fn Grown(comptime E: type) type {
 pub const Module = struct { name: []const u8, root: type };
 
 /// The path of `T` in the module `name`, whose root namespace is `Root`, if `T` is
-/// one of its types: the chain of names its type name gives, from `Root`, when that
-/// chain leads to `T`. A type name is relative to its module, and may begin with
-/// the name of the module's root. Null for an instance of a generic type, which is
-/// looked into instead.
-fn pathIn(comptime T: type, comptime name: []const u8, comptime Root: type) ?[]const u8 {
-    if (T == Root) return name;
+/// one of its types, and whether `T` is an instance of a generic type. A type is known
+/// by the chain of names its type name gives, from `Root`, when that chain leads to `T`.
+/// An instance, such as `host.Host(app.M)`, is known by the path of its function
+/// (`name.host.Host`) when the chain before its arguments leads to a function that
+/// returns a type: Zig doesn't say which function made an instance, so a type of
+/// another module whose name gives the same chain is taken for one of this module's.
+/// A type name is relative to the file of its declaration, and may begin with the
+/// name of the module's root.
+fn pathIn(comptime T: type, comptime name: []const u8, comptime Root: type) ?struct { []const u8, bool } {
+    if (T == Root) return .{ name, false };
     const full = @typeName(T);
-    if (std.mem.indexOfAny(u8, full, "()[]*?!") != null) return null;
+    const open = std.mem.indexOfScalar(u8, full, '(');
+    const head = if (open) |o| full[0..o] else full;
+    if (std.mem.indexOfAny(u8, head, "()[]*?!") != null) return null;
+    if (open != null and full[full.len - 1] != ')') return null;
+    if (open) |o| if (closing(full, o) != full.len - 1) return null;
     const root_name = @typeName(Root);
-    const rest = if (std.mem.startsWith(u8, full, root_name ++ ".")) full[root_name.len + 1 ..] else full;
+    const rest = if (std.mem.startsWith(u8, head, root_name ++ ".")) head[root_name.len + 1 ..] else head;
     var at: type = Root;
     var parts = std.mem.splitScalar(u8, rest, '.');
     while (parts.next()) |part| {
@@ -690,10 +766,30 @@ fn pathIn(comptime T: type, comptime name: []const u8, comptime Root: type) ?[]c
         }
         if (!@hasDecl(at, part)) return null;
         const decl = @field(at, part);
+        if (open != null and parts.peek() == null) {
+            return switch (@typeInfo(@TypeOf(decl))) {
+                .@"fn" => |f| if (f.return_type == type) .{ name ++ "." ++ rest, true } else null,
+                else => null,
+            };
+        }
         if (@TypeOf(decl) != type) return null;
         at = decl;
     }
-    return if (at == T) name ++ "." ++ rest else null;
+    return if (open == null and at == T) .{ name ++ "." ++ rest, false } else null;
+}
+
+/// The index of the `)` that closes the `(` at `open` in a type name.
+fn closing(full: []const u8, open: usize) usize {
+    var depth: usize = 0;
+    for (full[open..], open..) |c, k| switch (c) {
+        '(' => depth += 1,
+        ')' => {
+            depth -= 1;
+            if (depth == 0) return k;
+        },
+        else => {},
+    };
+    return full.len;
 }
 
 /// How a path names the file at `path`: as the import of it.
@@ -740,13 +836,50 @@ const Uses = struct {
     imports: []const Use,
     /// The paths that begin at a module or a file.
     paths: []const Use,
+    /// The paths that begin at a module or a file and that a `@field` names a member of by a
+    /// name it computes, not by a string.
+    computed: []const Use,
     /// The lines of each `@cImport`, `@extern`, `asm` and `extern` function or variable.
     foreign: []const usize,
     /// The constants that name a module, a file, or a path from one.
-    aliases: []const Alias,
+    aliases: Aliases,
 };
 
-const Alias = struct { name: []const u8, path: []const u8 };
+/// The constants of a file that name a module, a file, or a path from one, by their name: a
+/// constant of a nested container by its path in the file besides (`S.Io`), and a constant whose
+/// value is an expression, such as `if (c) std.Io else void`, by every path the expression names.
+const Aliases = struct {
+    by_name: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
+    /// The first name of each path of a nested container's constant, such as `S` of `S.Io`.
+    heads: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn add(a: *Aliases, arena: Allocator, name: []const u8, path: []const u8) Allocator.Error!void {
+        const entry = try a.by_name.getOrPut(arena, name);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        for (entry.value_ptr.items) |p| if (std.mem.eql(u8, p, path)) return;
+        try entry.value_ptr.append(arena, path);
+        if (std.mem.indexOfScalar(u8, name, '.')) |dot| try a.heads.put(arena, name[0..dot], {});
+    }
+
+    /// Whether a chain that begins at `name` may begin at a constant.
+    fn begins(a: *const Aliases, name: []const u8) bool {
+        return a.by_name.contains(name) or a.heads.contains(name);
+    }
+
+    /// The paths of the longest name that `chain` begins with and that is a constant, and the
+    /// length of that name; or null.
+    fn at(a: *const Aliases, chain: []const u8) ?struct { paths: []const []const u8, len: usize } {
+        var len = chain.len;
+        while (true) {
+            if (a.by_name.get(chain[0..len])) |paths| return .{ .paths = paths.items, .len = len };
+            len = std.mem.lastIndexOfScalar(u8, chain[0..len], '.') orelse return null;
+        }
+    }
+};
+
+/// The value of a constant the scan is in: the tokens from `start` to the `;` at `end`, and the
+/// names the constant is known by.
+const Value = struct { names: [2]?[]const u8, start: usize, end: usize };
 
 /// What the file at `from` uses of its source.
 fn scan(arena: Allocator, from: []const u8, source: [:0]const u8) Allocator.Error!Uses {
@@ -758,17 +891,9 @@ fn scan(arena: Allocator, from: []const u8, source: [:0]const u8) Allocator.Erro
         try tokens.append(arena, token);
     }
     const ts = tokens.items;
-    const text = struct {
-        fn of(src: [:0]const u8, t: Token) []const u8 {
-            return src[t.loc.start..t.loc.end];
-        }
-    }.of;
-
-    var line_of: LineOf = .{ .source = source };
+    var s: Scan = .{ .arena = arena, .source = source, .ts = ts, .line_of = .{ .source = source } };
     var imports: std.ArrayList(Use) = .empty;
     var foreign: std.ArrayList(usize) = .empty;
-    var aliases: std.ArrayList(Alias) = .empty;
-    var paths: std.ArrayList(Use) = .empty;
     // The index of the `}` that closes the body of the last `test` declaration the scan met: a
     // token after its keyword and before this one is inside a test.
     var test_end: usize = 0;
@@ -776,65 +901,53 @@ fn scan(arena: Allocator, from: []const u8, source: [:0]const u8) Allocator.Erro
     var i: usize = 0;
     while (i < ts.len) : (i += 1) {
         const t = ts[i];
+        s.leave(i);
         switch (t.tag) {
             .keyword_test => if (i >= test_end) {
                 test_end = testBodyEnd(ts, i) orelse test_end;
             },
+            .keyword_const => try s.constant(i),
+            .l_brace => try s.open(),
+            .r_brace => s.close(),
             .builtin => {
-                const name = text(source, t);
+                const name = s.text(t);
                 if (std.mem.eql(u8, name, "@cImport") or std.mem.eql(u8, name, "@extern")) {
-                    try foreign.append(arena, line_of.at(t.loc.start));
+                    try foreign.append(arena, s.line_of.at(t.loc.start));
                 } else if (std.mem.eql(u8, name, "@import") and i + 3 < ts.len and
                     ts[i + 1].tag == .l_paren and ts[i + 2].tag == .string_literal and ts[i + 3].tag == .r_paren)
                 {
-                    const literal = text(source, ts[i + 2]);
+                    const literal = s.text(ts[i + 2]);
                     const imported = literal[1 .. literal.len - 1];
-                    try imports.append(arena, .{
-                        .text = imported,
-                        .line = line_of.at(t.loc.start),
-                        .in_test = i < test_end,
-                    });
+                    const line = s.line_of.at(t.loc.start);
+                    try imports.append(arena, .{ .text = imported, .line = line, .in_test = i < test_end });
                     const base = if (std.mem.endsWith(u8, imported, ".zig"))
                         try fileRoot(arena, try resolve(arena, from, imported))
                     else
                         imported;
                     // `@import("std").Io.Dir`, and `const std = @import("std");`.
-                    const chain = try chainAt(arena, source, ts, i + 4, base);
-                    if (chain.end > i + 4) {
-                        try paths.append(arena, .{ .text = chain.path, .line = line_of.at(t.loc.start) });
-                    }
-                    if (aliasName(source, ts, i)) |alias| {
-                        try aliases.append(arena, .{ .name = alias, .path = chain.path });
-                    }
+                    const chain = try s.chainAt(i + 4, base);
+                    try s.found(chain.path, i, chain.end > i + 4, line);
                 } else if (std.mem.eql(u8, name, "@field")) {
-                    // `@field(std, "Io")` is `std.Io`.
-                    const field = try fieldAt(arena, source, ts, i, aliases.items) orelse continue;
-                    try paths.append(arena, .{ .text = field.path, .line = line_of.at(t.loc.start) });
-                    if (aliasName(source, ts, i)) |alias| {
-                        if (field.end < ts.len and ts[field.end].tag == .semicolon) {
-                            try aliases.append(arena, .{ .name = alias, .path = field.path });
-                        }
-                    }
-                    i = field.end - 1;
+                    i = try s.field(i) - 1;
                 }
             },
-            .keyword_asm => try foreign.append(arena, line_of.at(t.loc.start)),
+            .keyword_asm => try foreign.append(arena, s.line_of.at(t.loc.start)),
             .keyword_extern => {
                 const next = if (i + 1 < ts.len) ts[i + 1].tag else .eof;
                 switch (next) {
                     .keyword_struct, .keyword_union, .keyword_enum, .keyword_opaque => {},
-                    else => try foreign.append(arena, line_of.at(t.loc.start)),
+                    else => try foreign.append(arena, s.line_of.at(t.loc.start)),
                 }
             },
             .identifier => {
                 if (i > 0 and ts[i - 1].tag == .period) continue;
-                const base = aliasOf(aliases.items, text(source, t)) orelse continue;
-                const chain = try chainAt(arena, source, ts, i + 1, base);
-                try paths.append(arena, .{ .text = chain.path, .line = line_of.at(t.loc.start) });
-                if (aliasName(source, ts, i)) |alias| {
-                    if (chain.end < ts.len and ts[chain.end].tag == .semicolon) {
-                        try aliases.append(arena, .{ .name = alias, .path = chain.path });
-                    }
+                const name = s.text(t);
+                if (!s.aliases.begins(name)) continue;
+                const chain = try s.chainAt(i + 1, name);
+                const hit = s.aliases.at(chain.path) orelse continue;
+                const line = s.line_of.at(t.loc.start);
+                for (try arena.dupe([]const u8, hit.paths)) |target| {
+                    try s.found(try std.mem.concat(arena, u8, &.{ target, chain.path[hit.len..] }), i, true, line);
                 }
                 i = chain.end - 1;
             },
@@ -843,10 +956,150 @@ fn scan(arena: Allocator, from: []const u8, source: [:0]const u8) Allocator.Erro
     }
     return .{
         .imports = imports.items,
-        .paths = paths.items,
+        .paths = s.paths.items,
+        .computed = s.computed.items,
         .foreign = foreign.items,
-        .aliases = aliases.items,
+        .aliases = s.aliases,
     };
+}
+
+/// The state of a scan of one file's tokens.
+const Scan = struct {
+    arena: Allocator,
+    source: [:0]const u8,
+    ts: []const Token,
+    line_of: LineOf,
+    paths: std.ArrayList(Use) = .empty,
+    computed: std.ArrayList(Use) = .empty,
+    aliases: Aliases = .{},
+    /// The values of the constants the scan is in, the innermost last.
+    values: std.ArrayList(Value) = .empty,
+    /// The containers that constants name and whose bodies the scan is in, the innermost last,
+    /// each with the depth of braces of its body.
+    containers: std.ArrayList(struct { name: []const u8, depth: usize }) = .empty,
+    /// The name of the container whose body the next `{` opens.
+    opening: ?[]const u8 = null,
+    depth: usize = 0,
+
+    fn text(s: *const Scan, t: Token) []const u8 {
+        return s.source[t.loc.start..t.loc.end];
+    }
+
+    /// Leaves the values of constants that end before the token `i`.
+    fn leave(s: *Scan, i: usize) void {
+        while (s.values.getLastOrNull()) |v| {
+            if (v.end > i) break;
+            _ = s.values.pop();
+        }
+    }
+
+    fn open(s: *Scan) Allocator.Error!void {
+        s.depth += 1;
+        if (s.opening) |name| try s.containers.append(s.arena, .{ .name = name, .depth = s.depth });
+        s.opening = null;
+    }
+
+    fn close(s: *Scan) void {
+        if (s.containers.getLastOrNull()) |c| if (c.depth == s.depth) {
+            _ = s.containers.pop();
+        };
+        s.depth -|= 1;
+    }
+
+    /// At the `const` at `i`, of `const name =` or `const name: type =`: a container its value
+    /// opens, or where its value is and the names it is known by, its path in the file among them.
+    fn constant(s: *Scan, i: usize) Allocator.Error!void {
+        const ts = s.ts;
+        if (i + 2 >= ts.len or ts[i + 1].tag != .identifier) return;
+        const typed = i + 4 < ts.len and ts[i + 2].tag == .colon and ts[i + 3].tag == .identifier and
+            std.mem.eql(u8, s.text(ts[i + 3]), "type") and ts[i + 4].tag == .equal;
+        const start = if (ts[i + 2].tag == .equal) i + 3 else if (typed) i + 5 else return;
+        if (start >= ts.len) return;
+        const name = s.text(ts[i + 1]);
+        const kind = if (ts[start].tag == .keyword_extern or ts[start].tag == .keyword_packed) start + 1 else start;
+        if (kind < ts.len) switch (ts[kind].tag) {
+            .keyword_struct, .keyword_union, .keyword_enum, .keyword_opaque => {
+                s.opening = name;
+                return;
+            },
+            else => {},
+        };
+        const in_file: ?[]const u8 = if (s.containers.items.len == 0) null else in_file: {
+            var parts: std.ArrayList([]const u8) = .empty;
+            for (s.containers.items) |c| try parts.append(s.arena, c.name);
+            try parts.append(s.arena, name);
+            break :in_file try std.mem.join(s.arena, ".", parts.items);
+        };
+        try s.values.append(s.arena, .{ .names = .{ name, in_file }, .start = start, .end = valueEnd(ts, start) });
+    }
+
+    /// A path whose first token is at `start`: one the file uses, if `use`, and one that each
+    /// constant whose value holds it names.
+    fn found(s: *Scan, path: []const u8, start: usize, use: bool, line: usize) Allocator.Error!void {
+        if (use) try s.paths.append(s.arena, .{ .text = path, .line = line });
+        for (s.values.items) |v| if (v.start <= start and start < v.end) for (v.names) |n| if (n) |name| {
+            try s.aliases.add(s.arena, name, path);
+        };
+    }
+
+    /// At the `@field` at `i`: `@field(chain, "name")` and the names after it are a path when
+    /// the chain begins at a constant, and a chain whose member's name is computed, not a
+    /// string, is one of `computed`. The index of the first token after what it read.
+    fn field(s: *Scan, i: usize) Allocator.Error!usize {
+        const ts = s.ts;
+        if (i + 2 >= ts.len or ts[i + 1].tag != .l_paren or ts[i + 2].tag != .identifier) return i + 1;
+        const first = s.text(ts[i + 2]);
+        if (!s.aliases.begins(first)) return i + 1;
+        const base = try s.chainAt(i + 3, first);
+        const hit = s.aliases.at(base.path) orelse return i + 1;
+        const j = base.end;
+        if (j >= ts.len or ts[j].tag != .comma) return i + 1;
+        const line = s.line_of.at(ts[i].loc.start);
+        const named = j + 2 < ts.len and ts[j + 1].tag == .string_literal and ts[j + 2].tag == .r_paren;
+        var end = j + 1;
+        for (try s.arena.dupe([]const u8, hit.paths)) |target| {
+            const at = try std.mem.concat(s.arena, u8, &.{ target, base.path[hit.len..] });
+            if (!named) {
+                try s.computed.append(s.arena, .{ .text = at, .line = line });
+                continue;
+            }
+            const literal = s.text(ts[j + 1]);
+            const member = try std.mem.concat(s.arena, u8, &.{ at, ".", literal[1 .. literal.len - 1] });
+            const after = try s.chainAt(j + 3, member);
+            try s.found(after.path, i, true, line);
+            end = after.end;
+        }
+        return end;
+    }
+
+    /// `base` followed by the names of `.name` tokens from `start` on, and the
+    /// index of the first token after them.
+    fn chainAt(s: *const Scan, start: usize, base: []const u8) Allocator.Error!struct { path: []const u8, end: usize } {
+        const ts = s.ts;
+        var path = base;
+        var j = start;
+        while (j + 1 < ts.len and ts[j].tag == .period and ts[j + 1].tag == .identifier) : (j += 2) {
+            path = try std.mem.concat(s.arena, u8, &.{ path, ".", s.text(ts[j + 1]) });
+        }
+        return .{ .path = path, .end = j };
+    }
+};
+
+/// The index of the `;` that ends the value of a constant that begins at `start`: the first one
+/// outside the brackets the value opens.
+fn valueEnd(ts: []const Token, start: usize) usize {
+    var depth: usize = 0;
+    var j = start;
+    while (j < ts.len) : (j += 1) switch (ts[j].tag) {
+        .l_paren, .l_bracket, .l_brace => depth += 1,
+        .r_paren, .r_bracket, .r_brace => {
+            if (depth == 0) return j;
+            depth -= 1;
+        },
+        .semicolon => if (depth == 0) return j,
+        else => {},
+    };
+    return j;
 }
 
 /// The index of the `}` that closes the body of the `test` declaration whose keyword is at `i`,
@@ -866,66 +1119,6 @@ fn testBodyEnd(ts: []const Token, i: usize) ?usize {
         else => {},
     };
     return null;
-}
-
-/// The path of the constant `name`, or null.
-fn aliasOf(aliases: []const Alias, name: []const u8) ?[]const u8 {
-    for (aliases) |a| if (std.mem.eql(u8, a.name, name)) return a.path;
-    return null;
-}
-
-/// `@field(chain, "name")` and the names after it, at the builtin `i`, when
-/// the chain begins at a constant and the name is a string; or null.
-fn fieldAt(
-    arena: Allocator,
-    source: [:0]const u8,
-    ts: []const Token,
-    i: usize,
-    aliases: []const Alias,
-) Allocator.Error!?struct { path: []const u8, end: usize } {
-    if (i + 2 >= ts.len or ts[i + 1].tag != .l_paren or ts[i + 2].tag != .identifier) return null;
-    const base = aliasOf(aliases, source[ts[i + 2].loc.start..ts[i + 2].loc.end]) orelse return null;
-    const chain = try chainAt(arena, source, ts, i + 3, base);
-    const j = chain.end;
-    if (j + 2 >= ts.len or ts[j].tag != .comma or ts[j + 1].tag != .string_literal or ts[j + 2].tag != .r_paren) {
-        return null;
-    }
-    const literal = source[ts[j + 1].loc.start..ts[j + 1].loc.end];
-    const field = try std.mem.concat(arena, u8, &.{ chain.path, ".", literal[1 .. literal.len - 1] });
-    const after = try chainAt(arena, source, ts, j + 3, field);
-    return .{ .path = after.path, .end = after.end };
-}
-
-/// `base` followed by the names of `.name` tokens from `start` on, and the
-/// index of the first token after them.
-fn chainAt(
-    arena: Allocator,
-    source: [:0]const u8,
-    ts: []const Token,
-    start: usize,
-    base: []const u8,
-) Allocator.Error!struct { path: []const u8, end: usize } {
-    var path = base;
-    var j = start;
-    while (j + 1 < ts.len and ts[j].tag == .period and ts[j + 1].tag == .identifier) : (j += 2) {
-        path = try std.mem.concat(arena, u8, &.{ path, ".", source[ts[j + 1].loc.start..ts[j + 1].loc.end] });
-    }
-    return .{ .path = path, .end = j };
-}
-
-/// `name` if the tokens before `i` are `const name =` or `const name: type =`.
-fn aliasName(source: [:0]const u8, ts: []const Token, i: usize) ?[]const u8 {
-    if (i < 3 or ts[i - 1].tag != .equal) return null;
-    const typed = i >= 5 and ts[i - 2].tag == .identifier and
-        std.mem.eql(u8, source[ts[i - 2].loc.start..ts[i - 2].loc.end], "type") and
-        ts[i - 3].tag == .colon and ts[i - 4].tag == .identifier and ts[i - 5].tag == .keyword_const;
-    const name = if (ts[i - 2].tag == .identifier and ts[i - 3].tag == .keyword_const)
-        ts[i - 2]
-    else if (typed)
-        ts[i - 4]
-    else
-        return null;
-    return source[name.loc.start..name.loc.end];
 }
 
 /// Line numbers of offsets that only grow.
@@ -972,7 +1165,73 @@ test "a file that keeps to its layer breaks nothing" {
         ),
         .of("sub/b.zig", .pure, "const a = @import(\"../a.zig\");"),
         .of("c.zig", .threads, "const Io = @import(\"std\").Io; fn f(io: Io) void { _ = io; }"),
+        .ofModule("lib", "lib/root.zig", .io, "pub const Machine = struct {};"),
     }, &.{});
+}
+
+test "a pure layer's import of a module whose root file the check isn't given breaks its layer" {
+    try expectViolations(&.{
+        .of("p.zig", .pure, "const lib = @import(\"lib\");"),
+    }, &.{
+        "p.zig:1: p.zig imports the module lib, whose root file the check isn't given, so what it re-exports " ++
+            "isn't followed",
+    });
+}
+
+test "a constant whose value is an expression names each path the expression names" {
+    try expectViolations(&.{
+        .of("t.zig", .threads,
+            \\const e = @import("e.zig");
+            \\fn f() void { _ = e.Picked.Dir; _ = e.Made.File; }
+        ),
+        .of("e.zig", .io,
+            \\const std = @import("std");
+            \\const builtin = @import("builtin");
+            \\pub const Picked = if (builtin.is_test) std.Io else void;
+            \\pub const Made = blk: {
+            \\    const inner = std.Io;
+            \\    break :blk inner;
+            \\};
+        ),
+    }, &.{
+        "t.zig:2: t.zig uses std.Io.Dir, which its layer threads may not",
+        "t.zig:2: t.zig uses std.Io.File, which its layer threads may not",
+    });
+}
+
+test "a constant of a nested container is followed by its path in the file" {
+    try expectViolations(&.{
+        .of("t.zig", .threads,
+            \\const e = @import("e.zig");
+            \\const Local = struct {
+            \\    const Io = @import("std").Io;
+            \\};
+            \\fn f() void { _ = e.Outer.Inner.Io.Dir; _ = Local.Io.File; }
+        ),
+        .of("e.zig", .io,
+            \\pub const Outer = struct {
+            \\    pub const Inner = extern struct {
+            \\        pub const Io = @import("std").Io;
+            \\    };
+            \\};
+        ),
+    }, &.{
+        "t.zig:5: t.zig uses std.Io.Dir, which its layer threads may not",
+        "t.zig:5: t.zig uses std.Io.File, which its layer threads may not",
+    });
+}
+
+test "a @field of a module whose name is computed breaks a layer that refuses a path under it" {
+    try expectViolations(&.{
+        .of("p.zig", .pure,
+            \\const std = @import("std");
+            \\const name = "I" ++ "o";
+            \\fn f() void { _ = @field(std, name); _ = @field(std.Io.Writer, name); _ = @field(std.mem, name); }
+        ),
+        .of("i.zig", .io, "const std = @import(\"std\"); fn f() void { _ = @field(std, \"x\" ++ \"y\"); }"),
+    }, &.{
+        "p.zig:3: p.zig uses a name of std that it computes, which may be std.Io, which its layer pure may not",
+    });
 }
 
 test "a pure file that does IO, through a name or an alias, breaks its layer" {
@@ -1020,6 +1279,7 @@ test "a pure file that logs or writes to the standard error breaks its layer" {
     }, &.{
         "a.zig:2: a.zig uses std.log.scoped, which its layer pure may not",
         "a.zig:3: a.zig uses std.log.err, which its layer pure may not",
+        "a.zig:3: a.zig uses std.log.scoped.info, which its layer pure may not",
         "a.zig:4: a.zig uses std.debug.dumpCurrentStackTrace, which its layer pure may not",
         "a.zig:4: a.zig uses std.debug.lockStderr, which its layer pure may not",
         "a.zig:4: a.zig uses std.debug.print, which its layer pure may not",
@@ -1162,6 +1422,7 @@ test "threads do no file IO, only a layer that may reads the process, and a refu
         ),
         .of("i.zig", .io, "const std = @import(\"std\"); fn f() void { _ = std.process.Init; _ = std.Io.Dir; }"),
         .of("p.zig", .pure, "const lib = @import(\"lib\"); const H = lib.host.Host;"),
+        .ofModule("lib", "lib/root.zig", .io, "pub const host = struct { pub const Host = struct {}; };"),
     }, &.{
         "t.zig:2: t.zig uses std.Io.File, which its layer threads may not",
         "t.zig:2: t.zig uses std.process.Init, which its layer threads may not",

@@ -226,8 +226,10 @@ The API of each part is described at the top of its file and on its declarations
   write and read the lines of messages without the first line, as the simulator does
 - `src/layers.zig`: `layers.Layering(Layer)`, which checks that a project's files keep to their
   layers: from their source, their imports, their IO and what they read of the process, with
-  names followed across files; and from the types, what the public declarations of a layer
-  hold, take and return
+  names followed across files, through constants of expressions and of nested containers, and
+  into each module a layer that refuses anything imports, whose root file a project lists; and
+  from the types, what the public declarations of a layer hold, take and return, an instance
+  of a generic type of a module it knows by the path of its function
 - `src/must.zig`: `uim.must`, how the library and an app core's hooks allocate: a result, or
   the end of the process where memory ran out
 - `src/root.zig`: The package's root, which names each part and the declarations a project
