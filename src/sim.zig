@@ -1863,10 +1863,11 @@ pub fn Simulation(comptime M: type) type {
             /// - `post(arena, comptime source, request: M.SourceRequestOf(source), random)
             ///   !?Posted`: what a run of the source that is on posts now, a notification of a
             ///   kind its source names or one of its tasks, or null for nothing. `random` is the
-            ///   step's own. A source `uim.host.every` runs posts its one kind or task without
-            ///   asking, but for a kind that carries a time, a `uim.Instant`: the world says
-            ///   what that run posts, and so gives the time, which it keeps for its fakes to
-            ///   stamp with. Default: null.
+            ///   step's own. It may declare `run: u64` before `random`, the id of the run it posts
+            ///   for, which a world that keeps what reached the core goes by. A source
+            ///   `uim.host.every` runs posts its one kind or task without asking, but for a kind
+            ///   that carries a time, a `uim.Instant`: the world says what that run posts, and so
+            ///   gives the time, which it keeps for its fakes to stamp with. Default: null.
             /// - `left(arena, comptime effect, job: *Job, failure: OpError, random) !void`: what
             ///   the effect `job.request.effect` holds left of its work, where the simulator fails
             ///   it with `failure` or its call is cancelled, called before the call is handed the
@@ -1987,7 +1988,10 @@ pub fn Simulation(comptime M: type) type {
                     fn post(a: Allocator, p: *anyopaque, run: Rt.Run, random: std.Random) anyerror!?Posted {
                         if (comptime !has_sources or !@hasDecl(T, "post")) return null;
                         switch (run.request) {
-                            inline else => |request, source| return self(p).post(a, source, request, random),
+                            inline else => |request, source| return if (comptime postTakesRun(T))
+                                self(p).post(a, source, request, run.id, random)
+                            else
+                                self(p).post(a, source, request, random),
                         }
                     }
                     fn left(
@@ -2047,6 +2051,19 @@ pub fn Simulation(comptime M: type) type {
                     .ends_with_data = @hasDecl(T, "ended"),
                     .aims = if (@hasDecl(T, "Aim")) &AimsOf(T).table else &no_aims,
                     .changes = if (@hasDecl(T, "Change")) comptime changesOf(T.Change) else 0,
+                };
+            }
+
+            /// Does the `post` of `T` take the id of the run it posts for, before `random`? It takes
+            /// the world, the arena, the source, the request and `random`, and the id where it
+            /// declares one more.
+            fn postTakesRun(comptime T: type) bool {
+                const params = @typeInfo(@TypeOf(T.post)).@"fn".param_types.len;
+                return switch (params) {
+                    5 => false,
+                    6 => true,
+                    else => @compileError(@typeName(T) ++ ".post takes (arena, comptime source, request, " ++
+                        "random) or (arena, comptime source, request, run: u64, random)"),
                 };
             }
 

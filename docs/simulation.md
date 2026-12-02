@@ -185,7 +185,9 @@ The hooks a world may declare, each typed per effect, error or source as an app 
   does, and says what the core is told: `.unchanged`, `.changed` for a change it is told nothing
   of, or `.notified` with a notification of a kind no source posts.
 - **`post(arena, comptime source, request, random) !?S.Posted`**: what a run of a source that is on
-  posts now, a notification of a kind it names or one of its tasks, or null. An interval
+  posts now, a notification of a kind it names or one of its tasks, or null. Declared as
+  `post(arena, comptime source, request, run: u64, random)`, it is told the id of the run it
+  posts for too, whatever number of runs of the source are on. An interval
   (`uim.Every`) posts its kind or starts its task by itself; for a kind that carries a time, the
   world says what it posts, so the time is the world's.
 - **`left(arena, comptime effect, job, failure, random) !void`**: what an effect the simulator fails,

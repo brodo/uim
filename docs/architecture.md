@@ -777,6 +777,9 @@ notebook, or a menu-bar action used while a context menu is open.
   default nothing), `ended`, `left` (**What a failure left**), `begin` (**A world that behaves at
   random**), `candidates` (**Payloads**, default a value made from the type), `calls` and
   `check`, the project's invariants, handed the last event with every window.
+  `post(arena, source, request, random)` hands back what a run that is on posts, or nothing; a
+  `post` that declares `run: u64` before `random` is handed the id of the run it posts for too,
+  as a world that holds what reached the core needs where several runs of a source are on.
   `ended(arena, source, request, err)` hands back the data of an error that carries data, of
   those an executor fails with, that a runner of the run would end it with, or null where it
   couldn't now (the run is then not ended); it reads the world and changes nothing. A world

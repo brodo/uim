@@ -280,15 +280,20 @@ fn Core(comptime M: type) type {
             return .{ .notified = .{ .watcher = .{} } };
         }
 
-        /// A run of a line sees its line.
+        /// A run of a line sees its line. It is told the run it posts for, which is on, with the
+        /// request it is handed, whichever of the lines' runs are on.
         pub fn post(
-            _: *Self,
+            c: *Self,
             _: Allocator,
             comptime source: M.Source,
             request: M.SourceRequestOf(source),
+            run: u64,
             _: std.Random,
         ) !?S.Posted {
+            const on = c.runtime.runOf(run) orelse return error.PostedForARunThatIsOff;
+            if (on.source != source) return error.PostedForARunOfAnotherSource;
             if (comptime M.SourceRequestOf(source) != machines.At) return null;
+            if (@field(on.request, @tagName(source)).line != request.line) return error.PostedForAnotherLine;
             return .{ .notification = @unionInit(M.Notification, "seen", request) };
         }
 
