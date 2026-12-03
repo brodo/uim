@@ -46,7 +46,11 @@ makes a fresh core and world, starts a `Host` on them, and plays the person and 
   hook changes its model as the runtime refuses a message is named at that message.
 - **How it ends.** At the `finished` that follows a quit, its own once its budget of messages is
   sent, where the world's `check` runs once more, on the last shown event, and what the last
-  message ended is held: no call ended in `Internal`, and no request changed. A session that kept
+  message ended is held: no call ended in `Internal`, and no request changed. Once its budget is
+  sent it finishes within `Options.ending` messages more, 10 000 by default, or ends as the
+  violation "the session did not finish within N messages after its budget", which names each call
+  the runtime holds, its operation, its step and what it waits for: a call that asks for one effect
+  after another without end is found so, where the session would never end. A session that kept
   every invariant is replayed through its message log on a fresh core,
   and a message whose check differs is a violation too: an app core that decides by more than a
   log keeps of a value is found so.

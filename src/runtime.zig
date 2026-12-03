@@ -2609,6 +2609,13 @@ pub fn Runtime(comptime M: type) type {
             return rt.heldBox(request_id) != null;
         }
 
+        /// The view the call asks the person with, while it asks; null for
+        /// one that asks nothing, and one the runtime no longer holds.
+        pub fn askingWith(rt: *const Self, request_id: u64) ?M.View {
+            const box = rt.heldBox(request_id) orelse return null;
+            return box.asking;
+        }
+
         /// Where the call is in the turn of its subject, while the runtime
         /// holds it.
         pub fn turnOf(rt: *const Self, request_id: u64) ?Turn {

@@ -1048,8 +1048,17 @@ seed gives (**On a scheduler**, below):
 - **The end.** The session ends at the `finished` that follows a quit, of its choosing or its own
   once `budget` messages are chosen, which it sends again where it was not taken, as one sent on
   a view another event changed is not; the quit waits for the calls that run, so the session
-  needs no clock. A call that never ends hangs the test on real threads; on a
-  scheduler it ends the session as the violation "every task waits". With nothing to
+  needs no clock. A call that waits for what never comes ends a session on a scheduler as the
+  violation "every task waits". One that asks for one effect after another without end keeps
+  the session answering: once its budget is sent, a session finishes within `Options.ending`
+  messages more that the runtime receives, 10 000 by default, or ends as the violation "the
+  session did not finish within N messages after its budget: it holds …", with each call the
+  runtime holds, its operation, its step and what it waits for, an effect, the turn of one, a
+  call of its subject or the person. The bound is of messages and not of time, which fails on a
+  machine under load; it changes only a session that would not have ended, and draws nothing.
+  The longest end of the library's and GitDesk's sessions is about 400 messages, mostly the
+  effects a session held in flight, answered once its budget is sent.
+  `test/ending_test.zig` holds a call that never ends. With nothing to
   send and no call held, it quits; a machine where no action quits ends there, once the runtime
   holds no call. The quit of its own is the action that quits (`M.quit_action`), the app's or a
   global one: a machine whose only quit is an action of a view's own, or a route to `.quit`,

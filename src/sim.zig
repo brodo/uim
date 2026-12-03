@@ -212,6 +212,13 @@ pub const Options = struct {
     /// names the message and holds its line. So an app core that decides by more of a value
     /// than its `logged` keeps, as by a secret's letters, is found.
     replay_log: bool = true,
+    /// How many messages more the runtime may receive once a session sent its budget, until it
+    /// finishes: past them, the session ends as a violation that names each call the runtime
+    /// holds, its operation, its step and what it waits for, as a call that asks for one effect
+    /// after another without end never lets the quit finish. It changes only a session that would
+    /// not have ended. The longest end of the library's sessions and GitDesk's is about 400
+    /// messages, mostly effects held in flight that are answered once the budget is sent.
+    ending: usize = 10_000,
 };
 
 /// A number a world reads of its app after each check, such as the bytes its app core holds or
@@ -7331,6 +7338,9 @@ pub fn Simulation(comptime M: type) type {
             seen: u64 = 0,
             /// How many messages it chose.
             sent: usize = 0,
+            /// How many messages the runtime received once the session chose its budget
+            /// (`Options.ending`).
+            after_budget: usize = 0,
             /// A quit of its own is on its way: sent, and not handled yet.
             quit_sent: bool = false,
             /// The failures it decided for effects no executor ran yet.
@@ -7712,7 +7722,46 @@ pub fn Simulation(comptime M: type) type {
                 // that ended in `Internal` or whose request changed, and the world's check.
                 try s.checkNow(calls);
                 if (event == .finished) return s.finish();
+                try s.endsInTime(calls);
                 try s.chooseMessages(calls);
+            }
+
+            /// A session that sent its budget finishes within `Options.ending` messages more: past
+            /// them, it ends as a violation that names each call of `calls`, those the runtime
+            /// holds, its operation, its step and what it waits for.
+            fn endsInTime(s: *Session, calls: []const Rt.InTurn) Err!void {
+                const sim = s.sim;
+                if (s.sent < s.budget or s.after_budget <= sim.options.ending) return;
+                var held: std.Io.Writer.Allocating = .init(sim.scratch.allocator());
+                const w = &held.writer;
+                if (calls.len == 0) w.writeAll("no call") catch return error.OutOfMemory;
+                for (calls, 0..) |c, i| {
+                    const r = c.request;
+                    const id = r.call.id;
+                    if (i != 0) w.writeAll("; ") catch return error.OutOfMemory;
+                    w.print("{t} #{d} at step {d}, waiting for ", .{ r.call.op, id, r.step }) catch
+                        return error.OutOfMemory;
+                    writeWaits(w, sim.rt, c) catch return error.OutOfMemory;
+                }
+                return sim.violate("the session did not finish within {d} messages after its budget: it holds {s}", .{
+                    sim.options.ending,
+                    held.written(),
+                });
+            }
+
+            /// What the call `c` of `rt` waits for, in words: the person, a call of its subject, the
+            /// turn of its effect or the effect.
+            fn writeWaits(w: *std.Io.Writer, rt: *const Rt, c: Rt.InTurn) std.Io.Writer.Error!void {
+                const r = c.request;
+                if (rt.askingWith(r.call.id)) |view| return w.print("the person, in {t}", .{view});
+                switch (c.turn) {
+                    .waiting => return w.writeAll("a call of its subject"),
+                    .draining => return w.print("{?t}, replaced by a newer call", .{r.waitsFor()}),
+                    .begun => {},
+                }
+                if (c.effect_turn) |turn| if (!turn.holds)
+                    return w.print("the turn {t} of {?t}", .{ turn.turn, r.waitsFor() });
+                return w.print("{?t}", .{r.waitsFor()});
             }
 
             /// Holds the answer to the session's own message `number`: those before it were
@@ -8307,6 +8356,7 @@ pub fn Simulation(comptime M: type) type {
                 if (!holding) s.lock();
                 defer if (!holding) s.unlock();
                 if (s.over) return;
+                if (s.sent >= s.budget) s.after_budget += 1;
                 s.sim.hear(input, s.last);
                 s.record(.{ .message = .{ .input = input } }) catch s.stop("the simulator ran out of memory");
                 s.heard_at = s.history.items.len - 1;
@@ -8453,8 +8503,9 @@ pub fn Simulation(comptime M: type) type {
         /// event callback, where it reads the runtime and the app core, and queues each with the
         /// host. Now and then it fails an effect no executor ran yet in place of running it, and
         /// the executor of a call it cancels gives up. It ends at the
-        /// `finished` that follows a quit, its own once the budget is sent, and needs no clock: a
-        /// call that never ends hangs it. After each event it checks the generic invariants
+        /// `finished` that follows a quit, its own once the budget is sent, and needs no clock: one
+        /// that does not finish within `Options.ending` messages after its budget ends as a
+        /// violation that names the calls it holds. After each event it checks the generic invariants
         /// that hold in any order, those of a task that runs once more, which it reads from what
         /// the runtime tells its recorder and its probe, and the world's `check`, and the answer
         /// to a message of its own where no other event came between. Each hook of the world runs
