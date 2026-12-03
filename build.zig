@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
         "test/payload_names_test.zig",         "test/invariant_faults_test.zig",   "test/offers_test.zig",
         "test/stopped_internal_test.zig",      "test/unrouted_internal_test.zig",  "test/history_test.zig",
         "test/layers_planted_test.zig",        "test/growth_test.zig",             "test/work_test.zig",
-        "test/sometimes_test.zig",             "test/directed_test.zig",
+        "test/sometimes_test.zig",             "test/directed_test.zig",           "test/relations_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -484,6 +484,12 @@ pub fn build(b: *std.Build) void {
             .name = "never_not_a_point",
             .@"error" = "error: never_not_a_point.Make.never: .{ .case = .{ .route = .Go, .case = 0 } } " ++
                 "is not a point of the machine",
+        },
+        .{
+            .name = "never_ruled_out",
+            .@"error" = "error: never_ruled_out.Make.never: .{ .reason = .{ .view = .On, .reason = .{ .canGo = " ++
+                ".locked } } } is not a point of the machine: the relation onUnlocked, with the requires of On " ++
+                "rules it out",
         },
         .{
             .name = "never_named_twice",

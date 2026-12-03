@@ -10,6 +10,9 @@
 //!    `def.Holds(why)` for one that names its reasons in an exhaustive enum
 //!    with a value, and takes a parameter per variable it reads, of the
 //!    variable's type or `?` of it, and each variable is one the machine has.
+//!    A relation is named once, a condition the machine declares without
+//!    reasons, that reads no context, payload, error or params, and stands in
+//!    some view (`relations`, `standsIn`).
 //! 1. The parts fit: names are defined once, an action has one payload type,
 //!    what an action is given is a struct of params beside its payload and constants,
 //!    the conditions the machine names exist and read only what their place
@@ -53,7 +56,8 @@
 //!    one kind per operation, an
 //!    `.openAt` opens a kind whose `start` takes no slot before a view, one
 //!    global action closes a window at most, and a condition reads of a
-//!    window what its place has (`places`, `windowReadsOf`).
+//!    window what its place has, a relation what each kind of each view it
+//!    stands in has (`places`, `windowReadsOf`).
 //! 3. A detached operation doesn't continue with a blocking or detached one,
 //!    and its error routes, and the fallbacks it takes where its call follows
 //!    its routes, don't close a view.
@@ -345,6 +349,42 @@ fn Checker(comptime compiled: Types) type {
                 for (cond.reads, info.param_types) |r, P| {
                     if (c.variable(at, r, P)) |p| return p;
                 }
+            }
+            return c.relations();
+        }
+
+        /// Each relation is named once, and is a condition the machine declares, without
+        /// reasons, that reads what holds of every open view: no context, payload, error or
+        /// params; and it stands in some view (`standsIn`). Where it reads a window's state,
+        /// the kinds it stands in have it (`windowReads`).
+        fn relations(comptime c: Self) ?[]const u8 {
+            var names: []const []const u8 = &.{};
+            for (c.d.relations) |rel| {
+                const name = @tagName(rel.always);
+                const at = "relations." ++ name;
+                if (contains(names, name)) return say(at, "the relation is already named", .{});
+                names = names ++ .{name};
+                const cond = for (c.d.conditions) |cond| {
+                    if (std.mem.eql(u8, @tagName(cond.name), name)) break cond;
+                } else return say(at, "the conditions have no \"{s}\"", .{name});
+                if (cond.why) |Why| return say(
+                    at,
+                    "the condition names its reasons, {s}; a relation is a condition without reasons, " ++
+                        "which always holds",
+                    .{@typeName(Why)},
+                );
+                for (cond.reads) |r| switch (r.of) {
+                    .context, .payload, .@"error", .params => return say(
+                        at,
+                        "the condition \"{s}\" reads {s}, which a relation doesn't have; it reads what holds " ++
+                            "in every open view: the state, a window's, the view, a param and a projection",
+                        .{ name, describe(r) },
+                    ),
+                    else => {},
+                };
+                for (c.d.views) |v| {
+                    if (standsIn(c.d, cond, v)) break;
+                } else return say(at, "it stands in no view: none holds each param it reads", .{});
             }
             return null;
         }
@@ -2335,8 +2375,8 @@ pub const WindowRead = struct {
 };
 
 /// What the conditions of `d` read of a window, where each stands: in the
-/// `when` of an action of a view and its `requires`, in the kinds the view is
-/// shown in; in a case of a route, in the kinds it is reached in, and in no
+/// `when` of an action of a view, its `requires` and a relation that stands in
+/// it (`standsIn`), in the kinds the view is shown in; in a case of a route, in the kinds it is reached in, and in no
 /// window; in a task or a source of a kind, in that kind. What stands in no
 /// window reads no `.window`, and what is the app's, an app action, task or
 /// source, no `.view`, param or params either, but for a param an app action
@@ -2360,6 +2400,14 @@ pub fn windowReadsOf(
         };
         if (v.requires) |r| stands = stands ++ .{Stand{ .at = at ++ ".requires", .name = r.holds, .kinds = kinds }};
         if (v.opens) |o| stands = stands ++ .{Stand{ .at = at ++ ".opens", .name = o.when, .kinds = kinds }};
+        for (d.relations) |rel| {
+            const cond = for (d.conditions) |cond| {
+                if (std.mem.eql(u8, @tagName(cond.name), @tagName(rel.always))) break cond;
+            } else continue; // `relations` refuses one the machine doesn't declare
+            if (!standsIn(d, cond, v)) continue;
+            const here = "relations." ++ @tagName(rel.always) ++ " in " ++ at;
+            stands = stands ++ .{Stand{ .at = here, .name = rel.always, .kinds = kinds }};
+        }
     }
     for (d.app) |a| if (a.when) |w| {
         const at = "app.actions." ++ @tagName(a.name);
@@ -2406,6 +2454,24 @@ pub fn windowReadsOf(
         }
     }
     return out;
+}
+
+/// Does the condition `cond` stand in the view `v` as a relation stands, and as a `requires` is
+/// a fact of the trial in it: does the view hold each param it reads, by itself or by a
+/// projection?
+pub fn standsIn(comptime d: def.Machine, comptime cond: def.Condition, comptime v: def.View) bool {
+    const P = v.params orelse void;
+    for (cond.reads) |r| {
+        const param = switch (r.of) {
+            .param => @tagName(r.name.?),
+            .projection => for (d.projections) |p| {
+                if (std.mem.eql(u8, @tagName(p.name), @tagName(r.name.?))) break @tagName(p.of.name.?);
+            } else return false,
+            else => continue,
+        };
+        if (P == void or !@hasField(P, param)) return false;
+    }
+    return true;
 }
 
 /// Where a condition stands: the kinds of windows, no window, whether it is

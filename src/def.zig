@@ -147,6 +147,18 @@ pub const Machine = struct {
     /// line states is one no session reaches. Nothing else reads them: no table,
     /// no header and no log holds one.
     sometimes: []const Name = &.{},
+    /// How values of the state go together: each a condition that holds of
+    /// every state the runtime shows, in every open view that holds each param
+    /// it reads. The trial of an action's condition in a view tries only the
+    /// values the view's `requires` and these leave, so a reason they rule out
+    /// there is no point; the simulator holds each of every view it shows.
+    relations: []const Relation = &.{},
+};
+
+/// How values of the state go together (`Machine.relations`): `.{ .always = .name }`.
+pub const Relation = struct {
+    /// A condition the machine declares, without reasons, that always holds.
+    always: Name,
 };
 
 /// A name the machine chooses, with the type of its values.

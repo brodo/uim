@@ -890,6 +890,70 @@ test "what the app core states is sometimes so is named once" {
     try std.testing.expectEqual(2, @typeInfo(uim.Compiled(machine).Sometimes).@"enum".field_names.len);
 }
 
+const Off = enum { off };
+
+const relating_conditions = struct {
+    pub fn shown(view: anytype) bool {
+        _ = view;
+        return true;
+    }
+    pub fn withheld(value: bool) uim.Holds(Off) {
+        return if (value) .yes else .{ .no = .off };
+    }
+    pub fn ofPayload(payload: anytype) bool {
+        _ = payload;
+        return true;
+    }
+    pub fn named(name: anytype) bool {
+        _ = name;
+        return true;
+    }
+};
+
+/// A machine whose relations are `relations`, beside conditions a relation can't be: one with
+/// reasons, one that reads the payload and one that reads a param no view holds.
+fn relating(comptime relations: []const uim.def.Relation) Machine {
+    return .{
+        .start = .to(.Home),
+        .state = State,
+        .conditions = &.{
+            .{ .name = .shown, .reads = &.{.view} },
+            .{ .name = .withheld, .reads = &.{.state(.ok)}, .why = Off },
+            .{ .name = .ofPayload, .reads = &.{.payload} },
+            .{ .name = .named, .reads = &.{.param(.name)} },
+        },
+        .holds = relating_conditions,
+        .views = &.{home(&.{
+            .{ .name = .run, .do = .stay, .when = .withheld },
+            .{ .name = .rename, .do = .stay, .payload = Name },
+        })},
+        .relations = relations,
+    };
+}
+
+test "a relation is named once, a condition without reasons that reads what every open view has" {
+    try expectFine(relating(&.{.{ .always = .shown }}));
+    try expectProblem(
+        relating(&.{ .{ .always = .shown }, .{ .always = .shown } }),
+        "relations.shown: the relation is already named",
+    );
+    try expectProblem(relating(&.{.{ .always = .missing }}), "relations.missing: the conditions have no \"missing\"");
+    try expectProblem(
+        relating(&.{.{ .always = .withheld }}),
+        "relations.withheld: the condition names its reasons, check_test.Off; " ++
+            "a relation is a condition without reasons, which always holds",
+    );
+    try expectProblem(
+        relating(&.{.{ .always = .ofPayload }}),
+        "relations.ofPayload: the condition \"ofPayload\" reads the payload, which a relation doesn't have; " ++
+            "it reads what holds in every open view: the state, a window's, the view, a param and a projection",
+    );
+    try expectProblem(
+        relating(&.{.{ .always = .named }}),
+        "relations.named: it stands in no view: none holds each param it reads",
+    );
+}
+
 test "what a call keeps is a struct whose every field has a default" {
     const run = comptime home(&.{.{ .name = .run, .do = .to(.@"Op.Run") }});
     const Counted = struct { steps: u32 = 0, found: ?[]const u8 = null };
@@ -1489,6 +1553,17 @@ test "with windows: an app action reads nothing of a window, and .window has one
             "a value of a window's state has one type in every kind it is read in",
     );
     try std.testing.expectEqual(bool, uim.Compiled(windowed(&.{}, &.{})).WindowValue("dirty"));
+}
+
+test "with windows: a relation reads of a window what each kind of each view it stands in has" {
+    // A relation stands in every view, so it reads `dirty` in `Lib` too, where it is a u8.
+    comptime var machine = windowed(&.{}, &.{});
+    machine.relations = &.{.{ .always = .clean }};
+    try expectProblem(
+        machine,
+        "relations.clean in views.Shelf: it reads the window's dirty, a u8 in Lib but a bool elsewhere; " ++
+            "a value of a window's state has one type in every kind it is read in",
+    );
 }
 
 test "a machine that names no windows closes none, and an openAt opens a kind whose start takes no slot" {

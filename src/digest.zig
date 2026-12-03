@@ -13,7 +13,9 @@
 //! type of its values, the arguments and the answers of the projections
 //! among them, and the app's error, with the operations whose error can stay the app's, and its
 //! model, and the depth of a window's stack where the machine names one other than the
-//! default, so that a log of a machine with a deeper stack is refused at its start; the types
+//! default, so that a log of a machine with a deeper stack is refused at its start, and the
+//! conditions the machine names as relations where it names any, which change which actions
+//! can be available; the types
 //! all the way down: the kind of each type, the names of its
 //! fields and cases in their order and the type of each, the width of a
 //! number and the length of an array. A type that holds itself is hashed
@@ -51,6 +53,9 @@ pub fn of(comptime M: type) u64 {
         // The depth of a window's stack, where the machine names one of its own: one that
         // leaves the default has the digest without it.
         if (M.max_depth != def.default_max_depth) d.int(M.max_depth);
+        // The relations, which change which actions can be available, where the machine names
+        // any: one that names none has the digest without them.
+        if (M.conditions.relations.len != 0) d.value(@as([]const M.Condition, &M.conditions.relations));
         return d.h;
     }
 }

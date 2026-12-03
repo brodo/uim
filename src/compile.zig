@@ -58,7 +58,9 @@
 //!   variables it reads, says which condition stands where, what it reads
 //!   and what kind each variable is, whether an action's can hold in a
 //!   view and which reasons it can give there, tried at compile time with
-//!   the values of what it reads, and which ways of a route each place it is
+//!   the values of what it reads that the facts of the view leave, its
+//!   `requires` and the machine's `relations` (`ruledOut` names them), which
+//!   relation doesn't hold in an open view, and which ways of a route each place it is
 //!   reached from takes; `actionConstants`, the constant params of an action as a
 //!   `Context`; and `routeConstants`, those of a case or the `otherwise` of a
 //!   route
@@ -1496,6 +1498,78 @@ pub fn Compiled(comptime d: def.Machine) type {
                 }
             }
 
+            /// The relations of the machine, the conditions it names as always holding, in their
+            /// order (`def.Machine.relations`).
+            pub const relations: [d.relations.len]Condition = blk: {
+                var out: [d.relations.len]Condition = undefined;
+                for (&out, d.relations) |*c, rel| c.* = conditionOf(rel.always);
+                break :blk out;
+            };
+
+            /// The first relation that doesn't hold in the open view `view`, of those that stand
+            /// in it (`standsIn`), or null: each read from `cx` as the view's `requires` is,
+            /// with the view's params, its error and its window.
+            pub fn brokenRelation(view: View, cx: anytype) ?Condition {
+                @setEvalBranchQuota(quota);
+                if (d.relations.len == 0) return null;
+                switch (view) {
+                    inline else => |at| {
+                        const vcx = .{
+                            .state = cx.state,
+                            .params = paramsOf(@tagName(at), cx.params),
+                            .@"error" = cx.@"error",
+                            .answers = cx.answers,
+                            .window = cx.window,
+                        };
+                        inline for (d.relations, 0..) |rel, i| {
+                            if (comptime !standsIn(i, at)) continue;
+                            if (holds(rel.always, .requires, at, null, vcx) != .yes) return relations[i];
+                        }
+                    },
+                }
+                return null;
+            }
+
+            /// Why the `when` of the action at `place` among the actions of `owner` can't give
+            /// `reason` where `view` accepts the action, though it could by what it reads alone:
+            /// the facts of the view that rule it out, in words, such as `the relation
+            /// stashOnBranch, with the requires of StashView`. Null where they don't, as where
+            /// it gives the reason there, or can't by what it reads; and in a machine without
+            /// relations, whose trial reads no fact.
+            pub fn ruledOut(
+                comptime view: View,
+                comptime owner: Owner,
+                comptime place: usize,
+                comptime reason: Reason,
+            ) ?[]const u8 {
+                comptime {
+                    if (owner == .app or d.relations.len == 0) return null;
+                    const a = actionDef(owner, place);
+                    const name = a.when orelse return null;
+                    if (!std.mem.eql(u8, @tagName(reason), @tagName(name))) return null;
+                    const W = declOf(name).why.?;
+                    const k = valueIndex(W, @field(reason, @tagName(name)));
+                    const G = a.given orelse void;
+                    const p = placeOf(owner);
+                    if (!trialUnder(name, p, view, G, null).given[k]) return null;
+                    const all: [d.relations.len]bool = @splat(true);
+                    if (trialUnder(name, p, view, G, &all).given[k]) return null;
+                    const none: [d.relations.len]bool = @splat(false);
+                    const has_requires = d.views[@backingInt(view)].requires != null;
+                    const ground = "the requires of " ++ @tagName(view);
+                    if (has_requires and !trialUnder(name, p, view, G, &none).given[k]) return ground;
+                    var out: []const u8 = "";
+                    for (d.relations, 0..) |rel, i| {
+                        var one = none;
+                        one[i] = true;
+                        if (trialUnder(name, p, view, G, &one).given[k]) continue;
+                        out = out ++ (if (out.len == 0) "" else ", or ") ++ "the relation " ++ @tagName(rel.always);
+                    }
+                    const by = if (out.len == 0) "the relations together" else out;
+                    return if (has_requires) by ++ ", with " ++ ground else by;
+                }
+            }
+
             /// The variables the condition `c` reads, in the order its function takes them.
             pub fn reads(comptime c: Condition) []const Variable {
                 const list = d.conditions[@backingInt(c)].reads;
@@ -1711,8 +1785,24 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// a flag for each value of the enum of a condition that names its reasons, in its
             /// order. Where it can't hold it gives none, and where it is not tried, every one.
             /// A condition without reasons is tried until a value holds; one with reasons with
-            /// every value, to gather its reasons.
+            /// every value, to gather its reasons. In a machine with relations, the `when` of an
+            /// action in a view is tried with the values the facts of the view that bear on it
+            /// leave (`related`), where they can be tried.
             fn trial(comptime name: def.Name, comptime place: Place, comptime view: ?View, comptime G: type) Trial {
+                const all: [d.relations.len]bool = @splat(true);
+                return trialUnder(name, place, view, G, &all);
+            }
+
+            /// `trial` under the view's `requires` and the relations `allowed` flags, by their
+            /// place among the relations; under no fact where it is null. `ruledOut` tries a
+            /// reason under each in turn.
+            fn trialUnder(
+                comptime name: def.Name,
+                comptime place: Place,
+                comptime view: ?View,
+                comptime G: type,
+                comptime allowed: ?[]const bool,
+            ) Trial {
                 @setEvalBranchQuota(quota);
                 const c = declOf(name);
                 const count = if (c.why) |W| @typeInfo(W).@"enum".field_names.len else 0;
@@ -1727,6 +1817,9 @@ pub fn Compiled(comptime d: def.Machine) type {
                 // A view no error route opens never holds an error.
                 for (c.reads) |r| if (r.of == .@"error" and ErrorHeld(top) == void) {
                     return .{ .can_hold = false, .given = &none };
+                };
+                if (d.relations.len != 0 and (place == .own or place == .global)) if (allowed) |under| {
+                    if (related(name, place, top, G, under)) |t| return t;
                 };
                 const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
                 var counts: [c.reads.len]usize = undefined;
@@ -1753,6 +1846,150 @@ pub fn Compiled(comptime d: def.Machine) type {
                 }
                 const done = if (can_hold) given else none;
                 return .{ .can_hold = can_hold, .given = &done };
+            }
+
+            // ---- the relations ----
+
+            /// A variable of a trial under facts (`related`): what it reads, the type of the
+            /// values it is tried with, and whether the action is given its param, so that no
+            /// fact reads the same.
+            const TrialVariable = struct { read: def.Read, T: type, given: bool };
+
+            /// Does the relation at `i` among the relations stand in `view`: does the view hold
+            /// each param it reads, by itself or by a projection (`check.standsIn`)?
+            fn standsIn(comptime i: usize, comptime view: View) bool {
+                return check.standsIn(d, declOf(d.relations[i].always), d.views[@backingInt(view)]);
+            }
+
+            /// The place among `vars` of the variable a fact reads as `r`, or null.
+            fn varOf(comptime vars: []const TrialVariable, comptime r: def.Read) ?usize {
+                for (vars, 0..) |v, i| if (!v.given and indexOfRead(&.{v.read}, r) != null) return i;
+                return null;
+            }
+
+            /// What trying the condition `name` at `place` in `view`, for an action given `G`,
+            /// says where only the values the facts of the view that bear on it leave are tried.
+            /// The facts are the view's `requires` and each relation `allowed` flags that stands
+            /// in the view, each read as the `requires` is (`factHolds`); one bears on it where it
+            /// reads a variable the condition reads, or one another such fact reads. A variable
+            /// of a param the action is given is the action's, which no fact reads. Null where
+            /// no fact bears on it, or a variable has many values, or the combinations are more
+            /// than `tried_values`: the trial is then the plain one.
+            fn related(
+                comptime name: def.Name,
+                comptime place: Place,
+                comptime view: View,
+                comptime G: type,
+                comptime allowed: []const bool,
+            ) ?Trial {
+                @setEvalBranchQuota(quota);
+                const c = declOf(name);
+                const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
+                var vars: []const TrialVariable = &.{};
+                var slots: [c.reads.len]usize = undefined;
+                for (c.reads, types, &slots) |r, P, *slot| {
+                    if (r.of == .view) continue;
+                    const given = if (paramOfRead(r)) |p| has(G, p) else false;
+                    if (!given) if (varOf(vars, r)) |k| {
+                        slot.* = k;
+                        continue;
+                    };
+                    slot.* = vars.len;
+                    vars = vars ++ .{TrialVariable{ .read = r, .T = Tried(r, P, place, view, G), .given = given }};
+                }
+                // A `requires` that reads a param the view doesn't hold never holds, and the
+                // view is never open: it is no fact there.
+                var candidates: []const def.Name = &.{};
+                const dv = d.views[@backingInt(view)];
+                if (dv.requires) |req| if (check.standsIn(d, declOf(req.holds), dv)) {
+                    candidates = candidates ++ .{req.holds};
+                };
+                for (allowed, d.relations, 0..) |on, rel, i| if (on and standsIn(i, view)) {
+                    candidates = candidates ++ .{rel.always};
+                };
+                var facts: []const def.Name = &.{};
+                var taken: [candidates.len]bool = @splat(false);
+                var grew = true;
+                while (grew) {
+                    grew = false;
+                    for (candidates, &taken) |f, *t| {
+                        if (t.*) continue;
+                        const bears = for (declOf(f).reads) |r| {
+                            if (r.of != .view and varOf(vars, r) != null) break true;
+                        } else false;
+                        if (!bears) continue;
+                        t.* = true;
+                        grew = true;
+                        facts = facts ++ .{f};
+                        for (declOf(f).reads) |r| if (r.of != .view and varOf(vars, r) == null) {
+                            const T = Value(r, .requires, view, void);
+                            vars = vars ++ .{TrialVariable{ .read = r, .T = T, .given = false }};
+                        };
+                    }
+                }
+                if (facts.len == 0) return null;
+                var counts: [vars.len]usize = undefined;
+                var total: usize = 1;
+                for (vars, &counts) |v, *n| {
+                    n.* = valueCount(v.T) orelse return null;
+                    total *= n.*;
+                    if (total > tried_values) return null;
+                }
+                const count = if (c.why) |W| @typeInfo(W).@"enum".field_names.len else 0;
+                var can_hold = false;
+                var given: [count]bool = @splat(false);
+                for (0..total) |combination| {
+                    var at: [vars.len]usize = undefined;
+                    var rest = combination;
+                    for (&at, counts) |*k, n| {
+                        k.* = rest % n;
+                        rest /= n;
+                    }
+                    const left = for (facts) |f| {
+                        if (!factHolds(f, view, vars, &at)) break false;
+                    } else true;
+                    if (!left) continue;
+                    var args: Args(name, place, view, G) = undefined;
+                    for (c.reads, slots, 0..) |r, k, i| {
+                        args[i] = if (r.of == .view) view else valueAt(vars[k].T, at[k]);
+                    }
+                    const said = @call(.auto, function(name), args);
+                    if (c.why) |W| switch (said) {
+                        .yes => can_hold = true,
+                        .no => |why| given[valueIndex(W, why)] = true,
+                    } else if (said) can_hold = true;
+                }
+                const none: [count]bool = @splat(false);
+                const done = if (can_hold) given else none;
+                return .{ .can_hold = can_hold, .given = &done };
+            }
+
+            /// Does the fact `n`, a condition read as a `requires` is, hold in `view` where each
+            /// variable of `vars` has the value at its place in `at`? One whose function takes
+            /// a `T` where the value is null doesn't, as it is not called.
+            fn factHolds(
+                comptime n: def.Name,
+                comptime view: View,
+                comptime vars: []const TrialVariable,
+                comptime at: []const usize,
+            ) bool {
+                const c = declOf(n);
+                var args: Args(n, .requires, view, void) = undefined;
+                for (c.reads, 0..) |r, i| {
+                    if (r.of == .view) {
+                        args[i] = view;
+                        continue;
+                    }
+                    const k = varOf(vars, r).?;
+                    const value = valueAt(vars[k].T, at[k]);
+                    const Arg = @TypeOf(args[i]);
+                    const unwrap = @typeInfo(@TypeOf(value)) == .optional and @typeInfo(Arg) != .optional;
+                    if (@TypeOf(value) != Arg and unwrap) {
+                        args[i] = value orelse return false;
+                    } else args[i] = value;
+                }
+                const said = @call(.auto, function(n), args);
+                return if (c.why == null) said else said == .yes;
             }
 
             /// The params the `when` of `a`, an action at `place` where `view` takes it, null

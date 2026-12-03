@@ -27,7 +27,7 @@ A machine is checked when the core is compiled (section 9): one with a mistake d
 4. [Routes](#4-routes)
 5. [Operations and errors](#5-operations-and-errors): [tasks](#51-tasks), [modes](#52-modes),
    [error data](#53-error-data), [the errors of the machine](#54-the-errors-of-the-machine)
-6. [Conditions](#6-conditions): [projections](#61-projections)
+6. [Conditions](#6-conditions): [projections](#61-projections), [relations](#62-relations)
 7. [Live state](#7-live-state): [invariants](#71-invariants), [notifications](#72-notifications),
    [sources](#73-sources)
 8. [Forms](#8-forms)
@@ -45,6 +45,7 @@ pub const machine: uim.Machine = .{
     .projections = &.{ … }, // facts of the model about a param, each with its answer's type
     .conditions = &.{ … }, // each with the variables it reads
     .holds = conditions, // the namespace of the conditions' functions
+    .relations = &.{ … }, // the conditions that always hold: how values of the state go together
     .errors = &.{.{ .name = .any, .do = .to(.ErrorDialog) }},
     .error_data = &.{ … }, // the type of the data of each error name
     .notifications = &.{ … }, // the type of the data of each kind of notify
@@ -94,6 +95,9 @@ pub const M = uim.Compiled(machine);
 - `projections` (optional): The projections of the model that take a param, each with the param
   it takes and the type of its answer, which a condition reads and the app core answers
   (section 6.1)
+- `relations` (optional): How values of the state go together, each a condition without reasons
+  the machine names as always holding, `.{ .always = .name }`: the trial of an action's condition
+  leaves out the values they rule out, and the simulator holds them (section 6.2)
 - `operations` (optional): Work done by the core, in steps (section 5)
 - `effects` (optional): The pieces of IO the steps of the operations ask for, each with its
   types (section 5)
@@ -607,6 +611,12 @@ A view can name what it rests on. When that is gone, the machine leaves the view
   quit is withdrawn, the check runs again, and such a view is left then.
 - The stack changes, so the revision changes: what the shell sent for the view that was left is
   stale (section 10).
+
+- **What it rules out.** In a machine that names relations (section 6.2), the trial of an
+  action's condition in the view (section 6) tries only the values the `requires` leaves, with
+  the relations that stand there: a reason it rules out is no reason of the condition in the
+  view, and no point of the simulation. In a machine that names none, the trial reads no
+  `requires`.
 
 Use it for views that an outside change can pull the ground from, such as a trash emptied on
 another device. A view the model opens (section 3) `requires` the condition it opens on, with
@@ -1378,7 +1388,8 @@ gives one of `holds` and `holds_of`.
   one, and there are at most `uim.compile.tried_values` (1024) combinations: a projection with
   each value of its answer, of `?A` where the view holds the param as a `?T` and the function
   takes a `?A`. A condition with another variable, or more combinations, is taken as able to
-  hold.
+  hold. In a machine with relations, the `when` of an action is tried with the values the facts
+  of its view leave (section 6.2).
 - **A condition that holds for no values with a param null proves the param there.** In the
   `when` of an action, a param the action is given as a `?T`, or the top view holds as one, is
   tried null, with each projection of it, beside every combination of the values of the other
@@ -1515,6 +1526,67 @@ pub fn canMove(movable: bool, status: SyncStatus) bool {
   header has nothing of it. A log records the messages and replays them on a core that answers
   as the session's did; the digest of a machine takes in its projections.
 
+### 6.2 Relations
+
+Some values of the state go together for what the app knows of its data: the notes are synced
+only while the account is signed in, a note in the trash is never pinned. The machine names each
+such fact once, as a condition it declares that always holds:
+
+```zig
+.conditions = &.{
+    .{ .name = .canSync, .reads = &.{ .state(.@"account.signedIn"), .state(.@"sync.status") }, .why = SyncWithheld },
+    .{ .name = .synced, .reads = &.{.state(.@"sync.status")} },
+    .{ .name = .syncedSignedIn, .reads = &.{ .state(.@"sync.status"), .state(.@"account.signedIn") } },
+},
+.relations = &.{.{ .always = .syncedSignedIn }},
+// The log of the last sync, beside the global actions, Sync among them.
+.{
+    .name = .SyncLog,
+    .kind = .main,
+    .global = true,
+    .requires = .{ .holds = .synced, .otherwise = .to(.NotesView) },
+},
+
+pub fn syncedSignedIn(status: SyncStatus, signed: bool) bool {
+    return status != .synced or signed;
+}
+```
+
+In `SyncLog`, which requires the notes synced, the account is signed in: Sync is never withheld
+there for `signedOut`, and that reason is no point of the simulation in the view.
+
+- **A relation is a condition without reasons** the machine declares, `.{ .always = .name }`. It
+  reads what a `requires` reads but the error and the params whole: the live state, a window's,
+  the view, a param of the view and a projection of one. It **stands in every open view that
+  holds each param it reads**, by itself or by a projection.
+- **The trial reads it.** The `when` of an action in a view is tried (section 6) only with the
+  values the **facts** of the view leave: its `requires` and each relation that stands there,
+  where it reads a variable the condition reads, or one another such fact reads. Each
+  combination of their values in which a fact doesn't hold is left out. A reason no combination
+  left gives is no reason of the condition in the view (`reasonsIn`), so no point of the
+  simulation; where no combination left holds, the action is not available there, as for any
+  condition that can't hold in a view. A condition whose variables, with the facts', have many
+  values or more than `tried_values` combinations is tried without the facts. In a machine that
+  names no relation, the trial reads no fact, a `requires` neither.
+- **What rules a reason out is named.** `M.conditions.ruledOut(view, owner, place, reason)` says
+  which facts rule out a reason the condition could give by what it reads alone, such as `the
+  relation syncedSignedIn, with the requires of SyncLog`, and null for another; the simulation's
+  `whyNoPoint` and the message of a maker's `never` that names such a reason say the same
+  ([simulation.md](simulation.md), section 5).
+- **The simulator holds it.** After each event it holds each relation of every open view, read
+  as the view's `requires` is, with its params and its window: one that doesn't hold is a
+  violation, `the relation syncedSignedIn doesn't hold in NotesView` (architecture.md, section
+  5.1). The runtime reads no relation: the app as it ships reads it only in what the compiled
+  machine says can hold. A relation that is false makes an action absent where its condition
+  would hold, and the simulation fails on it first.
+- **The compiled machine names them:** `M.conditions.relations` lists the conditions in their
+  order, and `M.conditions.brokenRelation(view, cx)` the first that doesn't hold in an open
+  view. The digest of a machine takes them in; the header, the C ABI and a log hold nothing of
+  them.
+- A relation is named once, and names a condition the machine declares, without reasons, that
+  reads no context, payload, error or params, and stands in some view; where it reads a window's
+  state, each kind of each view it stands in has it (section 9).
+
 ## 7. Live state
 
 `state` names the struct of the data the core publishes, such as the account, the notebook, the
@@ -1523,8 +1595,9 @@ it. It is typed, so Zig's compiler checks both.
 
 ### 7.1 Invariants
 
-The machine has none. What must hold after every message the core handles is checked by the
-project's simulation, in the `check` hook of its `World` ([architecture.md](architecture.md),
+What the machine says of its state are its relations (section 6.2), which the simulator holds
+of every open view. Whatever else must hold after every message the core handles is checked by
+the project's simulation, in the `check` hook of its `World` ([architecture.md](architecture.md),
 section 5.1).
 
 ### 7.2 Notifications
@@ -1926,6 +1999,14 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
 - A turn is named twice in `turns`, or an effect takes a turn `turns` doesn't name, such as
   `effects.Save.turn: the machine names no turn Library in \`turns\``.
 - A name is declared twice in `sometimes` (`sometimes.many_pages: the name is already named`).
+- A relation (section 6.2) is named twice (`relations.syncedSignedIn: the relation is already
+  named`); it names a condition the machine doesn't declare, or one with reasons
+  (`relations.canSync: the condition names its reasons, notes.SyncWithheld; a relation is a
+  condition without reasons, which always holds`), or one that reads the context, the payload,
+  the error or the params; or it stands in no view (`relations.isPinned: it stands in no view:
+  none holds each param it reads`). One that reads a window's state is checked where it stands
+  as a `requires` is, among the windows below, such as `relations.clean in views.Shelf: it reads
+  the window's dirty, a u8 in Lib but a bool elsewhere; …`.
 - `then` is used on an action whose `do` isn't an operation or a `.replace` of one.
 - A view other than a main view has no actions.
 - `error_data` declares an error the runtime raises itself (section 5.3).

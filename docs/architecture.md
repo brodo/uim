@@ -479,14 +479,14 @@ window (`Runtime(M).One`).
     is not tried, an app core without `given` for a machine whose actions are given something,
     a simulator's
     world without `fail` where an executor fails with an error that carries data, an
-    exploration handed a maker that is not a `*const`, a `never` that names what is no point or
-    a point twice, an app action, which acts in no window, that goes on to a view, a
-    `.reopenWith` in no window, as no operation's then, after a concurrent call or reopening two
-    kinds, an app core without `reopens` for one, an interval of more than one kind or of a kind
-    that carries data, a route that sets a param nothing declares, an operation that reads a
-    subject it has none of, a type named as `uim.Secret`, a condition that reads what compile
-    time can't, an `app_error_model` no error reaches and an app core without `appErrorModel`
-    for one
+    exploration handed a maker that is not a `*const`, a `never` that names what is no point, a
+    reason a relation rules out among them, named with it, or a point twice, an app action,
+    which acts in no window, that goes on to a view, a `.reopenWith` in no window, as no
+    operation's then, after a concurrent call or reopening two kinds, an app core without
+    `reopens` for one, an interval of more than one kind or of a kind that carries data, a route
+    that sets a param nothing declares, an operation that reads a subject it has none of, a type
+    named as `uim.Secret`, a condition that reads what compile time can't, an `app_error_model`
+    no error reaches and an app core without `appErrorModel` for one
   - Uses: A file each with one mistake, whose build must fail with the error `build.zig` names
     beside it (`expect_errors`)
   - Zig: `test/refused/`
@@ -594,7 +594,9 @@ window (`Runtime(M).One`).
     out), `test/scripts_test.zig` (the steps of a session named by what they are),
     `test/asks_end_test.zig` (a session that ends with a question open),
     `test/hosted_once_more_test.zig` (a task that runs once more, through a host),
-    `test/app_given_sim_test.zig` (the condition of an app action, answered in no window), and on a
+    `test/app_given_sim_test.zig` (the condition of an app action, answered in no window),
+    `test/relations_test.zig` (the reasons a relation rules out, of the state, a window's and a
+    projection, no points and named so, and a core that breaks one failing a session), and on a
     machine of two kinds `test/windows_sim_test.zig`: two windows of one kind and of two kinds,
     `.openEach`, `.openAt` and `.reopen`, the app's actions, a close while calls run, a quit
     that leaves a closing window as it is, the points of each kind, an invariant that names its
@@ -1335,11 +1337,16 @@ not compile, and a test asks first and is skipped:
   world gives, the actions of the app and those of a window that closes
   (`test/directed_test.zig`).
 - **The points no round can reach.** What the machine says makes no point: an action whose
-  condition can't hold in a view, a way no place takes, a source of one run on twice and a report
-  late for an effect that ends its call. What only the app core keeps out, the project names: its
+  condition can't hold in a view, a reason of a condition the facts of its view rule out, the
+  view's `requires` and the relations that stand there (ui-machine-format.md, section 6.2), a
+  way no place takes, a source of one run on twice and a report late for an effect that ends its
+  call. What only the app core keeps out, the project names: its
   maker declares `pub const never = [_]S.Point{ … }`, which `exploreScheduled`, every session
   through a host and `replayHosted` read at compile time; a value that is not a point of the
-  machine, or a point named twice, doesn't compile, and a maker without `never` names none. An
+  machine, or a point named twice, doesn't compile, and a maker without `never` names none. A
+  reason the facts of its view rule out is named with them, as `S.whyNoPoint(point)` names
+  them: `Maker.never: … is not a point of the machine: the relation syncedSignedIn, with the
+  requires of SyncLog rules it out`. An
   exploration takes a point named as settled: wherever it chooses by what was reached, the point
   counts as reached, so an action that leads to a way named is not first for it. A session that
   reaches one is a violation.
@@ -1577,8 +1584,11 @@ The invariants live in two places:
     it opens in, and in no other: on top, its condition holds, and with none open, the
     condition of none of its kinds holds over the view on top. The `requires` of every open
     view holds, read with its own params and error, but while a blocking call of its window
-    that asks nothing waits, a close waits or a quit is on its way. No two writers of one subject hold its turn
-    at once, a writer waits only behind a writer of its subject, and a call that only reads its
+    that asks nothing waits, a close waits or a quit is on its way. Each relation the machine
+    names (ui-machine-format.md, section 6.2) holds in every open view it stands in, read as the
+    view's `requires` is, with its params and its window: one that doesn't is named with the
+    view, `the relation syncedSignedIn doesn't hold in NotesView`. No two writers of one subject
+    hold its turn at once, a writer waits only behind a writer of its subject, and a call that only reads its
     subject never waits. No two effects of one turn are in flight at once, a step waits for its
     turn only behind steps of the turn that asked before it, and every one is handed out once
     the turn is its. The session ends at the `finished` that follows its quit, with no call held.

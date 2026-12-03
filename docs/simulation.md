@@ -385,7 +385,19 @@ and `writeMissed` names one no seed reached as it names any point. A name no lin
 missed too.
 
 What the machine says can't happen has no point: an action whose condition can't hold in a view,
-a way of a route no place takes, a report late for an effect that ends its call (`ends_call`).
+a reason of a condition the facts of its view rule out, a way of a route no place takes, a report
+late for an effect that ends its call (`ends_call`). The facts of a view are its `requires` and
+the machine's relations, the conditions it names as always holding, such as "the notes are synced
+only while the account is signed in" (ui-machine-format.md, section 6.2): in a view that requires
+the notes synced, the reason of Sync for an account signed out is no point. `S.whyNoPoint(point)`
+names the facts that rule out such a reason, and a `never` that names one doesn't compile, with
+them named:
+
+```text
+Maker.never: .{ .reason = .{ .view = .SyncLog, .reason = .{ .canSync = .signedOut } } } is not a
+point of the machine: the relation syncedSignedIn, with the requires of SyncLog rules it out
+```
+
 What only the app core or the world keeps out, the maker names in `never`. An effect that is the
 only step of every call that asks for it, or the last, and lacks `ends_call`, has a stale point
 no call reaches: `writeMissed` says so on its line, where a call asked for the effect, none asked
@@ -444,6 +456,12 @@ the whole a few times to see how often the violation comes again, then leaves ou
 turns and runs of messages while the same invariant still fails, each replay handing out the ids
 of calls, runs and windows anew, and returns the shortest
 history it found (`Shrunk`), which replays to it and `S.writeKept` writes as a kept history.
+
+**A relation that doesn't hold** is a violation as any invariant is, at the check after the
+message that broke it, named with the open view it stands in: `the relation syncedSignedIn
+doesn't hold in NotesView`. The simulator holds each relation of the machine (ui-machine-format.md,
+section 6.2) in every open view it stands in, after every message, in every session and in the
+replay of a history: a fact the trial believed, which the app core or the world broke.
 
 **A request that changed while its call ran** is a violation of its own, which names the call:
 `the request of Op.Add #2 changed while its call ran: …`. What a call's request points at lives,

@@ -5488,6 +5488,8 @@ pub fn Simulation(comptime M: type) type {
                     .answers = Answers{ .rt = sim.rt, .window = null },
                     .given = Given{ .rt = sim.rt, .window = w.id },
                 };
+                if (M.conditions.brokenRelation(frame.view, cx)) |relation|
+                    try problems.add("the relation {t} doesn't hold in {t}", .{ relation, frame.view });
                 var matched: usize = 0;
                 for (viewOf(frame.view).accepts) |*info| {
                     const action: M.Action = @fromBackingInt(@intCast(info.def.action));
@@ -6867,20 +6869,41 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
+        /// Why `point`, a reason of a condition in a view, is no point though the condition could
+        /// give it by what it reads alone: the facts of the view that rule it out, the view's
+        /// `requires` and the machine's relations (`M.conditions.ruledOut`). Null for another.
+        pub fn whyNoPoint(comptime point: Point) ?[]const u8 {
+            comptime {
+                const r = switch (point) {
+                    .reason => |reason| reason,
+                    else => return null,
+                };
+                for (M.machine.views[@backingInt(r.view)].accepts) |*info| {
+                    if (info.app) continue;
+                    if (M.conditions.ruledOut(r.view, .of(info), info.place, r.reason)) |why| return why;
+                }
+                return null;
+            }
+        }
+
         /// For each point, whether the maker of the type `Maker` names it in its `never`, a list
         /// of points no round can reach by what the app core does: `pub const never =
         /// [_]Point{ … }`. A maker without `never` names none. A value that is not a point of the
-        /// machine, or a point named twice, doesn't compile.
+        /// machine, or a point named twice, doesn't compile; the message of one that is a reason
+        /// the facts of its view rule out names them (`whyNoPoint`).
         fn namedBy(comptime Maker: type) *const [layout.len]bool {
             comptime {
                 @setEvalBranchQuota(10_000_000);
                 var out: [layout.len]bool = @splat(false);
                 if (@hasDecl(Maker, "never")) for (Maker.never) |p| {
                     const point: Point = p;
-                    const i = pointIndex(point) orelse @compileError(std.fmt.comptimePrint(
-                        "{s}.never: {f} is not a point of the machine",
-                        .{ @typeName(Maker), point },
-                    ));
+                    const i = pointIndex(point) orelse {
+                        const why = if (whyNoPoint(point)) |by| ": " ++ by ++ " rules it out" else "";
+                        @compileError(std.fmt.comptimePrint(
+                            "{s}.never: {f} is not a point of the machine{s}",
+                            .{ @typeName(Maker), point, why },
+                        ));
+                    };
                     if (out[i]) @compileError(std.fmt.comptimePrint(
                         "{s}.never: {f} is named twice",
                         .{ @typeName(Maker), point },
@@ -9559,8 +9582,12 @@ pub fn Simulation(comptime M: type) type {
                 const recorded = b.recorded orelse
                     return "; the history names no build it was recorded on: a change of the code since, or a fault";
                 const replays = b.replays orelse "one that names none";
-                if (b.replays != null and std.mem.eql(u8, recorded, replays)) return std.fmt.allocPrint(a, "; recorded and replayed on build {s}: the app core or the world decided by something the " ++
-                    "history does not hold, which is a fault", .{recorded});
+                if (b.replays != null and std.mem.eql(u8, recorded, replays)) return std.fmt.allocPrint(
+                    a,
+                    "; recorded and replayed on build {s}: the app core or the world decided by something the " ++
+                        "history does not hold, which is a fault",
+                    .{recorded},
+                );
                 return std.fmt.allocPrint(a, "; recorded on build {s}, replayed on {s}: a change between them may " ++
                     "lead the replay otherwise; replay it on {s}", .{ recorded, replays, recorded });
             }

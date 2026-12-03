@@ -65,7 +65,10 @@ The API of each part is described at the top of its file and on its declarations
   types (`M.Condition`, `M.Variable`, `M.ValueOf(variable)`, `M.conditions.reads(condition)`),
   the reasons of the conditions that name them (`M.Reason`, `M.ReasonOf(condition)`), each with
   a flat id (`M.reasonId(reason)`), and those the `when` of an action can give in a view
-  (`M.conditions.reasonsIn`), the projections of the model that take a param, with the type of
+  (`M.conditions.reasonsIn`), tried with the values the view's `requires` and the machine's
+  relations leave, the conditions it names as always holding (`M.conditions.relations`), with
+  the facts that rule a reason out (`M.conditions.ruledOut`) and the relation that doesn't hold
+  in an open view (`M.conditions.brokenRelation`), the projections of the model that take a param, with the type of
   each one's argument and answer (`M.Projection`, `M.ArgumentOf(p)`, `M.AnswerOf(p)`), and the
   argument the params of a view hold (`M.conditions.argumentOf`), what the app core gives an
   action where a view takes it, looked up by the view and the action (`M.GivenOf(view, action)`,
@@ -76,8 +79,8 @@ The API of each part is described at the top of its file and on its declarations
   params and with its id (`M.WindowKind`, `M.Window`, `M.WindowRef`), the params and the live
   state of a kind (`M.WindowParamsOf(kind)`, `M.WindowStateOf(kind)`), the kinds a view is shown
   in (`M.kindsOf(view)`), the machine's texts (`M.texts`) and its digest (`M.digest`)
-- `src/digest.zig`: The digest of a compiled machine, a hash of its names, types and tables made
-  when it is compiled, by which a log names the machine it was recorded on
+- `src/digest.zig`: The digest of a compiled machine, a hash of its names, types, tables and
+  relations made when it is compiled, by which a log names the machine it was recorded on
 - `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time, which actions
   reach each operation, what keeps `uim.host.every` from running a source (`check.everySource`),
   and which hook an app core lacks for a machine or takes a pointer it
@@ -178,6 +181,8 @@ The API of each part is described at the top of its file and on its declarations
   then for a step a call has left, which must be refused as stale, and holds every message the
   runtime refuses to the last picture shown, which it must leave as it was. It holds the actions a shown
   event withholds to their conditions, and counts each reason a view can give as a point. It
+  holds each relation of the machine in every open view it stands in, and names, where a maker's
+  `never` lists a reason the facts of its view rule out, which facts do (`whyNoPoint`). It
   reads the answer of a projection for the top view's param, or for the one an action of it is
   given, as an input of the conditions. It
   runs sessions through a host, which run the world as the executor of an effect, or answer the
