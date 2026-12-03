@@ -69,6 +69,7 @@ const files = [_]check.File{
     file("runtime.zig", .runtime),
     file("sim.zig", .simulator),
     file("scheduled.zig", .simulator),
+    file("sanitizer.zig", .simulator),
     file("sessions.zig", .crash),
     file("kept.zig", .crash),
     file("guard.zig", .crash),

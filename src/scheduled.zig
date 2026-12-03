@@ -22,12 +22,14 @@
 //! Everything else of the `Io` is `std.Io.failing`'s: a file, a process, the network and
 //! randomness fail on it.
 //!
-//! It runs on aarch64 and x86_64 (`Scheduled.supported`), and not under the thread sanitizer,
-//! which does not follow a change of stack. Elsewhere `create` does not compile: a test asks
-//! `supported` first and is skipped.
+//! It runs on aarch64 and x86_64 (`Scheduled.supported`). Elsewhere `create` does not compile: a
+//! test asks `supported` first and is skipped.
 //!
-//! Two tasks never run at once on it, so it finds no data race. Nothing of it is safe to call
-//! from another thread.
+//! Two tasks never run at once on it, so it finds no data race. Under the thread sanitizer each
+//! task is a fiber of the sanitizer's, which it is told of at each change of task
+//! (`sanitizer.zig`): what one task did happens before what the next does, and a race the
+//! sanitizer reports is one with another thread. Nothing of it is safe to call from another
+//! thread.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -38,6 +40,7 @@ const fiber = Io.fiber;
 const guard = @import("guard.zig");
 const Always = @import("assertions.zig").Always;
 const host = @import("host.zig");
+const sanitizer = @import("sanitizer.zig");
 
 pub const Scheduled = struct {
     gpa: Allocator,
@@ -75,7 +78,7 @@ pub const Scheduled = struct {
     stuck: bool = false,
 
     /// Has this target fibers the scheduler can run on?
-    pub const supported = fiber.supported and !builtin.sanitize_thread and switch (builtin.cpu.arch) {
+    pub const supported = fiber.supported and switch (builtin.cpu.arch) {
         .aarch64, .x86_64 => true,
         else => false,
     };
@@ -129,6 +132,9 @@ pub const Scheduled = struct {
         /// The host whose core thread the task is, which the host reads from a variable of the
         /// thread: it is the task's while it runs (`host.swapCoreThread`).
         core_thread: ?*const anyopaque = null,
+        /// Its fiber of the thread sanitizer's: the thread's own for the task of the thread, one
+        /// of its own for any other, destroyed as the task is freed (`sanitizer.zig`).
+        sanitized: sanitizer.Fiber,
     };
 
     const State = union(enum) {
@@ -168,7 +174,7 @@ pub const Scheduled = struct {
             .prng = .init(seed),
             .stack_size = std.mem.alignForward(usize, options.stack_size, page),
             .guard_size = page,
-            .main = .{ .id = 0, .scheduled = s, .kind = .main },
+            .main = .{ .id = 0, .scheduled = s, .kind = .main, .sanitized = sanitizer.current() },
             .current = undefined,
         };
         s.current = &s.main;
@@ -346,6 +352,7 @@ pub const Scheduled = struct {
             .id = s.started,
             .scheduled = s,
             .kind = kind,
+            .sanitized = sanitizer.create(),
             .stack = stack[0..s.blockSize()],
             .closure = closure[0..closure_size],
             .closure_alignment = closure_alignment,
@@ -446,6 +453,7 @@ pub const Scheduled = struct {
     }
 
     fn free(s: *Scheduled, task: *Task) void {
+        sanitizer.destroy(task.sanitized);
         if (task.stack) |stack| s.freeStack(stack);
         s.gpa.rawFree(task.closure, task.closure_alignment, @returnAddress());
         s.gpa.destroy(task);
@@ -463,6 +471,7 @@ pub const Scheduled = struct {
         s.course = std.hash.Wyhash.hash(s.course, std.mem.asBytes(&next.id));
         s.current = next;
         prev.core_thread = host.swapCoreThread(next.core_thread);
+        sanitizer.switchTo(next.sanitized);
         _ = fiber.contextSwitch(&.{ .old = &prev.context, .new = &next.context });
         s.reap();
     }

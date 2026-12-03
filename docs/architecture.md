@@ -574,8 +574,10 @@ window (`Runtime(M).One`).
     the call's end, and a subject the runtime copies; the values the simulator makes for a
     payload, and a candidate of the world's that its field can't hold
   - Uses: The simulator + fakes, driven by a seed; `zig build test -Dsanitize-thread` runs the
-    sessions on the host's threads under the thread sanitizer
+    sessions on the host's threads and on the scheduler, and the explorations, under the thread
+    sanitizer
   - Zig: `src/sim.zig` (the simulator), `src/scheduled.zig` (the scheduler, `sim.Scheduled`),
+    `src/sanitizer.zig` (the thread sanitizer's fibers, one for each task of a scheduler),
     `src/sessions.zig` (the sessions that run, named as the process ends, `sim.sessions`),
     `src/kept.zig` (the file a session keeps its history in, `Keep`),
     `test/ends_in_session.zig` (a program the build runs, whose sessions end at an assertion),
@@ -1162,10 +1164,13 @@ seed gives (**On a scheduler**, below):
   the caller's as 0 and the session's as 1, and what it waits for, a lock, a condition or an
   event as a numbered futex; the tasks are freed where they wait, and what they hold with
   them. It finds no data race, as two tasks never run at once: the sessions on real threads
-  under the thread sanitizer do. It runs on aarch64 and x86_64 and not under the thread
-  sanitizer, which does not follow a change of stack (`Scheduled.supported`): elsewhere
-  `Scheduled.create` and `simulateScheduled` do not compile, and a test asks first and is
-  skipped. A task's stack is 16 MiB unless `Scheduled.create` is given another size
+  under the thread sanitizer do. It runs on aarch64 and x86_64 (`Scheduled.supported`):
+  elsewhere `Scheduled.create` and `simulateScheduled` do not compile, and a test asks first and
+  is skipped. Under the thread sanitizer each task is a fiber of the sanitizer's, which the
+  scheduler tells of each change of task (`src/sanitizer.zig`), so the sanitizer follows the
+  change of stack, and what one task did happens before what the next does: a race it reports
+  in a session on a scheduler is one with another thread, as between the seeds of an
+  exploration. A task's stack is 16 MiB unless `Scheduled.create` is given another size
   (`test/scheduled_test.zig`), in whole pages, and below its end is a page that may not be read
   or written (`src/guard.zig`, `std.process.protectMemory`): a task that needs more than its stack
   faults there, where its stack grows into the page; a frame larger than a page that touches
@@ -1451,8 +1456,8 @@ not compile, and a test asks first and is skipped:
   table of sessions (`src/sessions.zig`), which they enter by a compare and swap. A run takes
   the time of its slowest seed and the memory of all of them. The seed drives the choice of
   prefixes and every message after them, so the same seeds and budget give the same rounds,
-  points, prefixes and violation. It runs where the scheduler does, and so not under the thread
-  sanitizer.
+  points, prefixes and violation. It runs where the scheduler does, and under the thread
+  sanitizer too, which sees what the seeds' threads share.
 - **Coverage.** `exploreScheduled` returns an `ExploredScheduled`: the violation, if there is
   one, and a `Coverage` of all the seeds together: the points a seed reached, each with the
   shortest prefix among the seeds that reached it, by the messages its round replays (of the

@@ -237,7 +237,9 @@ The API of each part is described at the top of its file and on its declarations
 - `src/scheduled.zig`: `sim.Scheduled`, an `std.Io` for threading and the time whose tasks run
   as fibers on the thread that made it, one at a time, in an order its seed gives, with a time
   of its own; where every task waits it says who waits for what. It runs on aarch64 and x86_64
-  (`Scheduled.supported`), and not under the thread sanitizer
+  (`Scheduled.supported`), under the thread sanitizer too
+- `src/sanitizer.zig`: the thread sanitizer's fibers, one for each task of a scheduler, which it
+  is told of at each change of task; where the build has no sanitizer, nothing
 - `src/message_log.zig`: `MessageLog(M)`, the messages of a session recorded through the
   runtime's `recorder`, written to an `Io.Writer` as lines of JSON as each is done, after a
   first line that names the machine and the build the project hands in and holds the settings,

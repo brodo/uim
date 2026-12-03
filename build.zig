@@ -123,7 +123,7 @@ pub fn build(b: *std.Build) void {
     const os = target.result.os.tag;
     const signalled = os == .linux or os.isDarwin() or os.isBSD();
     if (signalled and (optimize == .debug or optimize == .safe)) {
-        const has_scheduler = sanitize_thread != true and switch (target.result.cpu.arch) {
+        const has_scheduler = switch (target.result.cpu.arch) {
             .aarch64, .x86_64 => true,
             else => false,
         };

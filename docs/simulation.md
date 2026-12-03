@@ -349,7 +349,8 @@ test "an exploration reaches every point of the machine" {
 ```
 
 - **`S.simulateScheduled(gpa, &maker, seed, budget)`** runs one session of `budget` messages on a
-  scheduler and returns its violation, or null. `S.simulateHosted(gpa, io, &maker, seed, budget)`
+  scheduler and returns its violation, or null; under `-Dsanitize-thread` the sanitizer follows
+  its tasks, which run one at a time. `S.simulateHosted(gpa, io, &maker, seed, budget)`
   runs it on the threads of `io`, where the same seed may take another course; run under
   `-Dsanitize-thread`, it finds data races in the executors and the host. `S.simulateHostedWith`
   takes the simulator's `Options` beside, as `S.courseScheduledWith` does.
