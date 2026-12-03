@@ -75,6 +75,19 @@ test "a call that asks for one effect after another without end is a violation t
     try expect(std.mem.indexOf(u8, v.problem, ", waiting for Tick") != null);
 }
 
+test "the call that runs a session again names a bound other than the default" {
+    var line: std.Io.Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    try line.writer.print("{f}", .{uim.sim.Options{ .ending = 20 }});
+    try std.testing.expectEqualStrings(
+        ".{ .hold_chance = 0.4, .swarm = .{ .full = 3 }, .shell_chance = 0.5, .ending = 20 }",
+        line.written(),
+    );
+    line.clearRetainingCapacity();
+    try line.writer.print("{f}", .{uim.sim.Options{}});
+    try std.testing.expect(std.mem.indexOf(u8, line.written(), ".ending") == null);
+}
+
 test "a bound of a few messages names the call too, and one that ends keeps it" {
     if (!uim.sim.Scheduled.supported) return error.SkipZigTest;
     const endless: Core.Make = .{ .endless = true };

@@ -219,6 +219,18 @@ pub const Options = struct {
     /// not have ended. The longest end of the library's sessions and GitDesk's is about 400
     /// messages, mostly effects held in flight that are answered once the budget is sent.
     ending: usize = 10_000,
+
+    /// The options as Zig writes them, as the call that runs a session again names them: each
+    /// chance and the features, and a replay and the bound on the end where they are not the
+    /// defaults.
+    pub fn format(options: Options, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print(".{{ .hold_chance = {d}, .swarm = {f}", .{ options.hold_chance, options.swarm });
+        try w.print(", .shell_chance = {d}", .{options.shell_chance});
+        if (!options.replay_log) try w.writeAll(", .replay_log = false");
+        const defaults: Options = .{};
+        if (options.ending != defaults.ending) try w.print(", .ending = {d}", .{options.ending});
+        try w.writeAll(" }");
+    }
 };
 
 /// A number a world reads of its app after each check, such as the bytes its app core holds or
@@ -417,6 +429,13 @@ pub const Swarm = struct {
 
     /// Every session keeps every feature.
     pub const off: Swarm = .{ .full = 1 };
+
+    /// The swarm as Zig writes it, as the call that runs a session again names it.
+    pub fn format(swarm: Swarm, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print(".{{ .full = {d}", .{swarm.full});
+        if (swarm.messages) |every| try w.print(", .messages = {d}", .{every});
+        try w.writeAll(" }");
+    }
 };
 
 /// How many edits of a round may leave the form of a view invalid before an
@@ -6014,8 +6033,7 @@ pub fn Simulation(comptime M: type) type {
                             n.seed,
                             k.budget,
                         });
-                        try writeOptions(w, k.options);
-                        try w.writeAll(")\n");
+                        try w.print("{f})\n", .{k.options});
                         try n.shells(w);
                     },
                     .replay_hosted => |k| {
@@ -6045,27 +6063,11 @@ pub fn Simulation(comptime M: type) type {
                 if (budget.total_messages) |total| try w.print(".total_messages = {d}, ", .{total});
                 try w.print(".starts = {d}, ", .{budget.starts});
                 if (budget.directed != 0) try w.print(".directed = {d}, ", .{budget.directed});
-                try w.writeAll(".swarm = ");
-                try writeSwarm(w, budget.swarm);
+                try w.print(".swarm = {f}", .{budget.swarm});
                 // The default, every round, is not written.
                 if (budget.replay_every) |every| {
                     if (every != 1) try w.print(", .replay_every = {d}", .{every});
                 } else try w.writeAll(", .replay_every = null");
-                try w.writeAll(" }");
-            }
-
-            fn writeOptions(w: *std.Io.Writer, options: Options) std.Io.Writer.Error!void {
-                try w.print(".{{ .hold_chance = {d}, .swarm = ", .{options.hold_chance});
-                try writeSwarm(w, options.swarm);
-                try w.print(", .shell_chance = {d}", .{options.shell_chance});
-                // The default, a replay, is not written.
-                if (!options.replay_log) try w.writeAll(", .replay_log = false");
-                try w.writeAll(" }");
-            }
-
-            fn writeSwarm(w: *std.Io.Writer, swarm: Swarm) std.Io.Writer.Error!void {
-                try w.print(".{{ .full = {d}", .{swarm.full});
-                if (swarm.messages) |every| try w.print(", .messages = {d}", .{every});
                 try w.writeAll(" }");
             }
 
@@ -7245,8 +7247,7 @@ pub fn Simulation(comptime M: type) type {
                         try w.print("courseScriptTurns(gpa, &maker, &Maker.scripts[{d}], " ++
                             "violation.round.?.turns, {d}, ", .{ i, r.messages });
                     } else try w.print("courseTurns(gpa, &maker, violation.round.?.turns, {d}, ", .{r.messages});
-                    try Named.writeOptions(w, r.options);
-                    try w.writeAll(")\n  with the turns the violation holds: ");
+                    try w.print("{f})\n  with the turns the violation holds: ", .{r.options});
                     try Turn.writeList(r.turns, w);
                     try w.writeAll("\n");
                 }
