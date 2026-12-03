@@ -2185,6 +2185,13 @@ pub fn Simulation(comptime M: type) type {
                 disturb_as: *const fn (Allocator, *anyopaque, u16) anyerror!Disturbed,
                 fail: *const fn (Allocator, *anyopaque, *const Request, M.Error) anyerror!?OpError,
                 check: *const fn (*anyopaque, *const Simulator, *const Shown, *Problems) anyerror!void,
+                check_step: *const fn (
+                    *anyopaque,
+                    *const Simulator,
+                    *const Shown,
+                    *const Shown,
+                    *Problems,
+                ) anyerror!void,
                 post: *const fn (Allocator, *anyopaque, Rt.Run, std.Random) anyerror!?Posted,
                 left: *const fn (Allocator, *anyopaque, *const Request, OpError, std.Random) anyerror!void,
                 calls: *const fn (*anyopaque, []const Rt.InTurn) anyerror!void,
@@ -2256,6 +2263,15 @@ pub fn Simulation(comptime M: type) type {
             ///   every message sent was handled, which in a hosted session holds once the core got
             ///   what the world's `disturb` and `post` gave. It runs on the core thread, and holds
             ///   in any order of the host's threads.
+            /// - `checkStep(sim, before: *const Rt.Shown, after: *const Rt.Shown, problems) !void`:
+            ///   the project's properties of a step, which hold of two pictures: `before` is the one
+            ///   the check before saw, `after` the one this check sees, each as `check` gets it.
+            ///   It runs after `check`, wherever a check sees a picture newer than the one
+            ///   before: after an event that shows one, at the session's end and in a replay of a
+            ///   history, where the history's checks are. Not at the first check, which has
+            ///   nothing before it. Several messages may come between two checks: a property says
+            ///   what may change over any number of them. Its problems are a violation as a
+            ///   check's are. Default: nothing.
             /// - `post(arena, comptime source, request: M.SourceRequestOf(source), random)
             ///   !?Posted`: what a run of the source that is on posts now, a notification of a
             ///   kind its source names or one of its tasks, or null for nothing. `random` is the
@@ -2398,6 +2414,15 @@ pub fn Simulation(comptime M: type) type {
                     ) anyerror!void {
                         if (@hasDecl(T, "check")) return self(p).check(sim, shown, problems);
                     }
+                    fn checkStep(
+                        p: *anyopaque,
+                        sim: *const Simulator,
+                        before: *const Shown,
+                        after: *const Shown,
+                        problems: *Problems,
+                    ) anyerror!void {
+                        if (@hasDecl(T, "checkStep")) return self(p).checkStep(sim, before, after, problems);
+                    }
                     fn post(a: Allocator, p: *anyopaque, run: Rt.Run, random: std.Random) anyerror!?Posted {
                         if (comptime !has_sources or !@hasDecl(T, "post")) return null;
                         switch (run.request) {
@@ -2466,6 +2491,7 @@ pub fn Simulation(comptime M: type) type {
                         .disturb_as = disturbAs,
                         .fail = fail,
                         .check = check,
+                        .check_step = checkStep,
                         .post = post,
                         .left = left,
                         .calls = calls,
@@ -5056,14 +5082,17 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// Checks the invariants on `shown`, with `calls`, the calls the runtime holds now
-            /// (`Runtime.calls`).
-            fn check(sim: *Simulator, shown: ?*const Shown, calls: []const Rt.InTurn) Err!void {
+            /// (`Runtime.calls`), and the world's properties of a step from `before`, the picture
+            /// the check before saw, where `shown` is newer (`Pictures.checking`).
+            fn check(sim: *Simulator, before: ?*const Shown, shown: ?*const Shown, calls: []const Rt.InTurn) Err!void {
                 const s = shown orelse return sim.reachedNamed();
                 var problems: Problems = .{ .arena = sim.scratch.allocator() };
                 // Once the runtime finished, `shown` is the last event before it: what the last
                 // message left is held, and the world's check, and nothing of what is shown.
                 if (sim.rt.status == .finished) try sim.leftHolds(&problems) else try sim.generic(s, calls, &problems);
                 sim.world.vtable.check(sim.world.ptr, sim, s, &problems) catch |e| return sim.hookFailed("check", e);
+                if (before) |b| sim.world.vtable.check_step(sim.world.ptr, sim, b, s, &problems) catch |e|
+                    return sim.hookFailed("checkStep", e);
                 if (problems.list.items.len != 0) return sim.violate("{s}", .{problems.list.items[0]});
                 try sim.measure();
                 try sim.reachedNamed();
@@ -7234,6 +7263,47 @@ pub fn Simulation(comptime M: type) type {
         /// core thread takes its locks free and signals where no task waits, which never reaches
         /// the `Io`, so without the turns it handles message after message while the executors
         /// it started wait.
+        /// Where a session or a replay keeps the pictures it holds: the last one shown, and the
+        /// one its check saw before, which a world's `checkStep` is handed beside the one it sees
+        /// now.
+        /// The two take turns with two arenas: a picture shown goes into the arena of the last
+        /// one, unless that is the one checked, whose arena it keeps until the check after.
+        const Pictures = struct {
+            arenas: [2]ArenaAllocator,
+            /// The arena of the last picture.
+            in: u1 = 0,
+            /// The picture the last check saw; null before the first.
+            checked: ?*const Shown = null,
+
+            fn init(gpa: Allocator) Pictures {
+                return .{ .arenas = .{ .init(gpa), .init(gpa) } };
+            }
+
+            fn deinit(p: *Pictures) void {
+                for (&p.arenas) |*arena| arena.deinit();
+            }
+
+            /// A copy of `shown`, the picture after `last`, which it may let go of but where it is
+            /// the one checked.
+            fn keep(p: *Pictures, last: ?*const Shown, shown: *const Shown) Allocator.Error!*const Shown {
+                if (last != null and last == p.checked) p.in ^= 1;
+                const arena = &p.arenas[p.in];
+                _ = arena.reset(.retain_capacity);
+                const a = arena.allocator();
+                const copy = try a.create(Shown);
+                copy.* = typed.clone(a, shown.*);
+                return copy;
+            }
+
+            /// A check sees `last`: the picture the check before saw, where `last` is newer; null
+            /// at the first check, and where no picture came since.
+            fn checking(p: *Pictures, last: ?*const Shown) ?*const Shown {
+                const before = p.checked;
+                p.checked = last;
+                return if (before == last) null else before;
+            }
+        };
+
         pub const Session = struct {
             sim: *Simulator,
             io: std.Io,
@@ -7249,8 +7319,8 @@ pub fn Simulation(comptime M: type) type {
             /// Holds the history and what the session keeps of its messages and decisions.
             arena: ArenaAllocator,
             history: std.ArrayList(HistoryEntry) = .empty,
-            /// Holds `last`.
-            last_arena: ArenaAllocator,
+            /// Holds `last`, and the picture the check before saw.
+            pictures: Pictures,
             /// What the last shown event showed: what the session chooses among.
             last: ?*const Shown = null,
             /// The session's messages whose answer did not come, oldest first.
@@ -7339,7 +7409,7 @@ pub fn Simulation(comptime M: type) type {
                     .world = world,
                     .features_seed = sim.seed,
                     .arena = .init(sim.gpa),
-                    .last_arena = .init(sim.gpa),
+                    .pictures = .init(sim.gpa),
                 };
             }
 
@@ -7350,7 +7420,7 @@ pub fn Simulation(comptime M: type) type {
                 s.ran.deinit(gpa);
                 s.handed.deinit(gpa);
                 s.stopped.deinit(gpa);
-                s.last_arena.deinit();
+                s.pictures.deinit();
                 s.arena.deinit();
             }
 
@@ -7622,13 +7692,7 @@ pub fn Simulation(comptime M: type) type {
                 const sim = s.sim;
                 s.seen += 1;
                 _ = sim.scratch.reset(.retain_capacity);
-                if (event == .shown) {
-                    _ = s.last_arena.reset(.retain_capacity);
-                    const a = s.last_arena.allocator();
-                    const copy = try a.create(Shown);
-                    copy.* = typed.clone(a, event.shown.*);
-                    s.last = copy;
-                }
+                if (event == .shown) s.last = try s.pictures.keep(s.last, event.shown);
                 try s.answer(event, number);
                 if (event == .failed)
                     return sim.violate("the machine failed: {t} — {s}", .{ event.failed.reason, event.failed.cause });
@@ -7741,7 +7805,7 @@ pub fn Simulation(comptime M: type) type {
             fn checkNow(s: *Session, calls: []const Rt.InTurn) Err!void {
                 defer s.sim.not_run = null;
                 try s.record(.{ .check = .{ .settled = s.sim.settled() } });
-                try s.sim.check(s.last, calls);
+                try s.sim.check(s.pictures.checking(s.last), s.last, calls);
             }
 
             /// Chooses messages (`Simulator.pickOne`) until one leads to an event for sure, the
@@ -9247,8 +9311,10 @@ pub fn Simulation(comptime M: type) type {
 
             /// The hook `name` of `World.VTable`, which gives the scheduler a turn, runs the hook of
             /// `inner` with its world in place of the `*anyopaque` it is handed, and gives the
-            /// scheduler a turn again.
+            /// scheduler a turn again. `checkStep` takes no turn: it reads and chooses nothing, so
+            /// a world that declares it takes the course of one that does not.
             fn Forward(comptime name: []const u8) type {
+                const turns = comptime !std.mem.eql(u8, name, "check_step");
                 const Hook = @typeInfo(@FieldType(World.VTable, name)).pointer.child;
                 const info = @typeInfo(Hook).@"fn";
                 const Out = info.return_type.?;
@@ -9263,8 +9329,8 @@ pub fn Simulation(comptime M: type) type {
                 return struct {
                     fn forward(args: std.meta.ArgsTuple(Hook)) Out {
                         const t: *const Turned = @ptrCast(@alignCast(args[self]));
-                        t.scheduled.turn();
-                        defer t.scheduled.turn();
+                        if (turns) t.scheduled.turn();
+                        defer if (turns) t.scheduled.turn();
                         var inner = args;
                         inner[self] = t.inner.ptr;
                         return @call(.auto, @field(t.inner.vtable, name), inner);
@@ -9622,7 +9688,7 @@ pub fn Simulation(comptime M: type) type {
             sim.listen();
             var again: Replay = .{
                 .sim = &sim,
-                .last_arena = .init(gpa),
+                .pictures = .init(gpa),
                 .checks = how.checks,
                 .renumber = renumber,
                 .hides = how.hides,
@@ -9630,7 +9696,7 @@ pub fn Simulation(comptime M: type) type {
             };
             // The violation holds the entries as the replay sent them, with the ids it handed out.
             const recorded = if (renumber) |n| n.out else history;
-            defer again.last_arena.deinit();
+            defer again.pictures.deinit();
             // The messages of the history are recorded as a log, which the replay is replayed
             // through once it kept every invariant, as the session was (`Options.replay_log`).
             var logged: Logged = .init(gpa, core.runtime.recorder);
@@ -10017,7 +10083,8 @@ pub fn Simulation(comptime M: type) type {
         /// The replay of the history of a hosted session.
         const Replay = struct {
             sim: *Simulator,
-            last_arena: ArenaAllocator,
+            /// Holds `last`, and the picture the check before saw.
+            pictures: Pictures,
             /// What the last shown event showed.
             last: ?*const Shown = null,
             /// The seed of the session.
@@ -10085,12 +10152,7 @@ pub fn Simulation(comptime M: type) type {
                             .written => |out| out[r.at - 1].message.check = .of(led),
                         }
                         try sim.ledHosted(ev, started, r.last);
-                        if (ev == .shown) {
-                            _ = r.last_arena.reset(.retain_capacity);
-                            const copy = try r.last_arena.allocator().create(Shown);
-                            copy.* = typed.clone(r.last_arena.allocator(), ev.shown.*);
-                            r.last = copy;
-                        }
+                        if (ev == .shown) r.last = try r.pictures.keep(r.last, ev.shown);
                         if (message.own) |own| if (!own.between) try judge(sim, own.sent, ev);
                         if (ev == .failed) {
                             const failed = ev.failed;
@@ -10161,7 +10223,7 @@ pub fn Simulation(comptime M: type) type {
                     .check => |c| {
                         defer sim.not_run = null;
                         sim.waits = !c.settled;
-                        try sim.check(r.last, rt.calls(a));
+                        try sim.check(r.pictures.checking(r.last), r.last, rt.calls(a));
                     },
                 }
             }

@@ -807,8 +807,9 @@ notebook, or a menu-bar action used while a context menu is open.
   from the world's state and nothing at random (**Scripts**, default none), `post` (**Sources**,
   default nothing), `ended`, `left` (**What a failure left**), `begin` (**A world that behaves at
   random**), `candidates` (**Payloads**, default a value made from the type), `calls`,
-  `check`, the project's invariants, handed the last event with every window, and `measures`
-  with `growth` (**A cost that grows**, default nothing measured).
+  `check`, the project's invariants, handed the last event with every window, `checkStep`, its
+  properties of a step (**A property of a step**), and `measures` with `growth` (**A cost that
+  grows**, default nothing measured).
   `post(arena, source, request, random)` hands back what a run that is on posts, or nothing; a
   `post` that declares `run: u64` before `random` is handed the id of the run it posts for too,
   as a world that holds what reached the core needs where several runs of a source are on.
@@ -821,6 +822,22 @@ notebook, or a menu-bar action used while a context menu is open.
   runtime and not the app core. What it needs to know of the calls, the world keeps from
   `calls(held)`, which is handed the calls the runtime holds, each with where it is in the turn
   of its subject, at each event; the world copies what it keeps of them.
+- **A property of a step.** A world may declare `checkStep(sim, before, after, problems)`, which
+  is handed the picture its check saw before and the one it sees now, each a `Shown` with every
+  window and the view model of every open view. It runs after the world's `check`, wherever that
+  runs on a picture newer than the one before: after every event that shows one, at the
+  session's end, and in a replay of a history and its shrinking, where the history's checks are;
+  not at the first check, which has nothing before it. Its problems are a violation as a check's
+  are. Several messages may come between two checks, each a step of the app's; `before` and
+  `after` span them all, and a property says what may change over any number of them. A session
+  and a replay keep the two pictures in two arenas that take turns (`Pictures`): a picture shown
+  goes into the arena of the last one, but where that is the one checked, which stays until the
+  check after. `checkStep` reads and chooses nothing, and takes no turn of a scheduler, so a
+  session takes the same course with it as without; its name is not `step`, the app core's hook,
+  as one type may be both. "Always" is a check, "next" is a `checkStep`, and what
+  holds "eventually" holds once the app is settled, at `sim.quiet()`, or as the session ends
+  (Bombadil's specification language, its idea and not its names). `test/world_step_test.zig`
+  holds a page turned to be the one before, one more or one less.
 - **A cost that grows.** A world may declare `measures`, each a `uim.sim.Measure(T)`: a name, a
   function that reads a number of the world and what it holds, such as the bytes its app core
   holds or the work the last event took, and a second number it is held against, of what the
@@ -1054,17 +1071,18 @@ seed gives (**On a scheduler**, below):
   `sim.quiet()` true while the runtime holds no call and every message the session sent was
   handled, and the app has not finished; `sim.settled()` says that every message was handled,
   which a world reads where the core gets what its `disturb` or `post` gave after the world
-  gave it. The answer to a message of the session's is held where no other event came between
+  gave it; after it, the world's `checkStep`, where a picture came since the check before (**A
+  property of a step**). The answer to a message of the session's is held where no other event came between
   the one it was chosen on and its own, as nothing else was handled between: an action
   available is taken, and a message a correct shell would not send is refused as it must be,
   but for a submit its form refuses. No `failed` event; the quit that ends it finishes, with
   no call held, and at its `finished` the world's `check` runs once more, on the last shown
-  event, beside a call that ended in `Internal` or whose request changed in the last message;
-  nothing leaks; and on real threads under `-Dsanitize-thread`, no data race. On real threads
-  it does not promise the same course twice. It never has two executors at work at once; its
-  violation is made shorter by replays of its history (**Made shorter**, below). A point the
-  maker names as one no round can
-  reach (`never`) is a violation where it is reached, in a session and in its replay.
+  event, and its `checkStep` where that is newer than the picture checked before, beside a call
+  that ended in `Internal` or whose request changed in the last message; nothing leaks; and on
+  real threads under `-Dsanitize-thread`, no data race. On real threads it does not promise the
+  same course twice. It never has two executors at work at once; its violation is made shorter
+  by replays of its history (**Made shorter**, below). A point the maker names as one no round
+  can reach (`never`) is a violation where it is reached, in a session and in its replay.
 - **Its points.** A session counts the points it reaches (`PointSet`; `Course.reached`, and
   `simulateHostedCounting`, which adds them to a set), of every kind an exploration counts,
   each in one place, under the lock:

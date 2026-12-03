@@ -39,10 +39,11 @@ makes a fresh core and world, starts a `Host` on them, and plays the person and 
 - **What it holds.** After every event: the generic invariants, which hold for every machine (an
   action offered is taken, none is both offered and withheld, the machine never fails, no call
   ends in `Internal`, no call's request changes while the call runs, the views of an event are
-  the open views, …), and the world's `check`. At every message the runtime refuses, whoever sent
-  it and whether the shell hears of the refusal or not: the picture the runtime holds is the last
-  one shown, value for value, but that a refused edit counts in its form's `edits`. An app core
-  whose hook changes its model as the runtime refuses a message is named at that message.
+  the open views, …), the world's `check`, and its `checkStep` from the picture the check before
+  saw, where a picture came since. At every message the runtime refuses, whoever sent it and
+  whether the shell hears of the refusal or not: the picture the runtime holds is the last one
+  shown, value for value, but that a refused edit counts in its form's `edits`. An app core whose
+  hook changes its model as the runtime refuses a message is named at that message.
 - **How it ends.** At the `finished` that follows a quit, its own once its budget of messages is
   sent, where the world's `check` runs once more, on the last shown event, and what the last
   message ended is held: no call ended in `Internal`, and no request changed. A session that kept
@@ -181,6 +182,14 @@ The hooks a world may declare, each typed per effect, error or source as an app 
   was handled, but not once the app finished, where `shown` is the last event before the end;
   `sim.settled()` while every message was handled, and `sim.rt` is the runtime, whose
   `state()` a check may read. Each problem is a line, `problems.add(fmt, args)`.
+- **`checkStep(sim, before, after, problems) !void`**: the project's properties of a step, which
+  hold of two pictures: `before` is the one the check before saw, `after` the one this check sees,
+  each as `check` gets it. It runs after `check`, wherever a check sees a picture newer than the
+  one before: after an event that shows one, at the session's end, and in a replay of a history
+  and its shrinking, where the history's checks are; not at the first check, which has nothing
+  before it. Several messages may come between two checks, so a property says what may change
+  over any number of them: a page turned is the one before, one more or one less. It reads and
+  chooses nothing, and a session takes the same course with it as without.
 - **`disturb(arena, random) !S.Disturbed`**: changes the world from outside, as another program
   does, and says what the core is told: `.unchanged`, `.changed` for a change it is told nothing
   of, or `.notified` with a notification of a kind no source posts.
@@ -220,7 +229,9 @@ violation, but in `execute`, where it fails the effect.
 order the messages came in. The shelf's three: no write leaves out a book the file held; the file
 holds only titles a book takes; and once nothing is in flight, a shelf that was read shows what
 the file holds. The third reads the live state, and holds only at `sim.quiet()`, since a write in
-flight has changed the file and not yet the model, or the model and not yet the file.
+flight has changed the file and not yet the model, or the model and not yet the file. What holds
+of the picture before and the one after, such as a list a failed read leaves as it was shown, is
+a `checkStep`; what holds once the app is settled, a check holds at `sim.quiet()`.
 
 ## 3. The maker
 
