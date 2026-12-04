@@ -725,6 +725,58 @@ test "an effect of a replaced call ends at its step; one of a step it left is st
     try expectStrings(&.{"2 Net.Fetch"}, s.asked());
 }
 
+test "a newer call replaces an older one of its subject, and none of another" {
+    const s = try Session.create();
+    defer s.destroy();
+    // Two looks of two folders: neither replaces the other, and each result is handed to its step.
+    _ = s.rt.send(.look, .{ .path = "a" }, null);
+    var ev = try shown(s.rt.send(.look, .{ .path = "b" }, null));
+    try expectStrings(&.{ "1 Disk.Scan", "2 Disk.Scan" }, s.asked());
+    try expectEqual(0, s.core.told.items.len);
+    try expectEqual(2, ev.running.len);
+    try expect(s.rt.isInFlight(1) and s.rt.isInFlight(2));
+    _ = s.ok(1, .{ .@"Disk.Scan" = .{ .files = 4 } });
+    try expectEqual(4, s.core.files);
+    ev = try shown(s.ok(2, .{ .@"Disk.Scan" = .{ .files = 5 } }));
+    try expectEqual(5, s.core.files);
+    try expectEqual(0, ev.running.len);
+    try expectStrings(
+        &.{ "Op.Look first", "Op.Look first", "Op.Look Disk.Scan", "Op.Look Disk.Scan" },
+        s.core.log.items,
+    );
+    // Two of one folder beside one of another: the older of the folder is `Superseded`, and the
+    // other goes on.
+    _ = s.rt.send(.look, .{ .path = "a" }, null);
+    _ = s.rt.send(.look, .{ .path = "b" }, null);
+    try expectStrings(&.{ "3 Disk.Scan", "4 Disk.Scan" }, s.asked());
+    _ = s.rt.send(.look, .{ .path = "a" }, null);
+    try expectStrings(&.{"5 Disk.Scan"}, s.asked());
+    try expectStrings(&.{"Op.Look 3 Superseded"}, s.core.told.items);
+    try expect(!s.rt.isInFlight(3) and s.rt.isInFlight(4) and s.rt.isInFlight(5));
+    _ = s.ok(3, .{ .@"Disk.Scan" = .{ .files = 7 } });
+    try expectEqual(5, s.core.files);
+    _ = s.ok(4, .{ .@"Disk.Scan" = .{ .files = 8 } });
+    try expectEqual(8, s.core.files);
+    _ = s.ok(5, .{ .@"Disk.Scan" = .{ .files = 9 } });
+    try expectEqual(9, s.core.files);
+}
+
+test "a newer writer of another subject leaves an older one's turn as it is" {
+    const s = try Session.create();
+    defer s.destroy();
+    _ = s.rt.send(.peek, .{ .path = "a" }, null);
+    _ = s.rt.send(.peek, .{ .path = "b" }, null);
+    // Each holds the turn of its own folder.
+    try expectStrings(&.{ "1 Disk.Scan", "2 Disk.Scan" }, s.asked());
+    try expectEqual(.begun, s.rt.turnOf(1).?);
+    try expectEqual(.begun, s.rt.turnOf(2).?);
+    try expectEqual(0, s.core.told.items.len);
+    _ = s.ok(1, .{ .@"Disk.Scan" = .{ .files = 1 } });
+    try expectEqual(1, s.core.files);
+    _ = s.ok(2, .{ .@"Disk.Scan" = .{ .files = 2 } });
+    try expectEqual(2, s.core.files);
+}
+
 test "a newer reader replaces an older one, and begins beside its effect in flight" {
     const s = try Session.create();
     defer s.destroy();

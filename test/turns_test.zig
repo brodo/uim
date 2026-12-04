@@ -322,20 +322,22 @@ test "a newer call ends a replaced one whose step waits for its turn" {
     defer arena.deinit();
     _ = c.one().start();
     const w = try saveWaits(c);
-    // A note of `a` waits for the save, which holds `a`; the note of `b` it replaces holds its store.
+    // A note of `a` waits for the save, which holds `a`; the note of `b`, of another subject, is
+    // not replaced by it, and holds its store.
     _ = try shown(c.one().send(.note, .{ .doc = .a }, null));
     try expectEqual(0, c.runtime.takeStarted().len);
-    _ = try shown(c.one().send(.save, .{ .doc = .b }, null));
-    // It had no effect in flight, so nothing is left of it, and the note of `a` begins: its store
-    // waits for the turn, which the replaced note's store holds.
+    _ = try shown(c.one().send(.save, .{ .doc = .a }, null));
+    // The newer save replaces the one of `a`, which had no effect in flight, so nothing is left of
+    // it, and the note of `a` begins: its store waits for the turn, which the note of `b` holds.
     try expectEqual(null, c.runtime.turnOf(w.save));
     try expect(!c.runtime.awaits(w.save));
     try expectEqual(0, c.runtime.takeStarted().len);
     const calls = c.runtime.calls(arena.allocator());
     try expectEqual(3, calls.len);
-    try expectEqual(Rt.Turn.draining, calls[0].turn);
+    try expectEqual(Rt.Turn.begun, calls[0].turn);
+    try expect(calls[0].effect_turn.?.holds);
     try expect(!calls[1].effect_turn.?.holds);
-    // The newer save writes `b`, which the replaced note holds until its store ends.
+    // The newer save writes `a`, which the note of `a` holds.
     try expectEqual(Rt.Turn.waiting, calls[2].turn);
 }
 

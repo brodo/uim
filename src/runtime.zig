@@ -1123,7 +1123,7 @@ pub fn Runtime(comptime M: type) type {
             /// - `applyError(comptime op, call: Call(op), err) void`: an error of a call that no
             ///   `step` saw: `Busy`, when the slot is taken and the call is not prepared, the
             ///   error `prepare` failed the call with, which a hook that only reads could not
-            ///   keep, `Superseded`, when a newer call replaced it, and `Cancelled`, for a call
+            ///   keep, `Superseded`, when a newer call of its subject replaced it, and `Cancelled`, for a call
             ///   that waited for its subject before its first step when its window closed or
             ///   the app quit. `call.kept` is what a replaced call kept, which the runtime frees.
             /// - `onProgress(comptime op, call: Call(op), data: M.StepProgress(op)) void`.
@@ -4408,6 +4408,13 @@ pub fn Runtime(comptime M: type) type {
             return typed.eql(a, b orelse return false);
         }
 
+        /// Are two calls of one operation of one subject? The calls of an
+        /// operation without a subject are all of none.
+        fn oneSubject(a: ?M.Subject, b: ?M.Subject) bool {
+            const of_a = a orelse return b == null;
+            return sameSubject(of_a, b);
+        }
+
         /// Does another call's step hold `taken`, its effect in flight, or wait for it? Every
         /// step that waits asked before `box`'s, which asks now.
         fn effectTurnTaken(rt: *Self, taken: M.Turn, box: *const Box) bool {
@@ -4863,7 +4870,7 @@ pub fn Runtime(comptime M: type) type {
                         // they were made before this one; where one of them ends, what it leads
                         // to is done, and this call goes on, unless it failed or finished the
                         // session.
-                        if (rt.replaceCalls(op, call.id)) {
+                        if (rt.replaceCalls(op, call.id, box.request.subject)) {
                             const begun = try rt.beginWaiting();
                             if (over(begun)) return begun;
                         }
@@ -4902,19 +4909,22 @@ pub fn Runtime(comptime M: type) type {
             }
         }
 
-        /// The latest call of a concurrent operation wins: each older one of
-        /// `op` but a task's ends with `Superseded` and takes no further
-        /// step. One with an effect in flight is kept until that effect ends:
+        /// The latest call of a concurrent operation wins over the calls of
+        /// its subject: each older one of `op` and of `subject` but a task's
+        /// ends with `Superseded` and takes no further step. Of an operation
+        /// without a subject, every call is of none, so each older one does.
+        /// One with an effect in flight is kept until that effect ends:
         /// a writer holds the turn of its subject until then, and the effect
         /// the turn it takes. One whose step waits for that turn ends at once,
         /// and with it its hold on its subject: true if one did.
-        fn replaceCalls(rt: *Self, op: M.Operation, newer: u64) bool {
+        fn replaceCalls(rt: *Self, op: M.Operation, newer: u64, subject: ?M.Subject) bool {
             const a = rt.scratch.allocator();
             var freed_subject = false;
             var i: usize = 0;
             while (i < rt.background.count()) {
                 const old = rt.background.values()[i];
-                if (old.request.call.op != op or old.request.call.task != null) {
+                const of_it = old.request.call.op == op and oneSubject(subject, old.request.subject);
+                if (!of_it or old.request.call.task != null) {
                     i += 1;
                     continue;
                 }

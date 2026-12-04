@@ -975,7 +975,8 @@ last step.
   .{ .name = .@"Op.Sync", .then = .back, .keeps_of = @import("kept.zig").Of, … },
   ```
 - `subject`: `true` means the call names what it acts on (its `subject` hook, [hooks.md](hooks.md)): a value of the
-  machine's `subject` type. Without it the call has none
+  machine's `subject` type. Without it the call has none. A newer call of a concurrent operation
+  replaces an older one of its subject only (section 5)
 - `reads`: `true` means a call of it only reads its subject: it takes no turn of its subject
   (below). Only an operation with a subject reads one
 - `effects`: The names of the effects its `step` may ask for, each once
@@ -1024,8 +1025,8 @@ effect never shows on one the call asked for after it; one of a step it has not 
 a writer that has begun waits for it to end before its first step is asked for, so no other
 writer's effect comes between two steps of one call. The writers of a subject begin in the order
 they were made, and a call without a subject waits for none. A concurrent writer that a newer
-call replaced takes no further step, but holds the turn of its subject until its effect in flight
-ends. The runtime compares subjects by their values, so a subject is made of values that can be
+call of its subject replaced takes no further step, but holds the turn of its subject until its
+effect in flight ends. The runtime compares subjects by their values, so a subject is made of values that can be
 compared, and copied: the runtime copies a call's subject into the call's arena when the call is
 made, so what the app core names it by may change after.
 
@@ -1035,8 +1036,8 @@ waits for it. Its effects may run while a writer of its subject is half done, an
 handed to `step` whenever it arrives: what it read may be a state between two steps of a writer.
 The app core makes its readers fit that, by naming what they read so that the answer doesn't
 change, or by dropping or setting right what a half-done state brought; a writer's own steps are
-the place for the latter. Latest wins for a reader as for any concurrent call: the newer one
-begins at once, beside the effect of the one it replaced, which holds nothing. A reader is listed
+the place for the latter. Latest wins for a reader as for any concurrent call: the newer one of
+its subject begins at once, beside the effect of the one it replaced, which holds nothing. A reader is listed
 in `running` as any call; it leaves the view as it is, blocked while a blocking writer runs, and
 a blocking reader blocks it as any blocking call does.
 
@@ -1227,9 +1228,11 @@ An operation's `mode` says what the machine does while its call runs, whatever s
   no target; while it
   runs the app decides to quit (section 10), and its question opens over the window, a call that
   blocks it among it, as the question of a blocking call that asks does.
-- **Latest wins.** Starting a concurrent operation again replaces its call in flight, which
-  takes no further step: the outcome of its effect in flight is not handed to `step`. Calls
-  made by tasks aren't replaced.
+- **Latest wins, of one subject.** Starting a concurrent operation again replaces its call in
+  flight of the same subject, which takes no further step: the outcome of its effect in flight
+  is not handed to `step`. A call of another subject goes on to its end, and its outcome is
+  handed to `step`. The calls of an operation without a subject are all of none, so a newer one
+  replaces each older one. Calls made by tasks aren't replaced.
 - **Errors at once.** An error `prepare` returns, and one `step` answers with at the first step
   of a call that begins when it is made, follow the error route at once in every mode.
 - **`Busy`.** A blocking or detached operation that is reached while the slot is taken, as an

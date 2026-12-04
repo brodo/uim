@@ -101,7 +101,8 @@ The API of each part is described at the top of its file and on its declarations
   of an operation in its window, offered while one is there to cancel (`.cancelOf`), a dialog
   the model opens over whatever a window shows where its condition holds, and closes once it
   stops holding (`opens`), the calls of one
-  subject one after the other, the effects of one turn one at a time, in the order their steps
+  subject one after the other, a newer call of a concurrent operation replacing an older one of
+  its subject only, the effects of one turn one at a time, in the order their steps
   asked for them (`turns`, `Effect.turn`), the runs of the sources, turned on and off after
   each message by their condition and the requests the app core gives (`takeSources`), whose
   messages name

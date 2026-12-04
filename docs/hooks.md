@@ -322,7 +322,8 @@ pub fn subject(c: *const Core, arena: Allocator, comptime op: M.Operation, call:
 
 - Required where an operation has `subject = true`.
 - What the call acts on, of the machine's `subject` type: the calls of one subject that write it
-  run one at a time (ui-machine-format.md, section 5). Called once `call.request` is made.
+  run one at a time, and a newer call of a concurrent operation replaces an older one of its
+  subject only (ui-machine-format.md, section 5). Called once `call.request` is made.
 - The runtime copies what it returns into the call's arena, as it copies the call's payload and
   params, so a subject may point into the model.
 
@@ -358,8 +359,9 @@ pub fn applyError(c: *Core, comptime op: M.Operation, call: Rt.Call(op), err: M.
 - Optional.
 - An error of a call that no `step` saw: `Busy`, when the slot was taken and the call was not
   prepared; the error `prepare` failed the call with, which a reading hook could not keep;
-  `Superseded`, when a newer call of a concurrent operation replaced it; and `Cancelled`, for a
-  call that waited for its subject before its first step when its window closed or the app quit.
+  `Superseded`, when a newer call of a concurrent operation and of its subject replaced it; and
+  `Cancelled`, for a call that waited for its subject before its first step when its window
+  closed or the app quit.
 
 **`onProgress`**
 

@@ -1552,7 +1552,7 @@ test "a detached failure follows its error route when it arrives" {
     try expectEqual(.Rejected, ev.@"error".?.name);
 }
 
-test "the latest concurrent request wins, and its outcome never navigates" {
+test "the latest concurrent request of an operation without a subject wins, and its outcome never navigates" {
     const s = try Modes.create();
     defer s.destroy();
     _ = s.rt.start();

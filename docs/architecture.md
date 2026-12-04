@@ -1621,8 +1621,10 @@ The invariants live in two places:
     view's `requires` is, with its params and its window: one that doesn't is named with the
     view, `the relation syncedSignedIn doesn't hold in NotesView`. No two writers of one subject
     hold its turn at once, a writer waits only behind a writer of its subject, and a call that only reads its
-    subject never waits. No two effects of one turn are in flight at once, a step waits for its
-    turn only behind steps of the turn that asked before it, and every one is handed out once
+    subject never waits. Of the calls in flight that no task made, no two of one concurrent
+    operation are of one subject, or both of none. No two effects of one turn are in flight at
+    once, a step waits for its turn only behind steps of the turn that asked before it, and
+    every one is handed out once
     the turn is its. The session ends at the `finished` that follows its quit, with no call held.
     While a quit waits, no window and no app offers or withholds an action, no call can be
     cancelled and the views don't change; while the app decides, the same holds but of the call
@@ -2757,10 +2759,12 @@ It says what the machine does while its call runs, whatever steps the call takes
 - **One slot.** Blocking and detached operations share one slot, so two of them never run at
   once. The `actions` of a `Shown` event leave out every action that could start one while the
   slot is taken.
-- **Latest wins.** A newer call of a concurrent operation replaces an older one. Selecting
-  three notes in a row makes three load calls, and only the last result is applied. The app
-  core hears of each replaced call as the error `Superseded`, and the call takes no further
-  step.
+- **Latest wins, of one subject.** A newer call of a concurrent operation replaces an older one
+  of the same operation and the same subject. Selecting three notes of a notebook in a row makes
+  three load calls, and only the last result is applied; a load of another notebook, as another
+  window makes it, runs beside them to its end. The calls of an operation without a subject are
+  all of none, so a newer one replaces each older one. The app core hears of each replaced call
+  as the error `Superseded`, and the call takes no further step.
 - **One outcome.** An operation ends once, with the outcome of its last step. Its mode, `then`,
   its error routes, the one slot and latest-wins are the operation's and read no step.
 - **One table.** The runtime keeps the calls in flight, each under its id with its operation,

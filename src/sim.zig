@@ -5285,6 +5285,7 @@ pub fn Simulation(comptime M: type) type {
                 for (shown.running) |r| if (r.asking) |view| if (r.cancelling)
                     try problems.add("{t} #{d} asks with {t} while it is being cancelled", .{ r.op, r.id, view });
                 if (has_operations) try turns(calls, problems);
+                if (has_operations) try latestWins(calls, problems);
             }
 
             /// What the probe was told since the last check, which no event shows: a call that
@@ -5898,6 +5899,34 @@ pub fn Simulation(comptime M: type) type {
 
             fn reads(op: M.Operation) bool {
                 return tables.operations[@backingInt(op)].reads;
+            }
+
+            /// The latest call of a concurrent operation wins over the calls of its subject: of
+            /// the calls in flight that no task made, no two of one such operation have one
+            /// subject, or are both of none. Those of other subjects run side by side.
+            fn latestWins(calls: []const Rt.InTurn, problems: *Problems) Err!void {
+                for (calls, 0..) |c, i| {
+                    if (!replaceable(c)) continue;
+                    for (calls[i + 1 ..]) |other| {
+                        if (!replaceable(other) or other.request.call.op != c.request.call.op) continue;
+                        const one = if (c.request.subject) |s|
+                            typed.eql(s, other.request.subject orelse continue)
+                        else
+                            other.request.subject == null;
+                        if (one) try problems.add("{t} #{d} and #{d} are in flight, of one subject", .{
+                            c.request.call.op,
+                            c.request.call.id,
+                            other.request.call.id,
+                        });
+                    }
+                }
+            }
+
+            /// Is the call in flight, of a concurrent operation, and made by no task?
+            fn replaceable(c: Rt.InTurn) bool {
+                const call = &c.request.call;
+                const concurrent = tables.operations[@backingInt(call.op)].mode == .concurrent;
+                return c.turn != .draining and call.task == null and concurrent;
             }
 
             fn violate(sim: *Simulator, comptime fmt: []const u8, args: anytype) Err {
