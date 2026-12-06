@@ -11,5 +11,7 @@
         "src",
         "test",
         "bench",
+        "docs",
+        "examples",
     },
 }
