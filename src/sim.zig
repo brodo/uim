@@ -216,7 +216,7 @@ pub const Options = struct {
     /// finishes: past them, the session ends as a violation that names each call the runtime
     /// holds, its operation, its step and what it waits for, as a call that asks for one effect
     /// after another without end never lets the quit finish. It changes only a session that would
-    /// not have ended. The longest end of the library's sessions and GitDesk's is about 400
+    /// not have ended. The longest end of the library's sessions and an app's is about 400
     /// messages, mostly effects held in flight that are answered once the budget is sent.
     ending: usize = 10_000,
 

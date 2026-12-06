@@ -1058,7 +1058,7 @@ seed gives (**On a scheduler**, below):
   runtime holds, its operation, its step and what it waits for, an effect, the turn of one, a
   call of its subject or the person. The bound is of messages and not of time, which fails on a
   machine under load; it changes only a session that would not have ended, and draws nothing.
-  The longest end of the library's and GitDesk's sessions is about 400 messages, mostly the
+  The longest end of the library's and an app's sessions is about 400 messages, mostly the
   effects a session held in flight, answered once its budget is sent.
   `test/ending_test.zig` holds a call that never ends. With nothing to
   send and no call held, it quits; a machine where no action quits ends there, once the runtime
