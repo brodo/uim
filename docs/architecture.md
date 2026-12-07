@@ -1528,9 +1528,9 @@ the library's while it runs, by one compare and swap, with a function that write
   the third put of a session breaks, once for each kind, and expects the signal, Zig's panic
   line and the session's name on its standard error; `test/ends_in_session_panic.zig` is the
   same program with the panic handler in its root, which runs a session on real threads; and a
-  session on a scheduler whose world's third put needs more than its task's stack (`overflow`)
-  ends by the abort of Zig's message of the fault at the page that guards the stack, with its
-  session named. They run
+  session on a scheduler whose world's third put needs more than its task's stack (`overflow`),
+  in frames smaller than a page so that none passes over the page that guards it, ends by the
+  abort of Zig's message of the fault at that page, with its session named. They run
   where assertions are on (`Debug`, `ReleaseSafe`), and the kinds on a scheduler, a round of
   `exploreScheduled` among them, where the target has one. A session on real threads and a round
   of an exploration run once more keeping their histories in a directory of the build's; a

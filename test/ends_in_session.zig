@@ -11,8 +11,9 @@
 //!
 //! `explored` runs an exploration of sessions through a host on a scheduler (`exploreScheduled`).
 //! `overflow` runs a session on a scheduler whose world's third put needs more than its task's
-//! stack, with the assertion off: it faults at the page that guards the stack's end, and the
-//! process ends by the abort that follows Zig's message of the fault.
+//! stack, in frames smaller than a page, with the assertion off: it faults at the page that
+//! guards the stack's end, and the process ends by the abort that follows Zig's message of the
+//! fault.
 //! With `<dir>`, `explored` and `threads` keep the history of their session in a file there as
 //! it goes (`Keep`), which the assertion leaves.
 //!
@@ -131,9 +132,13 @@ const Core = struct {
         return .{ .n = c.made };
     }
 
-    /// Calls itself in frames of 64 KiB until the stack ends.
+    /// Calls itself until the stack ends, in frames of half the smallest page: each frame begins
+    /// within a page of the one before, so the first that passes the stack's end writes into the
+    /// page that guards it, and nothing below it. A frame larger than the page begins below the
+    /// page, and a safe build fills it from there up: it writes whatever lies below the stack
+    /// before it faults, where the naming of the session may read.
     fn deeper(depth: usize) usize {
-        var frame: [64 * 1024]u8 = undefined;
+        var frame: [std.heap.page_size_min / 2]u8 = undefined;
         const lowest: *volatile u8 = &frame[0];
         lowest.* = @truncate(depth);
         return deeper(depth + 1) +% lowest.*;
