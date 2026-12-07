@@ -23,9 +23,8 @@ concurrency:
 jobs:
   test:
     runs-on: macos-26
-    # The suite takes 6 to 11 minutes on a Mac with eight cores; the runner has three, and builds
-    # from a cold cache. To be set from the time its first runs take.
-    timeout-minutes: 90
+    # The suite takes 9 minutes on the runner, which has three cores and builds from a cold cache.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
