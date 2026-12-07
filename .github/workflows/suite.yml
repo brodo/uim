@@ -1,0 +1,84 @@
+# The suite: `zig build test`, the tests of each part, the example app and the docs, with the
+# simulations at their fixed seeds. It runs on each push to main, and by hand. A newer push
+# cancels the run of the same branch that is still going. A run that fails says the seeds of
+# the simulation that failed in the job's summary, with the command that runs them again, and
+# keeps the run's log as an artifact: a violation prints its whole history there, and the
+# suite keeps no file of a history outside its temporary folders.
+#
+# It runs on a macOS runner GitHub hosts, on Apple silicon.
+name: Suite
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: suite-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-26
+    # The suite takes 6 to 11 minutes on a Mac with eight cores; the runner has three, and builds
+    # from a cold cache. To be set from the time its first runs take.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+
+      - name: Run the suite
+        id: suite
+        run: |
+          set -o pipefail
+          zig build test --color off 2>&1 | tee suite.log
+
+      - name: Say the seeds that failed
+        if: failure() && steps.suite.outcome == 'failure'
+        run: |
+          pattern='seed [0-9]+(,|:| missed| took)'
+          seeds=$(grep -oE "$pattern" suite.log | grep -oE '[0-9]+' | sort -un | paste -sd , - || true)
+          {
+            echo "## The suite failed"
+            echo
+            if [ -n "$seeds" ]; then
+              echo "A simulation failed at the seeds $seeds. Its seeds are fixed, so the run" \
+                "repeats: run it again in a checkout of $GITHUB_SHA by"
+              echo
+              echo '```'
+              echo "zig build test"
+              echo '```'
+              echo
+              echo "What it says of each seed that failed:"
+              echo
+              echo '```'
+              grep -E "$pattern" suite.log | head -n 20 || true
+              echo '```'
+            else
+              echo "No seed of a simulation failed: the log of the step before names the test" \
+                "that did. Run the suite again in a checkout of $GITHUB_SHA by"
+              echo
+              echo '```'
+              echo "zig build test"
+              echo '```'
+            fi
+            echo
+            echo "The artifact \`log\` holds the run's log, with the history of each violation."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the run's log
+        if: failure() && steps.suite.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: log
+          path: suite.log
+          if-no-files-found: warn
+          retention-days: 30

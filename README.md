@@ -287,6 +287,10 @@ The API of each part is described at the top of its file and on its declarations
 cd uim; zig build test
 ```
 
+A job of GitHub Actions, `.github/workflows/suite.yml`, runs it on each push to `main` and by
+hand, on a Mac GitHub hosts; a run that fails names the seeds of the simulation that failed in
+its summary, and keeps its log.
+
 `zig build bench` runs the benchmark, in Debug; `-Doptimize=` runs it in the mode it names, so
 it measures what an app costs in the mode the app is built in: `ReleaseSafe` keeps the library's
 assertions and Zig's safety checks, `ReleaseFast` leaves them out. `zig build shelf-tests` runs the tests of the
