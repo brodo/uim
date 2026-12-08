@@ -71,7 +71,8 @@
 //! `tried_values` combinations.
 //!
 //! A machine with a mistake doesn't compile: check.zig says what is wrong,
-//! and `unsaid` which reason of a condition no view can give.
+//! and `unsaid_problem` which reason of a condition no view can give. Each
+//! check runs under `quota`, which grows with the machine.
 //!
 //! What Zig asks of types built at compile time: an enum without names is
 //! written out, since `@Enum` can't build one, and a function the machine
@@ -903,8 +904,18 @@ pub fn Compiled(comptime d: def.Machine) type {
         /// compiled (digest.zig): a log names the machine it was recorded on by it.
         pub const digest: u64 = @import("digest.zig").of(@This());
 
-        /// What is wrong with the machine (check.zig), or null.
+        /// What is wrong with the machine (check.zig), or null. Each check is a declaration
+        /// of its own, so that each runs under its own `quota`; one runs where those before
+        /// it found nothing.
         pub const problem: ?[]const u8 = blk: {
+            if (shape_problem) |p| break :blk p;
+            if (texts_problem) |p| break :blk p;
+            if (words_problem) |p| break :blk p;
+            if (secret_problem) |p| break :blk p;
+            break :blk unsaid_problem;
+        };
+
+        const shape_problem: ?[]const u8 = blk: {
             @setEvalBranchQuota(quota);
             const types: check.Types = .{
                 .View = View,
@@ -916,47 +927,83 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .holds = condition_functions,
                 .kept = kept,
             };
-            if (check.problem(types, d, &tables)) |p| break :blk p;
-            if (check.texts(d, crossings.types())) |p| break :blk p;
-            if (check.fieldWords(d)) |p| break :blk p;
+            break :blk check.problem(types, d, &tables);
+        };
+
+        const texts_problem: ?[]const u8 = blk: {
+            @setEvalBranchQuota(quota);
+            break :blk check.texts(d, crossings.types());
+        };
+
+        const words_problem: ?[]const u8 = blk: {
+            @setEvalBranchQuota(quota);
+            break :blk check.fieldWords(d);
+        };
+
+        const secret_problem: ?[]const u8 = blk: {
+            @setEvalBranchQuota(quota);
             var seen: []const type = &.{};
             for (crossings.list) |c| if (check.ownSecret(c.at, c.T, &seen)) |p| break :blk p;
-            break :blk unsaid();
+            break :blk null;
         };
 
         /// A reason of a condition that no action is ever withheld for, or
         /// null: one it gives for no value of what it reads in any view
         /// where an action's `when` names it and can hold (`reasonsIn`).
-        fn unsaid() ?[]const u8 {
+        /// One pass over the actions: each `when` that names reasons is tried once, and
+        /// adds the reasons it gives to its condition's.
+        const unsaid_problem: ?[]const u8 = blk: {
             @setEvalBranchQuota(quota);
-            for (d.conditions, 0..) |cond, ci| if (cond.why) |W| {
+            var stands: [d.conditions.len]bool = @splat(false);
+            var given: [d.conditions.len][]const bool = undefined;
+            for (d.conditions, &given) |cond, *g| {
+                const count = if (cond.why) |W| @typeInfo(W).@"enum".field_names.len else 0;
+                const none: [count]bool = @splat(false);
+                g.* = &none;
+            }
+            for (tables.views, 0..) |v, vi| for (v.accepts) |*info| {
+                const owner = Owner.of(info);
+                const a = actionDef(owner, info.place);
+                const name = a.when orelse continue;
+                const ci = @backingInt(conditions.conditionOf(name));
+                if (d.conditions[ci].why == null) continue;
+                stands[ci] = true;
+                if (allTrue(given[ci])) continue;
+                const view: ?View = if (owner == .app) null else @fromBackingInt(vi);
+                const tried = conditions.trial(name, conditions.placeOf(owner), view, a.given orelse void);
+                given[ci] = either(given[ci], tried.given);
+            };
+            for (tables.app) |*info| {
+                const a = d.app[info.place];
+                const name = a.when orelse continue;
+                const ci = @backingInt(conditions.conditionOf(name));
+                if (d.conditions[ci].why == null) continue;
+                stands[ci] = true;
+                if (allTrue(given[ci])) continue;
+                given[ci] = either(given[ci], conditions.trial(name, .app, null, a.given orelse void).given);
+            }
+            for (d.conditions, stands, given) |cond, stood, g| if (cond.why) |W| {
                 const at = "conditions." ++ @tagName(cond.name);
-                const names = @typeInfo(W).@"enum".field_names;
-                var given: [names.len]bool = @splat(false);
-                var stands = false;
-                for (tables.views, 0..) |v, vi| for (v.accepts) |*info| {
-                    const owner = Owner.of(info);
-                    const name = actionDef(owner, info.place).when orelse continue;
-                    if (@backingInt(conditions.conditionOf(name)) != ci) continue;
-                    stands = true;
-                    const view: ?View = if (owner == .app) null else @fromBackingInt(vi);
-                    const G = actionDef(owner, info.place).given orelse void;
-                    const tried = conditions.trial(name, conditions.placeOf(owner), view, G);
-                    for (&given, tried.given) |*all, here| all.* = all.* or here;
-                };
-                for (tables.app) |*info| {
-                    const name = d.app[info.place].when orelse continue;
-                    if (@backingInt(conditions.conditionOf(name)) != ci) continue;
-                    stands = true;
-                    const tried = conditions.trial(name, .app, null, d.app[info.place].given orelse void);
-                    for (&given, tried.given) |*all, here| all.* = all.* or here;
-                }
-                if (!stands) return at ++ ": it names its reasons, but no action's `when` names it, " ++
+                if (!stood) break :blk at ++ ": it names its reasons, but no action's `when` names it, " ++
                     "so no action is withheld for one";
-                for (given, names) |g, why| if (!g) return at ++ ": it gives the reason " ++ why ++
+                for (g, @typeInfo(W).@"enum".field_names) |yes, why| if (!yes) break :blk at ++
+                    ": it gives the reason " ++ why ++
                     " for no value of what it reads, in any view where an action's `when` names it and can hold";
             };
-            return null;
+            break :blk null;
+        };
+
+        fn allTrue(comptime flags: []const bool) bool {
+            for (flags) |f| if (!f) return false;
+            return true;
+        }
+
+        /// Each flag of `a` or of `b`, at its place.
+        fn either(comptime a: []const bool, comptime b: []const bool) []const bool {
+            var out: [a.len]bool = undefined;
+            for (&out, a, b) |*o, x, y| o.* = x or y;
+            const done = out;
+            return &done;
         }
 
         const tables: m.Tables = blk: {
@@ -1822,10 +1869,14 @@ pub fn Compiled(comptime d: def.Machine) type {
                     if (related(name, place, top, G, under)) |t| return t;
                 };
                 const types = @typeInfo(@TypeOf(function(name))).@"fn".param_types;
+                // The type each variable is tried with, found once: each combination below
+                // takes a value of it.
+                var tried: [c.reads.len]type = undefined;
                 var counts: [c.reads.len]usize = undefined;
                 var total: usize = 1;
-                for (c.reads, types, &counts) |r, P, *n| {
-                    n.* = if (r.of == .view) 1 else valueCount(Tried(r, P, place, top, G)) orelse return untried;
+                for (c.reads, types, &tried, &counts) |r, P, *T, *n| {
+                    T.* = if (r.of == .view) void else Tried(r, P, place, top, G);
+                    n.* = if (r.of == .view) 1 else valueCount(T.*) orelse return untried;
                     total *= n.*;
                     if (total > tried_values) return untried;
                 }
@@ -1834,8 +1885,8 @@ pub fn Compiled(comptime d: def.Machine) type {
                 for (0..total) |combination| {
                     var args: Args(name, place, view, G) = undefined;
                     var rest = combination;
-                    for (c.reads, types, counts, 0..) |r, P, n, i| {
-                        args[i] = if (r.of == .view) top else valueAt(Tried(r, P, place, top, G), rest % n);
+                    for (c.reads, tried, counts, 0..) |r, T, n, i| {
+                        args[i] = if (r.of == .view) top else valueAt(T, rest % n);
                         rest /= n;
                     }
                     const said = @call(.auto, function(name), args);
@@ -2516,7 +2567,16 @@ pub fn Compiled(comptime d: def.Machine) type {
 
         // ---- what the declarations above are built from ----
 
-        const quota = 100_000_000;
+        /// The backwards branches each declaration above may take at compile time. Its
+        /// checks grow with the machine, and so does the quota: a floor for a small
+        /// machine, and a share for each view, action, condition and operation, generous
+        /// enough that a machine that grows by a view keeps compiling.
+        const quota: u32 = blk: {
+            @setEvalBranchQuota(10_000_000);
+            var size: u64 = d.views.len + d.global.len + d.app.len + d.conditions.len + d.operations.len;
+            for (d.views) |v| size += v.actions.len;
+            break :blk @intCast(@min(std.math.maxInt(u32), 100_000_000 + size * 250_000));
+        };
 
         const error_names: []const []const u8 = blk: {
             @setEvalBranchQuota(quota);
