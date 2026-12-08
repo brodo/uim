@@ -188,7 +188,8 @@ pub const Window = struct {
 /// Where to go next: `.to(.Name)` for a view, a route or an operation,
 /// `.back`, `.home`, `.stay`, `.quit`, `.replace(.Name)`, or a target of the
 /// windows: `.open(.Kind)`, `.openAt(.Kind, target)`, `.openEach(.Kind)`,
-/// `.reopen(.Kind)`, `.reopenWith(.Kind)` and `.close`; as the `do` of
+/// `.openWith(.Kind, target)`, `.reopen(.Kind)`, `.reopenWith(.Kind)` and
+/// `.close`; as the `do` of
 /// an action of a view an operation asks with, `.answer` and `.cancel`; and,
 /// as the `do` of any other action, `.cancelOf(.Op, target)`.
 pub const Target = struct {
@@ -201,6 +202,7 @@ pub const Target = struct {
         open,
         open_at,
         open_each,
+        open_with,
         reopen,
         reopen_with,
         close,
@@ -213,7 +215,7 @@ pub const Target = struct {
     name: ?Name = null,
     /// Close the top view unless it is a main view, then continue with `name`.
     replaces: bool = false,
-    /// Where `.openAt` goes on in the window, and where `.cancelOf` goes on.
+    /// Where `.openAt` and `.openWith` go on in the window, and where `.cancelOf` goes on.
     at: ?*const Target = null,
 
     /// Close the top view. The bottom main view is never closed.
@@ -270,6 +272,18 @@ pub const Target = struct {
     /// its order: each that is not open begins at its kind's `start`.
     pub fn openEach(kind: Name) Target {
         return .{ .where = .open_each, .name = kind };
+    }
+
+    /// The window of `kind` with the params the app core's `reopens` reads
+    /// from the call that ended, brought to the front or opened at its kind's
+    /// `start`, and then on in it at `at`, with the call's context over the
+    /// window's params: at once where it was open, else once its start shows
+    /// a view; not where its slot is taken, its start ends at an error or it
+    /// closes first. The `then` of a blocking operation, its own or an
+    /// action's, and nothing else.
+    pub fn openWith(kind: Name, comptime at: Target) Target {
+        const held = at;
+        return .{ .where = .open_with, .name = kind, .at = &held };
     }
 
     /// The window the machine is in takes the params of the context, of

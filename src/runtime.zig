@@ -1044,9 +1044,10 @@ pub fn Runtime(comptime M: type) type {
             ///   is an `.openEach`.
             /// - `reopens(arena, comptime op, call: Call(op)) M.ReopensOf(op)`: the params the
             ///   window of a call of `op` takes once the call is done, where its `then` is a
-            ///   `.reopenWith`, read from what the call found: `call.request` and `call.kept`.
-            ///   They are of the kind the `.reopenWith` names, `M.reopenKindOf(op)`. It may be
-            ///   left out if no `then` is a `.reopenWith`.
+            ///   `.reopenWith`, or that of the window a `.openWith` opens or brings to the front,
+            ///   read from what the call found: `call.request` and `call.kept`. They are of the
+            ///   kind the target names, `M.reopenKindOf(op)`. It may be left out if no `then` is
+            ///   a `.reopenWith` or a `.openWith`.
             /// - `prepare(arena, comptime op, call: Call(op)) Prepared(op)`: the request of a
             ///   call, made once from the model, or the error that fails it at once. It changes
             ///   nothing: what a call changes when it starts, its first `step` changes. It may be
@@ -1937,7 +1938,7 @@ pub fn Runtime(comptime M: type) type {
         /// message function returns, the calls that asked for an effect in
         /// it, as `takeStarted` hands them out after it, and the runs of the
         /// sources it turned on and off, as `takeSources` does, and the
-        /// params each `.reopenWith` it met gave its window, in their order.
+        /// params each `.reopenWith` or `.openWith` it met gave its window, in their order.
         pub const Led = struct {
             event: Event,
             started: []const *const Request,
@@ -2034,14 +2035,15 @@ pub fn Runtime(comptime M: type) type {
         /// message at hand, which it is told what it led to after; null
         /// between two messages and without a recorder.
         heard_at: ?struct { started: usize, switched: usize } = null,
-        /// The params each `.reopenWith` of the message the recorder heard gave its window, in
-        /// `reopened_arena`, which the recorder is told with what the message led to.
+        /// The params each `.reopenWith` or `.openWith` of the message the recorder heard gave
+        /// its window, in `reopened_arena`, which the recorder is told with what the message led
+        /// to.
         reopened: std.ArrayList(M.Window) = .empty,
         reopened_arena: ArenaAllocator,
-        /// For a replay of a log: the params each `.reopenWith` the next message meets gives
-        /// its window, in their order, as the log recorded them, which the runtime takes in
-        /// place of asking the app core's `reopens`; one it meets beyond them is asked for. The
-        /// driver sets them before the message and clears them after it.
+        /// For a replay of a log: the params each `.reopenWith` or `.openWith` the next message
+        /// meets gives its window, in their order, as the log recorded them, which the runtime
+        /// takes in place of asking the app core's `reopens`; one it meets beyond them is asked
+        /// for. The driver sets them before the message and clears them after it.
         reopens_given: []const M.Window = &.{},
         /// The runs of the sources that are on, in the order they were
         /// turned on.
@@ -2196,6 +2198,10 @@ pub fn Runtime(comptime M: type) type {
             /// stands, by their place in the stack, in `answered_arena`. Forgotten with the
             /// live state.
             given: std.ArrayList(Given) = .empty,
+            /// Where an `.openWith` that opened it goes on once its start shows a view, in
+            /// `goes_on_arena`; null where none waits.
+            goes_on: ?GoesOn = null,
+            goes_on_arena: ArenaAllocator,
 
             /// The window as a hook is handed it.
             fn ref(w: *const Window) M.WindowRef {
@@ -4378,10 +4384,83 @@ pub fn Runtime(comptime M: type) type {
                     if (call.mode == .detached) return rt.snapshot();
                     const then = box.then_override orelse opDef(call.op).then;
                     if (then == .reopen_with) return rt.reopenWith(w, box, then.reopen_with);
-                    return rt.resolveTarget(w, then, call.action, call.payload, box.context, null, null, call.op);
+                    if (then == .open_with) return rt.openWith(w, box, then.open_with);
+                    const id: ?u64 = if (w) |of| of.id else null;
+                    const event = try rt.resolveTarget(
+                        w,
+                        then,
+                        call.action,
+                        call.payload,
+                        box.context,
+                        null,
+                        null,
+                        call.op,
+                    );
+                    return rt.wentOn(id, event);
                 },
                 .going => unreachable,
             }
+        }
+
+        /// The window `id` goes on where an `.openWith` that opened it left it to, once the event
+        /// of a message in it is `event`: where its start shows a view, its slot is free and no
+        /// close waits. Otherwise, and for no window, the event stays.
+        fn wentOn(rt: *Self, id: ?u64, event: Event) Broken!Event {
+            if (over(event)) return event;
+            const w = rt.openWindow(id orelse return event) orelse return event;
+            const goes = w.goes_on orelse return event;
+            if (w.slot.pending != null or w.closing or w.stack.len == 0) return event;
+            w.goes_on = null;
+            var at = windowContext(w);
+            typed.merge(&at, goes.context);
+            return rt.resolveTarget(w, goes.target, goes.action, goes.payload, at, null, null, goes.op);
+        }
+
+        /// The call of `box`, made in `in` or in no window for null, is done and goes on to an
+        /// `.openWith` of `o.kind`: the window with the params the app core's `reopens` reads
+        /// from what the call found, or those a replay gives, comes to the front or opens, as
+        /// `.open` opens one, and goes on at `o.target` there with the call's context over the
+        /// window's params: at once where it was open and its slot is free, else once its start
+        /// shows a view (`wentOn`). A window whose slot a call holds, or that is closing, follows
+        /// no target. A recorder is told the params, as of a `.reopenWith`.
+        fn openWith(rt: *Self, in: ?*Window, box: *const Box, o: m.Target.OpenAt) Broken!Event {
+            const call = &box.request.call;
+            Always.at(.reopening_call_blocks, call.mode == .blocking and box.turn != .draining);
+            const params = if (rt.reopens_given.len != 0) given: {
+                const first = rt.reopens_given[0];
+                rt.reopens_given = rt.reopens_given[1..];
+                break :given first;
+            } else rt.app.vtable.reopens(rt.scratch.allocator(), rt.app.ptr, box);
+            const kind = toEnum(M.WindowKind, o.kind);
+            if (std.meta.activeTag(params) != kind)
+                return rt.broken(print(rt.scratch.allocator(), "{t} opens a window of another kind", .{call.op}));
+            if (rt.recorder != null) {
+                must(rt.reopened.append(rt.gpa, typed.clone(rt.reopened_arena.allocator(), params)));
+            }
+            var of_window: M.Context = .{};
+            typed.merge(&of_window, params);
+            const opened = try rt.openKind(in, kind, of_window, true);
+            const w = opened.w;
+            if (opened.new) {
+                // It goes on once its start shows a view: what the call held is copied, as the
+                // call's arena goes with it.
+                _ = w.goes_on_arena.reset(.free_all);
+                const ga = w.goes_on_arena.allocator();
+                w.goes_on = .{
+                    .target = o.target.*,
+                    .context = typed.clone(ga, box.context),
+                    .action = call.action,
+                    .payload = typed.clone(ga, call.payload),
+                    .op = call.op,
+                };
+                const id = w.id;
+                const started = try rt.beginWindow(w);
+                return rt.wentOn(id, started);
+            }
+            if (w.slot.pending != null or w.closing) return rt.snapshot();
+            var at = windowContext(w);
+            typed.merge(&at, box.context);
+            return rt.resolveTarget(w, o.target.*, call.action, call.payload, at, null, null, call.op);
         }
 
         /// Does a writer of `box`'s subject hold the turn, or wait for it from
@@ -4505,6 +4584,8 @@ pub fn Runtime(comptime M: type) type {
             payload: M.Payload,
             context: M.Context,
         ) Broken!Event {
+            // An error in a window ends where an `.openWith` that opened it was to go on.
+            if (in) |w| w.goes_on = null;
             const slot = rt.slotOf(in);
             slot.setError(.{ .op = op, .name = err.name, .cause = err.cause, .data = err.data }, false);
             if (tell) |t| {
@@ -4627,8 +4708,10 @@ pub fn Runtime(comptime M: type) type {
                         );
                         return rt.reopen(w, params, context, via, action, payload);
                     },
-                    // A blocking call that is done goes on to it with what it found (`reopenWith`).
+                    // A blocking call that is done goes on to them with what it found (`reopenWith`,
+                    // `openWith`).
                     .reopen_with => return rt.broken("a `.reopenWith` that no call that is done reached"),
+                    .open_with => return rt.broken("an `.openWith` that no call that is done reached"),
                     .cancel_of => |x| {
                         const id: ?u64 = if (in) |w| w.id else null;
                         if (try rt.cancelCalls(id, toEnum(M.Operation, x.operation))) |ev| return ev;
@@ -4705,6 +4788,7 @@ pub fn Runtime(comptime M: type) type {
                     .form_arena = .init(rt.gpa),
                     .state_arena = .init(rt.gpa),
                     .answered_arena = .init(rt.gpa),
+                    .goes_on_arena = .init(rt.gpa),
                 };
                 w.window = typed.clone(w.params_arena.allocator(), params);
                 // Its id is never 0, and greater than that of every window opened before it:
@@ -4729,6 +4813,17 @@ pub fn Runtime(comptime M: type) type {
 
         /// A window `openKind` opened, `new`, or brought to the front.
         const Opened = struct { w: *Window, new: bool };
+
+        /// Where a window an `.openWith` opened goes on once its start shows a view: the target,
+        /// with the context, the action and the payload of the call that found the window, and
+        /// its operation.
+        const GoesOn = struct {
+            target: m.Target,
+            context: M.Context,
+            action: ?M.Action,
+            payload: M.Payload,
+            op: M.Operation,
+        };
 
         /// The open window with the kind and the params of `params`, if any.
         fn windowWith(rt: *const Self, params: M.Window) ?*Window {
@@ -4810,6 +4905,8 @@ pub fn Runtime(comptime M: type) type {
                 return rt.onError(w, op, busy_now, null, action, payload, context);
             }
             while (w.stack.len != 0) rt.pop(w);
+            // It begins anew: what an `.openWith` left it to go on at goes with what it showed.
+            w.goes_on = null;
             rt.app.vtable.onCloseWindow(rt.app.ptr, w.ref());
             rt.switchRuns(.{ .window = w.id }, &.{});
             // The old params stay until the next message: the context may point into them.
@@ -4891,9 +4988,10 @@ pub fn Runtime(comptime M: type) type {
                         .done => {
                             // A `.reopenWith` reads what the call found, while it is there.
                             const then = then_override orelse opDef(op).then;
-                            if (mode == .blocking and then == .reopen_with) {
+                            if (mode == .blocking and (then == .reopen_with or then == .open_with)) {
                                 rt.unlist(box);
                                 defer rt.freeBox(box);
+                                if (then == .open_with) return try rt.openWith(in, box, then.open_with);
                                 return try rt.reopenWith(in, box, then.reopen_with);
                             }
                             rt.drop(box);
@@ -5891,6 +5989,7 @@ pub fn Runtime(comptime M: type) type {
             w.params_arena.deinit();
             w.state_arena.deinit();
             w.answered_arena.deinit();
+            w.goes_on_arena.deinit();
             rt.gpa.destroy(w);
         }
 

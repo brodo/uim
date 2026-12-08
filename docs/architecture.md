@@ -454,7 +454,8 @@ window (`Runtime(M).One`).
     The library's own tests hold the list to machines it refuses and accepts: two dialogs that
     open each other, a chain at the bound and one over it, a dialog that takes the place of
     another, the error route of a detached operation over what is shown by then, the target of
-    an `.openAt`, a call that waited for its turn and ends inside the message of another, a
+    an `.openAt` and of an `.openWith`, a call that waited for its turn and ends inside the
+    message of another, a
     dialog the model opens over a dialog, a list at compile time and a machine too large for
     one; and to the runtime, which reaches
     the stacks they name and fails the machine at a view past the bound, as the simulator
@@ -482,7 +483,8 @@ window (`Runtime(M).One`).
     exploration handed a maker that is not a `*const`, a `never` that names what is no point, a
     reason a relation rules out among them, named with it, or a point twice, an app action,
     which acts in no window, that goes on to a view, a `.reopenWith` in no window, as no
-    operation's then, after a concurrent call or reopening two kinds, an app core without
+    operation's then, after a concurrent call or reopening two kinds, a `.openWith` as no
+    operation's then or after a concurrent call, an app core without
     `reopens` for one, an interval of more than one kind or of a kind that carries data, a route
     that sets a param nothing declares, an operation that reads a subject it has none of, a type
     named as `uim.Secret`, a condition that reads what compile time can't, an `app_error_model`
@@ -511,7 +513,9 @@ window (`Runtime(M).One`).
     is routed, the app's error in the event and a cancel of a call of a closing window; a
     window that takes the params a call found, `.reopenWith`, with params of its own and with
     those of a window elsewhere, from a call done at its first step, and none from a call
-    whose window closes; the
+    whose window closes; a call in no window that goes on in the window it found, `.openWith`,
+    opened and going on once its start shows a view, open and going on at once, its slot taken,
+    its start failing or closed first, and explored by the simulator; the
     calls that stop at a close and a quit: a write, a read and a step that waits for its turn
     in the window that closes, each heard with `stopping`, the effects asked for after marked;
     an action that cancels the calls of an operation (`.cancelOf`), offered while one runs where
@@ -545,6 +549,7 @@ window (`Runtime(M).One`).
     `test/reasons_test.zig`, `test/projections_test.zig`, `test/given_test.zig`, `test/quit_test.zig`,
     `test/turns_test.zig`, `test/turns_spike_test.zig`, `test/two_payloads_spike_test.zig`,
     `test/windows_spike_test.zig`, `test/stopping_spike_test.zig`, `test/reopen_with_spike_test.zig`,
+    `test/open_with_test.zig`,
     `test/at_quit_test.zig`, `test/once_more_test.zig`,
     `test/once_more_ends_test.zig`, `test/ends_call_test.zig`, `test/quiet_error_test.zig`,
     `test/internal_error_test.zig`, `test/stopped_internal_test.zig`,
@@ -597,6 +602,8 @@ window (`Runtime(M).One`).
     `test/asks_end_test.zig` (a session that ends with a question open),
     `test/hosted_once_more_test.zig` (a task that runs once more, through a host),
     `test/app_given_sim_test.zig` (the condition of an app action, answered in no window),
+    `test/open_with_test.zig` (the windows calls in no window found, opened or brought forward
+    and gone on in),
     `test/relations_test.zig` (the reasons a relation rules out, of the state, a window's and a
     projection, no points and named so, and a core that breaks one failing a session), and on a
     machine of two kinds `test/windows_sim_test.zig`: two windows of one kind and of two kinds,
@@ -1675,7 +1682,8 @@ on, so a replay refuses a log of another machine and says where it takes another
   same ids. Once the message is handled it is told what the message
   led to, a `Runtime(M).Led`: the event, the calls that asked for an effect in it and the runs
   of sources it turned on and off, as `takeStarted` and `takeSources` hand them out after it,
-  and the params each `.reopenWith` it met gave its window, which the app core's `reopens` read
+  and the params each `.reopenWith` or `.openWith` it met gave its window, which the app core's
+  `reopens` read
   from the call that ended. What a run of a source posted is recorded with its run's id. The
   time an app core read is in the log as what was posted: the data of the notification of an
   interval. Queries (`slice`, `state`, the available actions) are not messages: they call only
@@ -1707,7 +1715,8 @@ on, so a replay refuses a log of another machine and says where it takes another
   in the encoding `std.json.Stringify` gives the machine's Zig types (a case of a union is an
   object of one field named for it, a name of the machine a string, an absent value `null`),
   with its check: a hash of each part of what it led to, the event, the effects and the runs
-  of sources, 16 hex digits each; and after it, where the message met a `.reopenWith`,
+  of sources, 16 hex digits each; and after it, where the message met a `.reopenWith` or a
+  `.openWith`,
   `reopened`, the params each gave its window, in their order, each a case of `M.Window`. A line
   without `reopened` met none. The event's hash takes in every entry of a shown event's
   stack, what it offers and withholds with their reasons and words among it, so a message that
@@ -1797,7 +1806,9 @@ on, so a replay refuses a log of another machine and says where it takes another
   source posted, which words it again, and reads no line with a member beside its message.
   `test/reopen_with_spike_test.zig` replays sessions whose calls reopened their window with
   what they found, with params of its own and with those of a window elsewhere, on a core whose
-  `reopens` answers otherwise and is never asked. `test/secret_test.zig` records a session that
+  `reopens` answers otherwise and is never asked; `test/open_with_test.zig` so replays sessions
+  whose calls in no window opened or brought forward the window they found and went on there.
+  `test/secret_test.zig` records a session that
   types a password a letter at a time into a secret field and signs in with it: its log holds
   no two bytes of the password and replays with every check agreeing, and a core that words an
   error by the password's length replays otherwise at the first letter, in the event. An

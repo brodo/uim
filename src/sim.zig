@@ -820,7 +820,8 @@ pub fn Simulation(comptime M: type) type {
         const turn_count = @typeInfo(M.Turn).@"enum".field_names.len;
         const sometimes_count = @typeInfo(M.Sometimes).@"enum".field_names.len;
 
-        /// Every target of the machine, those a `.replace` and an `.openAt` go on to among them.
+        /// Every target of the machine, those a `.replace`, an `.openAt` and an `.openWith` go on to
+        /// among them.
         const all_targets: []const m.Target = blk: {
             @setEvalBranchQuota(10_000_000);
             if (!M.names_windows) break :blk &.{};
@@ -838,7 +839,7 @@ pub fn Simulation(comptime M: type) type {
             var any_close = false;
             for (all_targets) |t| switch (t) {
                 .open, .open_each => |k| opens[k] = true,
-                .open_at => |x| opens[x.kind] = true,
+                .open_at, .open_with => |x| opens[x.kind] = true,
                 .reopen, .reopen_with => |k| reopens[k] = true,
                 .close => any_close = true,
                 else => {},
@@ -1371,7 +1372,7 @@ pub fn Simulation(comptime M: type) type {
                     .replace => |inner| out = partsOf(inner.*),
                     .cancel_of => |x| out = partsOf(x.target.*),
                     .open, .open_each, .reopen, .reopen_with => |k| out = partsOf(tables.windows[k].start),
-                    .open_at => |x| {
+                    .open_at, .open_with => |x| {
                         out = partsOf(tables.windows[x.kind].start);
                         const inner = partsOf(x.target.*);
                         out.reach.add(inner.reach);

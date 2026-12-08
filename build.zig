@@ -44,7 +44,7 @@ pub fn build(b: *std.Build) void {
         "test/stopped_internal_test.zig",      "test/unrouted_internal_test.zig",  "test/history_test.zig",
         "test/layers_planted_test.zig",        "test/growth_test.zig",             "test/work_test.zig",
         "test/sometimes_test.zig",             "test/directed_test.zig",           "test/relations_test.zig",
-        "test/world_step_test.zig",            "test/ending_test.zig",
+        "test/world_step_test.zig",            "test/ending_test.zig",             "test/open_with_test.zig",
     }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -514,6 +514,16 @@ pub fn build(b: *std.Build) void {
         .{
             .name = "reopen_with_of_concurrent",
             .@"error" = "error: operations.Op.Make: a .reopenWith follows a blocking operation alone: " ++
+                "a concurrent one follows its then when its call is made, before the call found anything",
+        },
+        .{
+            .name = "open_with_not_a_then",
+            .@"error" = "error: views.Home.actions.go: a .openWith is the then of an operation alone: " ++
+                "it opens a window with what the call that ended found",
+        },
+        .{
+            .name = "open_with_of_concurrent",
+            .@"error" = "error: operations.Op.Make: a .openWith follows a blocking operation alone: " ++
                 "a concurrent one follows its then when its call is made, before the call found anything",
         },
         .{

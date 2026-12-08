@@ -110,7 +110,8 @@ The API of each part is described at the top of its file and on its declarations
   view saying what it offers, its form and what covers it, a view under a dialog left where it
   is when what it rests on goes and an action of one under a popover taken, its error and slot
   of calls, opened, brought to the front, reopened, with the params of the context or
-  those a call found (`.reopenWith`, `reopens`), and closed by the targets of the
+  those a call found (`.reopenWith`, `reopens`), gone on in from no window with the window a
+  call found (`.openWith`), and closed by the targets of the
   windows, the app's actions and calls in no window, and the event of the one window of a
   machine that names none, which a test that drives it reads (`One`), and
   `App.of(&impl)` for the hooks of an app core ([docs/hooks.md](docs/hooks.md)), each handed the

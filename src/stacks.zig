@@ -42,8 +42,8 @@
 //!   operation names over every stack with a view open: such a stack is
 //!   checked against the bound, and no state is listed from it, as nothing
 //!   happens while it asks but the end of its question.
-//! - The target of each `.openAt` of the kind, wherever it stands in the
-//!   machine, is followed from every state whose slot is free.
+//! - The target of each `.openAt` and `.openWith` of the kind, wherever it
+//!   stands in the machine, is followed from every state whose slot is free.
 //! - Each dialog the model opens in the kind (`opens`) opens over every
 //!   stack between two messages that holds no such dialog, where the slot
 //!   holds no blocking call that asks nothing and no question is on top; its
@@ -313,7 +313,9 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
             switch (target) {
                 .replace => |inner| e.note(inner.*),
                 .cancel_of => |x| e.note(x.target.*),
-                .open_at => |o| {
+                // Of an `.openWith`, whose target is followed once the window shows a view, as an
+                // `.openAt`'s is.
+                .open_at, .open_with => |o| {
                     for (e.open_ats[0..e.open_at_count]) |held| {
                         if (held.kind == o.kind and same(held.target.*, o.target.*)) break;
                     } else if (e.open_at_count == sizes.open_ats) {
@@ -341,6 +343,7 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
                 .reopen_with => |x| x == b.reopen_with,
                 .replace => |x| same(x.*, b.replace.*),
                 .open_at => |x| x.kind == b.open_at.kind and same(x.target.*, b.open_at.target.*),
+                .open_with => |x| x.kind == b.open_with.kind and same(x.target.*, b.open_with.target.*),
                 .cancel_of => |x| x.operation == b.cancel_of.operation and same(x.target.*, b.cancel_of.target.*),
                 .back, .home, .stay, .quit, .close => true,
             };
@@ -588,7 +591,8 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
                 // The session ends or the window closes; what is left of a message goes on.
                 .quit, .close => if (at.resumes != 0) e.arrive(at, stack, null),
                 .open, .open_each => e.arrive(at, stack, null),
-                .open_at => |o| {
+                // An `.openWith` may bring forward the window it is in, which goes on at once.
+                .open_at, .open_with => |o| {
                     // Another window of the kind, or this one, which goes on where its slot is free.
                     e.arrive(at, stack, null);
                     if (o.kind == at.kind and at.slot.op == none) e.go(at, o.target.*, then, via);

@@ -222,7 +222,8 @@ pub fn targetsOf(comptime t: *const Tables) []const Placed {
 }
 
 /// `placed`, and after them the targets they hold, each with the place of the one that holds it:
-/// the inner one of a `.replace`, of an `.openAt` and of a `.cancelOf`, and those it holds.
+/// the inner one of a `.replace`, of an `.openAt`, of an `.openWith` and of a `.cancelOf`, and
+/// those it holds.
 pub fn withHeld(comptime placed: []const Placed) []const Placed {
     comptime {
         @setEvalBranchQuota(100_000_000);
@@ -230,7 +231,7 @@ pub fn withHeld(comptime placed: []const Placed) []const Placed {
         var i = 0;
         while (i < out.len) : (i += 1) switch (out[i].target) {
             .replace => |inner| out = out ++ .{Placed{ .place = out[i].place, .target = inner.* }},
-            .open_at => |x| out = out ++ .{Placed{ .place = out[i].place, .target = x.target.* }},
+            .open_at, .open_with => |x| out = out ++ .{Placed{ .place = out[i].place, .target = x.target.* }},
             .cancel_of => |x| out = out ++ .{Placed{ .place = out[i].place, .target = x.target.* }},
             else => {},
         };
@@ -420,6 +421,9 @@ pub const Target = union(enum) {
     open_at: OpenAt,
     /// A window of the kind for each params the app core's `opens` gives.
     open_each: Index,
+    /// The window of the kind with the params the app core's `reopens` reads from the call that
+    /// ended, then on in it at the target once it shows a view.
+    open_with: OpenAt,
     /// The window the machine is in, with the params of the context, of the kind.
     reopen: Index,
     /// The window the machine is in, with the params of the kind the app

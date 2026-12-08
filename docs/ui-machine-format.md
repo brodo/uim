@@ -303,10 +303,10 @@ A **target** says where to go next. It can be any of these:
 - `.replace(.Name)`: Close the top view unless it's a main view, then continue with the view,
   route or operation of that name. Used when a result dialog takes the place of the dialog that
   caused it (a sync conflict)
-- `.open(.Kind)`, `.openAt(.Kind, target)`, `.openEach(.Kind)`, `.reopen(.Kind)`,
-  `.reopenWith(.Kind)` and `.close`: Open a window, bring it to the front, go on in it, give the
-  window the machine is in other params, of the context or of what a call found, and close it
-  (section 3.5)
+- `.open(.Kind)`, `.openAt(.Kind, target)`, `.openEach(.Kind)`, `.openWith(.Kind, target)`,
+  `.reopen(.Kind)`, `.reopenWith(.Kind)` and `.close`: Open a window, bring it to the front, go
+  on in it, go on in the window of what a call found, give the window the machine is in other
+  params, of the context or of what a call found, and close it (section 3.5)
 - `.answer` and `.cancel`: Only as the `do` of an action of a view an operation asks with
   (section 5):
   hand the call that asked the answer, or cancel it, and close the view
@@ -322,8 +322,8 @@ A **target** says where to go next. It can be any of these:
 
 `.back`, `.home`, `.stay`, `.replace` and a view act in the window the machine is in. What runs
 in no window, the start, the app's actions and tasks and what they lead to, goes on only to
-`.open`, `.openAt`, `.openEach`, `.quit`, `.stay`, which shows the windows again, a route or an
-operation; a `.cancelOf` goes on as its target does.
+`.open`, `.openAt`, `.openEach`, `.openWith`, `.quit`, `.stay`, which shows the windows again, a
+route or an operation; a `.cancelOf` goes on as its target does.
 
 ## 3. Views and the view stack
 
@@ -700,7 +700,8 @@ document and many at once.
   blocking call keeps out the actions of its window and of no other. The calls of one subject
   still run one at a time across every window (section 5).
 - **Where views are shown.** Views belong to no kind. Following targets from each kind's
-  `start`, from the target of each `.openAt` and from the actions of the views it reaches, the
+  `start`, from the target of each `.openAt` and `.openWith` and from the actions of the views it
+  reaches, the
   checks know the kinds each view is shown in, `M.kindsOf(view)`; a view reached in no kind
   doesn't compile.
 - **Targets.** `.open(.Kind)` brings the window of `Kind` with the params of the context to the
@@ -736,6 +737,22 @@ document and many at once.
   `.reopen` there doesn't. The log holds the params with the message that ended the call, so a
   replay gives the window those of the session without asking `reopens`
   ([architecture.md](architecture.md), section 5.2).
+- **The window of what a call found.** `.openWith(.Kind, target)` brings the window of `Kind`
+  with the params `reopens(op, call)` reads from the call to the front, or opens it at its kind's
+  `start`, then goes on there at `target`, with the call's context over the window's params: at
+  once where the window was open, its slot free and no close waiting there, else once its start
+  shows a view. A call made in no window, such as an app action's, goes on so in the window of
+  what it found:
+  ```zig
+  .{ .name = .@"Op.Find", .then = .openWith(.Doc, .to(.Details)), .request = Pick, .keeps = Found, … },
+  ```
+  Where a call holds the slot of a window that was open, or it is `closing`, it comes to the
+  front and the target is not followed, as for an `.openAt`; so too where the start of a window
+  that opens ends at an error, or the window closes before its start ended. Unlike an `.openAt`,
+  its kind's `start` may take the slot before a view: the target waits for it. It stands where a
+  `.reopenWith` stands, the `then` of a blocking operation alone, in a window or in none, and
+  the targets of one operation's `.reopenWith`s and `.openWith`s name one kind, whose params
+  `reopens` gives. The log holds the params as it holds those of a `.reopenWith`.
 - **The start and the app.** The machine's `start` runs in no window. So do the app's actions,
   offered whatever window is in front and with none, with a context of what each is given alone
   (section 3.1) and a condition that reads the live state of the app and what the action is
@@ -2030,7 +2047,9 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   is anything but the `then` of an operation, its own or an action's, such as `views.Home.actions.go:
   a .reopenWith is the then of an operation alone: it reopens the window with what the call that
   ended found`, the `then` of a detached or a concurrent operation, or one of an operation names
-  another kind than another of it; what runs in no
+  another kind than another of it; a `.openWith` is so too, such as `views.Home.actions.go: a
+  .openWith is the then of an operation alone: it opens a window with what the call that ended
+  found`, and a `.reopenWith` and a `.openWith` of one operation name two kinds; what runs in no
   window goes on to a view, `.back`, `.home`, `.replace`, `.reopen`, `.reopenWith` or `.close`, such as
   `app.actions.home: it goes on to the view Home where it runs in no window: from the start, an
   app action or an app task`, a route of the machine's that an operation reached there leaves an
@@ -2156,8 +2175,9 @@ every way what the tables don't say:
 - **The views the model opens.** Each opens over every stack of its kinds between two messages
   that holds none of them, where the slot holds no blocking call that asks nothing and no
   question is on top; its actions are taken from there, and its `requires`, `.back`, closes it.
-- **Windows.** The target of each `.openAt` of the kind, wherever it stands in the machine, is
-  followed from every stack whose slot is free. A `.reopen` and a `.reopenWith` begin at the
+- **Windows.** The target of each `.openAt` and `.openWith` of the kind, wherever it stands in
+  the machine, is followed from every stack whose slot is free. A `.reopen` and a `.reopenWith`
+  begin at the
   `start` of the kind they name, or leave the window as it is, where another window has the
   params or a call holds the slot.
 - **A call that waited for its turn.** A blocking or detached call that waits for the turn of
@@ -2180,7 +2200,7 @@ one with a condition that names its reasons, `project` for one that declares pro
 `given` for one with an action given something, `appErrorModel` for one that names
 `app_error_model`,
 `windowState` for one with a kind of window with a state, `opens` for one with an
-`.openEach` and `reopens` for one with a `.reopenWith`. One without is
+`.openEach` and `reopens` for one with a `.reopenWith` or a `.openWith`. One without is
 a compile error that names the hook, such as
 ``App has no `step` hook for the machine's effects``. A reading hook ([hooks.md](hooks.md)) takes
 `*const T` or `T` by value; one whose first parameter is a pointer it can write through is a

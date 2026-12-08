@@ -12,10 +12,11 @@
 //! and off. A result, a failure and a progress report hold the step of their
 //! call they report for, `step`, beside its `id`: a line of one without it is
 //! not one of a log, and is refused. A message that ended a blocking call
-//! whose `then` is a `.reopenWith` holds the params the app core's `reopens`
-//! gave for each such call, in their order, in `reopened`, after its check,
-//! whether its window took them or stayed as it was (another window has
-//! those params, or a call holds the slot); a line without it met none. A
+//! whose `then` is a `.reopenWith` or a `.openWith` holds the params the app
+//! core's `reopens` gave for each such call, in their order, in `reopened`,
+//! after its check, whether its window took them or stayed as it was (another
+//! window has those params, or a call holds the slot), or the window of those
+//! params opened or came to the front; a line without it met none. A
 //! replay hands them to the runtime (`reopens_given`), which takes them in
 //! place of asking the app core's `reopens`.
 //!
@@ -389,8 +390,8 @@ pub fn MessageLog(comptime M: type) type {
         }
 
         /// `,"check":{"event":…,"effects":…,"sources":…}`, then
-        /// `,"reopened":[<window>,…]` where the message met a `.reopenWith`, `}`
-        /// and the newline.
+        /// `,"reopened":[<window>,…]` where the message met a `.reopenWith` or a
+        /// `.openWith`, `}` and the newline.
         fn writeCheck(w: *Writer, check: Check, reopened: []const M.Window) Writer.Error!void {
             try w.writeAll(",\"check\":{");
             inline for (comptime std.enums.values(Part), 0..) |part, i| {
@@ -440,7 +441,8 @@ pub fn MessageLog(comptime M: type) type {
             text: []const u8,
             input: Input,
             check: Check,
-            /// The params each `.reopenWith` the message met gave its window, in their order:
+            /// The params each `.reopenWith` or `.openWith` the message met gave its window, in
+            /// their order:
             /// a replay hands them to the runtime in place of the app core's `reopens`.
             reopened: []const M.Window = &.{},
         };
@@ -621,7 +623,8 @@ pub fn MessageLog(comptime M: type) type {
                 if (r.differed != null) return null;
                 const line = try r.reader.next() orelse return null;
                 const rt = r.rt;
-                // The params the session's `.reopenWith`s gave, whatever `reopens` answers now.
+                // The params the session's `.reopenWith`s and `.openWith`s gave, whatever
+                // `reopens` answers now.
                 rt.reopens_given = line.reopened;
                 defer rt.reopens_given = &.{};
                 const event = line.input.to(rt);

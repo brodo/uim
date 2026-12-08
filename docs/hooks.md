@@ -390,10 +390,11 @@ pub fn doing(c: *const Core, arena: Allocator, comptime op: M.Operation, call: R
 pub fn reopens(c: *const Core, arena: Allocator, comptime op: M.Operation, call: Rt.Call(op)) M.ReopensOf(op)
 ```
 
-- Required where a `then` is a `.reopenWith`.
-- The params the window of a call of `op` that is done takes, read from what the call found:
-  `call.request` and `call.kept` (ui-machine-format.md, section 3.5). A replay of a log gives the
-  window the params the log holds and doesn't ask it.
+- Required where a `then` is a `.reopenWith` or a `.openWith`.
+- The params the window of a call of `op` that is done takes, or those of the window a
+  `.openWith` opens or brings to the front, read from what the call found: `call.request` and
+  `call.kept` (ui-machine-format.md, section 3.5). A replay of a log gives the window the params
+  the log holds and doesn't ask it.
 
 ## Withheld actions
 

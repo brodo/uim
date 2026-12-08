@@ -523,7 +523,8 @@ pub fn Compiled(comptime d: def.Machine) type {
         const condition_functions = if (d.holds_of) |of| of(@This()) else d.holds;
 
         /// The kind of window a call of `op` that is done reopens its window as, by a
-        /// `.reopenWith` in its `then` or in that of an action that sends to it; null for none.
+        /// `.reopenWith` in its `then` or in that of an action that sends to it, or opens by an
+        /// `.openWith` there; null for none.
         pub fn reopenKindOf(comptime op: Operation) ?WindowKind {
             const k = comptime reopen_kinds[@backingInt(op)] orelse return null;
             return @fromBackingInt(k);
@@ -2399,7 +2400,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 switch (to) {
                     .replace => |inner| return walk(inner.*, popped(from), path),
                     // In the window it opens, whose top view is any.
-                    .open_at => |o| {
+                    .open_at, .open_with => |o| {
                         var in_window = from;
                         in_window.view = null;
                         return walk(o.target.*, in_window, path);
@@ -2427,7 +2428,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             fn everyWay(comptime to: m.Target, comptime seen: []const usize) []const Way {
                 switch (to) {
                     .replace => |inner| return everyWay(inner.*, seen),
-                    .open_at => |o| return everyWay(o.target.*, seen),
+                    .open_at, .open_with => |o| return everyWay(o.target.*, seen),
                     .cancel_of => |c| return everyWay(c.target.*, seen),
                     .route => |ri| {
                         if (std.mem.indexOfScalar(usize, seen, ri) != null) return &.{};
@@ -3054,6 +3055,10 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .open_at => {
                     const inner = target(t.at.?.*, at);
                     return .{ .open_at = .{ .kind = kindIndex(t.name.?, at), .target = &inner } };
+                },
+                .open_with => {
+                    const inner = target(t.at.?.*, at);
+                    return .{ .open_with = .{ .kind = kindIndex(t.name.?, at), .target = &inner } };
                 },
                 .cancel_of => {
                     const inner = target(t.at.?.*, at);
