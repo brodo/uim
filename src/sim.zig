@@ -976,13 +976,16 @@ pub fn Simulation(comptime M: type) type {
         /// it offers: those whose condition can hold there
         /// (`M.conditions.canHold`). An action whose condition reads a param
         /// the view doesn't hold, or holds there for no values of what it
-        /// reads, is never available there, so it has no point.
+        /// reads, is never available there, so it has no point; nor has an action an edit
+        /// sends, which is never offered.
         const offered: [tables.views.len][]const usize = blk: {
             @setEvalBranchQuota(10_000_000);
             var out: [tables.views.len][]const usize = undefined;
             for (tables.views, &out, 0..) |v, *list, i| {
                 var places: []const usize = &.{};
                 for (v.accepts, 0..) |*info, k| {
+                    // An action an edit sends is never offered: the edits of its field send it.
+                    if (info.def.on_edit != null) continue;
                     if (M.conditions.canHold(@fromBackingInt(i), .of(info), info.place)) places = places ++ .{k};
                 }
                 list.* = places;
@@ -5550,6 +5553,14 @@ pub fn Simulation(comptime M: type) type {
                 var matched: usize = 0;
                 for (viewOf(frame.view).accepts) |*info| {
                     const action: M.Action = @fromBackingInt(@intCast(info.def.action));
+                    // An action an edit sends is neither offered nor withheld.
+                    if (info.def.on_edit != null) {
+                        if (contains(open.actions, action))
+                            try problems.add("{t} is offered, and an edit sends it", .{action});
+                        for (open.withheld) |held| if (held.action == action)
+                            try problems.add("{t} is withheld, and an edit sends it", .{action});
+                        continue;
+                    }
                     // A window whose close waits takes the action that quits alone, of its top
                     // view, as its condition says, and withholds nothing.
                     const closed_out = w.closing and (action != M.quit_action or !on_top);

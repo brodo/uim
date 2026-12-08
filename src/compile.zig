@@ -692,6 +692,47 @@ pub fn Compiled(comptime d: def.Machine) type {
         pub fn FieldsOf(comptime form: Form) type {
             return @FieldType(Fields, @tagName(form));
         }
+        /// An action an edit of a field sends (`on_edit`): the view that declares it, the
+        /// view's form, the field by its name, and the action.
+        pub const EditAction = struct { view: View, form: Form, field: [:0]const u8, action: Action };
+        /// Every action an edit of a field sends, in the order of the views and of their actions.
+        pub const edit_actions: []const EditAction = blk: {
+            @setEvalBranchQuota(quota);
+            var out: []const EditAction = &.{};
+            for (machine.views, 0..) |v, i| for (v.actions) |a| {
+                const field = a.on_edit orelse continue;
+                const form: Form = @fromBackingInt(v.form.?);
+                out = out ++ .{EditAction{
+                    .view = @fromBackingInt(i),
+                    .form = form,
+                    .field = @typeInfo(FieldsOf(form)).@"struct".field_names[field],
+                    .action = @fromBackingInt(a.action),
+                }};
+            };
+            break :blk out;
+        };
+        /// Is `action` sent by edits alone: every view that declares it takes it `on_edit`, and it
+        /// is no global action and no app's? A shell never sends it, and the header has no send
+        /// of it.
+        pub fn sentByEditsAlone(comptime action: Action) bool {
+            @setEvalBranchQuota(quota);
+            const i = @backingInt(action);
+            for (machine.global) |a| if (a.action == i) return false;
+            for (machine.app) |info| if (info.def.action == i) return false;
+            var edited = false;
+            for (machine.views) |v| for (v.actions) |a| if (a.action == i) {
+                if (a.on_edit == null) return false;
+                edited = true;
+            };
+            return edited;
+        }
+        /// The payload of the action `e` an edit of its field sends, from the fields of the
+        /// edit: the value edited, or null where the edit leaves the field alone.
+        pub fn editPayload(comptime e: EditAction, fields: FieldsOf(e.form)) ?Payload {
+            var payload: PayloadOf(e.action) = undefined;
+            @field(payload, e.field) = @field(fields, e.field) orelse return null;
+            return payloadOf(e.action, payload);
+        }
         /// A text or none for each field of `form`, by the field's name: the
         /// errors or the hints the app core's `validate` says of them.
         pub fn NotesOf(comptime form: Form) type {
@@ -2792,7 +2833,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                         .back
                     else
                         null,
-                    .actions = actionsOf(v.actions, "views." ++ @tagName(v.name)),
+                    .actions = actionsOf(v.actions, "views." ++ @tagName(v.name), formFieldsOf(v.form)),
                 };
             }
             var routes: [d.routes.len]m.Route = undefined;
@@ -2881,13 +2922,13 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .effects = &done_effects,
                 .tasks = &done_tasks,
                 .sources = &done_sources,
-                .global = actionsOf(d.global, "global"),
+                .global = actionsOf(d.global, "global", null),
                 .app = &.{},
                 .at_quit = if (d.at_quit) |name| indexOf(namesOf(d.operations), @tagName(name)) orelse
                     @compileError("at_quit: \"" ++ @tagName(name) ++ "\" is not an operation") else null,
                 .opened = opened,
             };
-            const app_actions = actionsOf(d.app, "app");
+            const app_actions = actionsOf(d.app, "app", null);
             var app: [app_actions.len]m.Accepted = undefined;
             for (&app, app_actions, 0..) |*out, *a, i| {
                 out.* = accepted(&base, a, null, i);
@@ -2989,12 +3030,36 @@ pub fn Compiled(comptime d: def.Machine) type {
             };
         }
 
-        fn actionsOf(comptime list: []const def.Action, comptime at: []const u8) []const m.Action {
+        /// The fields type of the form `name` names, null for none or for one the machine
+        /// doesn't have, which check.zig refuses.
+        fn formFieldsOf(comptime name: ?def.Name) ?type {
+            const n = name orelse return null;
+            for (d.forms) |f| if (std.mem.eql(u8, @tagName(f.name), @tagName(n))) return f.type;
+            return null;
+        }
+
+        /// The actions of `list`, at `at`, of a view whose form's fields are `FormFields`, null for
+        /// a view without a form and for the global and the app's actions.
+        fn actionsOf(
+            comptime list: []const def.Action,
+            comptime at: []const u8,
+            comptime FormFields: ?type,
+        ) []const m.Action {
             var out: [list.len]m.Action = undefined;
             for (&out, list) |*action, a| {
                 const here = at ++ ".actions." ++ @tagName(a.name);
                 if (a.params) |c| knownParams(c, here);
+                // A field the form doesn't have, or a view without a form, check.zig refuses.
+                const on_edit: ?m.Index = edited: {
+                    const field = a.on_edit orelse break :edited null;
+                    const F = FormFields orelse break :edited null;
+                    for (@typeInfo(F).@"struct".field_names, 0..) |name, i| {
+                        if (std.mem.eql(u8, name, @tagName(field))) break :edited i;
+                    }
+                    break :edited null;
+                };
                 action.* = .{
+                    .on_edit = on_edit,
                     .action = action_index.get(@tagName(a.name)).?,
                     .do = target(a.do, here),
                     .then = if (a.then) |t| target(t, here) else null,

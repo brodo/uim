@@ -471,8 +471,9 @@ pub fn onSourceEnded(
 
 - `action`: the action that led to the call with its payload, `M.CallAction(op)`, a union of the
   actions that can reach the operation, each holding its payload, `void` for none; optional where
-  the operation can also run without one, from the start or as a task. A hook switches over it
-  without a default.
+  the operation can also run without one, from the start or as a task. An action an edit of a
+  field sends (`on_edit`) is among them, with the value edited as its payload. A hook switches
+  over it without a default.
 - `params`: the params of the operation, `M.OpParamsOf(op)`, taken from the action's context.
 - `form`: the form the action submitted, for an action with `valid_form`.
 - `view`, `stack`: the top view and the stack of views when the call was made.

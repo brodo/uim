@@ -49,7 +49,8 @@ Read in this order:
 The API of each part is described at the top of its file and on its declarations:
 
 - `src/def.zig`: A machine as its author writes it (`uim.Machine`), its sources among it, an
-  interval (`uim.Every`), the request of a source that `uim.host.every` runs, what the
+  interval (`uim.Every`), the request of a source that `uim.host.every` runs, a wait
+  (`uim.Wait`), the request of an effect that `uim.host.wait` runs, what the
   function of a condition that names its reasons returns (`uim.Holds(Why)`), and a text that is
   secret (`uim.Secret`), of which a log holds only whether it is empty
 - `src/compile.zig`: `Compiled(machine)`, the enums, unions and tables the rest runs a machine
@@ -82,7 +83,8 @@ The API of each part is described at the top of its file and on its declarations
 - `src/digest.zig`: The digest of a compiled machine, a hash of its names, types, tables and
   relations made when it is compiled, by which a log names the machine it was recorded on
 - `src/check.zig`: The checks Zig's compiler doesn't make, run at compile time, which actions
-  reach each operation, what keeps `uim.host.every` from running a source (`check.everySource`),
+  reach each operation, what keeps `uim.host.every` from running a source (`check.everySource`)
+  and `uim.host.wait` from running an effect (`check.waitEffect`),
   and which hook an app core lacks for a machine or takes a pointer it
   can write through where it only reads (`check.appCore`)
 - `src/stacks.zig`: The stacks of views a window of a machine can hold, listed from its tables
@@ -137,7 +139,8 @@ The API of each part is described at the top of its file and on its declarations
   thread of its own from on to off and routed by source, and `every`, the library's runner of an
   interval (`uim.Every`), at once if its request says so, which is where an app core gets the
   time: a kind it posts that carries a `uim.Instant` carries the time of the clock of the
-  host's `Io` as it posts; and `Driver`, for a thread that sends a message and waits for what
+  host's `Io` as it posts; `wait`, the library's executor of a wait (`uim.Wait`), which a stop
+  of its job ends at once (`Job.sleep`); and `Driver`, for a thread that sends a message and waits for what
   it led to, the event of the message, the end of a call or the host being still
 - `src/abi.zig`: `Abi(Project)` and `exportAll`, the C ABI of a core, whose shown event holds
   every window (`Window`) with the app's actions and error, and every call in flight

@@ -306,7 +306,11 @@ blocking call, with nothing to cancel, and ends at `finished`.
 **Form edits** go through `edit(form, fields)`, which the runtime checks against the type the
 machine declares for the form's fields and hands to the app core (`App.edit`, §4). They are not
 actions: they change the model, the runtime asks the app core's `validate` for the form again
-and counts the edit, and the shell renders the form the next `Shown` carries. A submit sent
+and counts the edit, and the shell renders the form the next `Shown` carries. An edit of a field
+that an action names in `on_edit` then takes that action in the same message, as a send takes
+it, with the value edited as its payload, such as a search that starts as its field is typed
+into; the shell sends the edit alone, and a log holds the edit alone, whose replay takes the
+action again (ui-machine-format.md, section 3.1). A submit sent
 while its form is not valid is refused by the form, not rejected: nothing runs, the app core
 hears of it (`App.onRefused`), and the top view is shown again.
 
@@ -702,7 +706,9 @@ notebook, or a menu-bar action used while a context menu is open.
   checks that those are rejected. Now and then it reports, as the shell, for a step a call has
   left, while the call is at a later one: the outcome the effect ended with again, a failure, or
   progress of it (**Late reports**, below). The runtime must refuse it as `stale`. A message the
-  runtime refuses changes nothing shown (**Refusals**, below).
+  runtime refuses changes nothing shown (**Refusals**, below). An action an edit sends
+  (`on_edit`) is reached by the edits of its field alone: it has no point of an action sent, and
+  a session holds that no event offers or withholds it.
 - **Windows.** The simulator sends to any window.
   It chooses a window among those of the last event, or the app, and an action offered there,
   the action that closes a window as any other, and sends an app action to no window; an edit
@@ -1956,7 +1962,10 @@ whichever machine it runs: one that names no windows has its one window in each.
   cancelling or stopping starts cancelled. `job.isCancelled()` turns true then, and stays: an
   executor that works in pieces reads it between them. An implementation may declare
   `cancel(job: *Job) void`, which the host calls once per job, from another thread while `run`
-  runs, to wake what `run` waits on; it must not block. Either way what stopping means is the
+  runs, to wake what `run` waits on; it must not block. An executor that waits for a time waits
+  with `job.sleep(duration)`, which a stop wakes with `error.Canceled`; `uim.host.wait`, the
+  library's executor of an effect whose request is a `uim.Wait`, does no more, routed with
+  `Executor.of(effect, uim.host.wait)`. Either way what stopping means is the
   executor's: it returns at once, or goes on to the end of what it does. What `run` returns
   ends the effect all the same, as the outcome of its step: `error.Canceled`, which an `Io`
   call returns where its task is cancelled, is the error `Cancelled`, the error of `job.fail`

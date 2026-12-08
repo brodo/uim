@@ -234,6 +234,22 @@ pub fn everySource(comptime d: def.Machine, comptime name: []const u8) ?[]const 
     return null;
 }
 
+/// What keeps `uim.host.wait` from running the effect `name` of `d`, or null: its request is a
+/// `uim.Wait`, and it has no result and no progress.
+pub fn waitEffect(comptime d: def.Machine, comptime name: []const u8) ?[]const u8 {
+    const e = for (d.effects) |e| {
+        if (std.mem.eql(u8, @tagName(e.name), name)) break e;
+    } else return say("effects", "the machine has no effect {s}", .{name});
+    const at = "effects." ++ name;
+    const wait = "uim.host.wait runs an effect ";
+    if (e.request != def.Wait) return say(at, wait ++ "whose request is uim.Wait, not {s}", .{
+        if (e.request) |R| @typeName(R) else "none",
+    });
+    if (e.result) |R| return say(at, wait ++ "that has no result, not {s}", .{@typeName(R)});
+    if (e.progress) |P| return say(at, wait ++ "that reports no progress, not {s}", .{@typeName(P)});
+    return null;
+}
+
 /// Whether `R` is a union `def.Holds` makes: what the function of a
 /// condition that names its reasons returns.
 fn isHolds(comptime R: type) bool {
@@ -590,6 +606,7 @@ fn Checker(comptime compiled: Types) type {
                 if (unique(at ++ ".lists", v.lists)) |p| return p;
                 const view_params: ?type = v.params orelse void;
                 if (c.actions(at, v.actions, v.form != null, view_params, .own)) |p| return p;
+                if (c.onEdits(at, v)) |p| return p;
                 // A view takes the global actions that quit and close whether it takes the others or not.
                 for (d.global) |a| {
                     if (!v.global and a.do.where != .quit and a.do.where != .close) continue;
@@ -811,11 +828,61 @@ fn Checker(comptime compiled: Types) type {
                 if (a.payload) |P| if (@typeInfo(P) != .@"struct") return say(here, "a payload is a struct", .{});
                 if (a.params) |constants| if (nullConstant(here, constants)) |p| return p;
                 if (a.valid_form and global) return say(here, "\"valid_form\" is used on a {t} action", .{place});
+                if (a.on_edit != null and global)
+                    return say(here, "\"on_edit\" is used on a {t} action, which has no form", .{place});
                 if (a.valid_form and !has_form)
                     return say(here, "\"valid_form\" is used on a view without a form", .{});
                 const runs_operation = a.do.where == .name and contains(namesOf(c.d.operations), @tagName(a.do.name.?));
                 if (a.then != null and !runs_operation)
                     return say(here, "\"then\" needs a \"do\" that is an operation", .{});
+            }
+            return null;
+        }
+
+        /// What is wrong with an action of the view `v`, at `at`, that an edit of a field sends
+        /// (`on_edit`), or null: the view has a form, the form has the field, which is no
+        /// secret, the payload is a struct of one field of the field's name and of the type it
+        /// holds, the action submits nothing, no other action of the view names the field, and
+        /// its `do` leads to no view.
+        fn onEdits(comptime c: Self, comptime at: []const u8, comptime v: def.View) ?[]const u8 {
+            var sending: []const []const u8 = &.{};
+            for (v.actions, 0..) |a, k| {
+                const field = @tagName(a.on_edit orelse continue);
+                const here = at ++ ".actions." ++ @tagName(a.name) ++ ".on_edit";
+                const form = v.form orelse return say(here, "the view has no form, whose edit would send it", .{});
+                const F = for (c.d.forms) |f| {
+                    if (std.mem.eql(u8, @tagName(f.name), @tagName(form))) break f.type;
+                } else return null; // the views' forms are checked where the tables are built
+                if (!@hasField(F, field)) return say(here, "the form {s} has no field {s}", .{ @tagName(form), field });
+                const T = @typeInfo(@FieldType(F, field)).optional.child;
+                if (T == def.Secret) return say(
+                    here,
+                    "{s} is a secret field: a log holds \"•\" for it, and a replay would hand the call that",
+                    .{field},
+                );
+                if (a.valid_form) return say(here, "an action an edit sends submits nothing: no \"valid_form\"", .{});
+                if (contains(sending, field)) return say(here, "another action of the view is sent by {s}", .{field});
+                sending = sending ++ .{field};
+                const wanted = "struct { " ++ field ++ ": " ++ nameOf(T) ++ " }";
+                const P = a.payload orelse return say(here, "it takes no payload; an edit hands it {s}", .{wanted});
+                const s = @typeInfo(P).@"struct";
+                if (s.field_names.len != 1 or !std.mem.eql(u8, s.field_names[0], field))
+                    return say(here, "its payload {s} is no {s}", .{ @typeName(P), wanted });
+                if (s.field_types[0] != T) return say(
+                    here,
+                    "its payload's {s} is {s}, the field holds {s}",
+                    .{ field, nameOf(s.field_types[0]), nameOf(T) },
+                );
+                const view = for (c.t.views) |*tv| {
+                    if (std.mem.eql(u8, tv.name, @tagName(v.name))) break tv;
+                } else unreachable;
+                const taken = view.actions[k];
+                if (!staysIn(c.t, taken.do, taken.then)) return say(
+                    here,
+                    "an edit leaves the view in front: its \"do\" is .stay, a concurrent operation whose " ++
+                        "\"then\" stays, or a route whose ways do",
+                    .{},
+                );
             }
             return null;
         }
@@ -2543,6 +2610,33 @@ pub fn windowFieldType(comptime d: def.Machine, comptime kinds: u64, comptime pa
 pub fn startsExclusive(comptime t: *const m.Tables, comptime target: m.Target, comptime then: ?m.Target) bool {
     var seen: [t.views.len + t.routes.len + t.operations.len]bool = @splat(false);
     return reachesExclusive(t, target, then, &seen);
+}
+
+/// Does `target`, with `then` in place of the `then` of an operation it reaches, lead to no view:
+/// `.stay`, a concurrent operation whose `then` stays, or a route whose every way does? The
+/// `do` of an action an edit sends is such a target.
+pub fn staysIn(comptime t: *const m.Tables, comptime target: m.Target, comptime then: ?m.Target) bool {
+    var seen: [t.routes.len]bool = @splat(false);
+    return stays(t, target, then, &seen);
+}
+
+fn stays(comptime t: *const m.Tables, comptime target: m.Target, comptime then: ?m.Target, comptime seen: []bool) bool {
+    switch (target) {
+        .stay => return true,
+        .route => |i| {
+            // A route met again on its own way leads nowhere new.
+            if (seen[i]) return true;
+            seen[i] = true;
+            const r = t.routes[i];
+            for (r.cases) |case| if (!stays(t, case, then, seen)) return false;
+            return stays(t, r.otherwise, then, seen);
+        },
+        .operation => |i| {
+            const op = t.operations[i];
+            return op.mode == .concurrent and stays(t, then orelse op.then, null, seen);
+        },
+        else => return false,
+    }
 }
 
 fn reachesExclusive(

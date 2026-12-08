@@ -28,6 +28,8 @@ pub const layers = @import("layers.zig");
 pub const Machine = def.Machine;
 /// An interval: the request of a source that `host.every` runs.
 pub const Every = def.Every;
+/// A wait: the request of an effect that `host.wait` runs.
+pub const Wait = def.Wait;
 /// A time, in milliseconds since the Unix epoch, UTC: what an interval
 /// posts whose kind carries one.
 pub const Instant = def.Instant;

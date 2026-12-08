@@ -651,6 +651,8 @@ fn typedFunctions(comptime M: type, h: Header) Writer.Error!void {
 
     // The messages, each with its struct.
     inline for (comptime compile.tagNames(M.Action)) |action| {
+        // An action edits alone send is no message of the shell's.
+        if (comptime M.sentByEditsAlone(@field(M.Action, action))) continue;
         const name = comptime ident(action);
         const begin = "static inline uint64_t $p_send_" ++ name;
         const call = "    return $p_send(core, window, revision, $P_ACTION_" ++ name;

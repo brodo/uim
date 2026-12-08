@@ -462,6 +462,11 @@ pub const Action = struct {
     /// or payload declares, of its type up to `?`, and none has the name of a field of the
     /// payload or of a constant.
     given: ?type = null,
+    /// A field of the view's form whose edit sends the action, in the message of the edit, with
+    /// the value edited as its payload: `struct { <field>: T }` for a field `?T`. The shell never
+    /// sends it. Its `do` leads to no view: `.stay`, a concurrent operation whose `then` stays,
+    /// or a route whose ways do.
+    on_edit: ?Name = null,
 };
 
 /// The constant params of an action, or of a case or the `otherwise` of a route: a struct
@@ -634,6 +639,18 @@ pub const Every = struct {
         var out = interval;
         out.at_once = true;
         return out;
+    }
+};
+
+/// A wait, the request of an effect that `uim.host.wait` runs: the effect ends with no result once
+/// the time has passed, or with `Cancelled` as soon as it is told to stop, as when a newer call
+/// replaces its call. A call that waits so in its first step starts its work once the person
+/// paused: a read an edit starts, which the next edit replaces while it waits.
+pub const Wait = struct {
+    milliseconds: u64,
+
+    pub fn seconds(n: u64) Wait {
+        return .{ .milliseconds = n * 1000 };
     }
 };
 

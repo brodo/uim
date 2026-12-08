@@ -314,6 +314,9 @@ pub const Action = struct {
     /// It ends the question of the call that asks with its view (`def.Target.answer` and
     /// `def.Target.cancel`): its `do` is `.stay`, which it never reaches.
     question: ?QuestionEnd = null,
+    /// The field of its view's form whose edit sends it, by its place among the fields: an action
+    /// the shell never sends.
+    on_edit: ?Index = null,
 };
 
 /// How an action of a view a call asks with ends the question.

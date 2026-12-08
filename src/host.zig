@@ -155,6 +155,20 @@ pub const Every = struct {};
 /// What `every`'s runner points to: it holds nothing.
 var every_state: u8 = 0;
 
+/// The library's executor of an effect whose request is a wait, `uim.Wait`: it ends with no
+/// result once the time has passed, by the clock that goes on while the computer sleeps, or with
+/// `Cancelled` as soon as its job is told to stop, as when a newer call replaces its call. It is
+/// routed with `Host(M).Executor.of(effect, uim.host.wait)`; an effect with another request, or
+/// with a result or progress, doesn't compile (`check.waitEffect`).
+pub const wait: Wait = .{};
+
+/// The type of `wait`.
+pub const Wait = struct {};
+
+/// What `wait`'s executor points to: it holds nothing.
+const WaitState = struct { unused: u8 = 0 };
+var wait_state: WaitState = .{};
+
 /// Who sent a message: the shell, an executor (the outcome and the progress
 /// of a job, and an effect the host fails itself), or a runner (what a run
 /// posts, and a runner that returned).
@@ -259,6 +273,8 @@ pub fn Host(comptime M: type) type {
             io: Io,
             reporter: Reporter,
             cancelled: std.atomic.Value(bool) = .init(false),
+            /// Set once the job is told to stop, which wakes a `sleep`.
+            stop: Io.Event = .unset,
             /// The error `fail` ended the request with.
             failure: ?OpError = null,
 
@@ -274,6 +290,20 @@ pub fn Host(comptime M: type) type {
             /// `step` is handed it.
             pub fn isCancelled(job: *const Job) bool {
                 return job.cancelled.load(.acquire);
+            }
+
+            /// Waits for `duration`, or until the job is told to stop: then `error.Canceled`,
+            /// which ends the effect with `Cancelled` where `run` returns it. The time is that of
+            /// the clock that goes on while the computer sleeps (`Io.Clock.boot`), as a run's
+            /// `sleep` is.
+            pub fn sleep(job: *Job, duration: Io.Duration) error{Canceled}!void {
+                if (job.isCancelled()) return error.Canceled;
+                const timeout: Io.Timeout = .{ .duration = .{ .raw = duration, .clock = .boot } };
+                job.stop.waitTimeout(job.io, timeout) catch |e| switch (e) {
+                    error.Timeout => return,
+                    error.Canceled => return error.Canceled,
+                };
+                return error.Canceled;
             }
 
             /// Reports progress: the case of the job's effect.
@@ -300,6 +330,7 @@ pub fn Host(comptime M: type) type {
             /// Marks the job as cancelled and tells `executor`, once.
             fn cancelWith(job: *Job, executor: ?Executor) void {
                 if (job.cancelled.swap(true, .acq_rel)) return;
+                job.stop.set(job.io);
                 if (executor) |e| e.vtable.cancel(e.ptr, job);
             }
         };
@@ -451,7 +482,7 @@ pub fn Host(comptime M: type) type {
                 return e.vtable.run(e.ptr, job);
             }
 
-            /// Wraps a pointer to an implementation of the one effect `effect`.
+            /// Wraps `uim.host.wait`, or a pointer to an implementation of the one effect `effect`.
             /// It declares `run(job: *Job, request: M.RequestOf(effect))
             /// !M.ResultOf(effect)`; a type is `void` where the effect declares
             /// none. An implementation of many effects is routed with
@@ -461,6 +492,15 @@ pub fn Host(comptime M: type) type {
             /// `job.fail` the error it was given. Routed to another effect,
             /// it fails it as `Internal`.
             pub fn of(comptime effect: M.Effect, impl: anytype) Executor {
+                if (@TypeOf(impl) == Wait) {
+                    if (comptime check.waitEffect(M.definition, @tagName(effect))) |problem| @compileError(problem);
+                    return wrap(effect, WaitState, &wait_state, struct {
+                        fn run(_: *WaitState, job: *Job, request: M.RequestOf(effect)) anyerror!M.ResultOf(effect) {
+                            const ms: i64 = @intCast(@min(request.milliseconds, std.math.maxInt(i64)));
+                            try job.sleep(.fromMilliseconds(ms));
+                        }
+                    }.run);
+                }
                 const T = @typeInfo(@TypeOf(impl)).pointer.child;
                 comptime requireRun(T, .one, effect);
                 return wrap(effect, T, impl, struct {

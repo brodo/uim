@@ -460,6 +460,46 @@ the params of its view (section 8).
   `M.GivenOf(null, action)` for an app's action
 - `then`: Only allowed when `do` is an operation, or a `.replace` of one. Replaces that
   operation's `then` for this action, e.g. a link in Settings that opens a browser but keeps Settings open
+- `on_edit`: A field of the view's form whose edit sends the action (below). The shell never
+  sends it
+
+**An action an edit sends.** A read that starts as a field is edited, such as a search that
+searches the book open as it is typed, is an action of the view with the form that names the
+field in `on_edit`:
+
+```zig
+// Query: struct { text: []const u8 }
+.{ .name = .FindPanel, .kind = .dialog, .form = .Find, .actions = &.{
+    .{ .name = .@"find.text.edited", .on_edit = .text, .do = .to(.@"Op.Find"), .payload = Query },
+    .{ .name = .@"find.close", .do = .back },
+} },
+```
+
+- **The payload is the value edited:** a struct of one field, of the name of the form's field and
+  of the type it holds, `T` where the field is `?T`. The runtime fills it from the edit.
+- **It is taken in the message of the edit.** An edit that is applied and carries the field takes
+  the action after the app core's `edit` hook merged it, as a send takes it: its `when` is read,
+  its context made of the window's params, the view's, what the app core gives it, its constants
+  and the payload, and its `do` resolved; the edit's event is the event of both. An edit that
+  carries two such fields takes their actions in the order of the form's fields. The view that
+  takes it is the one nearest the top of the window with the form, wherever it is in the stack,
+  and nothing over it closes.
+- **Where it isn't available, the edit stands.** Where its `when` doesn't hold, or a call keeps
+  the actions of the window out, the edit is applied and nothing is taken, and nothing is
+  `Rejected`. An edit the runtime refuses takes nothing, and while the app decides to quit an
+  edit takes none.
+- **It doesn't navigate.** Its `do` is `.stay`, a concurrent operation whose `then` (its own or
+  the action's) stays, or a route whose ways do, so the view typed into stays in front. An error
+  of its call at once follows its route, as for any action (section 5.2).
+- **The shell never sends it.** It is in no entry's `actions` or `withheld`, a `send` of it is
+  rejected as `not_available`, and the header has no `send` of an action that every view takes
+  `on_edit` (`M.sentByEditsAlone`). `call.action` names it with its payload, as a send's.
+- **The next edit** replaces the call of the one before, of the same subject, which takes no step
+  more: latest wins (section 5.2). A read that waits for a pause in the typing waits in its first
+  step, with an effect that `uim.host.wait` runs (section 5), which the next edit's call
+  replaces while it waits.
+- A value a form opens with, from a param or a preset of the model, is no edit and sends
+  nothing.
 
 **Availability** depends only on the action's definition and the current state. An open view
 offers an action if four things hold, and a fifth for one whose `do` is a `.cancelOf`:
@@ -1016,6 +1056,17 @@ last step.
   it (`stale`)
 - `turn`: The name of one of the machine's `turns`, which the effect takes (below). Without it
   the effect takes none
+
+**A wait** is an effect whose request is `uim.Wait`, a number of milliseconds, with no result
+and no progress: the library's `uim.host.wait` runs it, and it ends once the time has passed,
+or with `Cancelled` as soon as it is told to stop, as when a newer call replaces its call. A
+call that waits in its first step starts its work once the person paused, such as the read an
+edit of a field starts (section 3.1). The time is the executor's: a log holds the wait's end as
+it holds any effect's, and the simulator's world answers it as any effect.
+
+```zig
+.effects = &.{.{ .name = .Pause, .request = uim.Wait }},
+```
 
 The app core builds a request and reads the outcome of each effect in hooks that are called
 for one operation with its types ([hooks.md](hooks.md)): `step` is handed a union of the effects the
@@ -1772,7 +1823,8 @@ has received, and how many submits of it were refused.
    declared nowhere else. `M.formOf(view)` is the form of a view, or null, at compile time and
    at run time.
 2. **Editing:** field edits go to the app core with `edit(form, fields)`. They are not actions,
-   and they are refused if no open view has the form. An edit sends the fields that changed.
+   and they are refused if no open view has the form. An edit sends the fields that changed,
+   and takes the actions its fields send, those whose `on_edit` names them (section 3.1).
    The app core keeps the values: it merges each edit, presets the values when a view opens,
    and may set them in a reducer. `uim.FormStore(M)` holds them for it: a field of the app core
    with `get`, `set`, `open`, `openFor`, `close` and `edit` per form, each form null while it
@@ -2071,6 +2123,12 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   the name of a field of the action's payload or of one of its constants, such as
   `views.Home.actions.open.given.id: the payload has a field of its name too; a send has one
   value of a name`.
+- An action an edit sends (`on_edit`, section 3.1) is a global action or an app's, of a view
+  without a form, names a field its form doesn't have or a secret field, has `valid_form`, names
+  a field another action of its view names, has a payload other than a struct of one field of
+  the field's name and of the type it holds, or a `do` that leads to a view, such as
+  `views.FindPanel.actions.find.text.edited.on_edit: its payload's text is ?[]const u8, the
+  field holds []const u8`.
 - A view or operation can be reached without one of its required params. A param counts as
   supplied if the view the action is sent in requires it, if the action sets it in `params`,
   if the action's payload requires it, if the action is given it as a `T`, if the window it is
@@ -2132,6 +2190,11 @@ data is nothing or a `uim.Instant`, or starts one task. Another is a compile err
 `sources.Clock: uim.host.every runs a source that posts one kind or starts one task, but it
 posts 2 and starts 0`, or `sources.Clock: uim.host.every runs a source that posts a kind that
 carries nothing or a uim.Instant, but tick carries a Count`.
+
+A route of an effect to `uim.host.wait` (`Host(M).Executor.of(effect, uim.host.wait)`) checks
+one thing more (`uim.check.waitEffect`): the effect's request is `uim.Wait`, and it has no
+result and no progress, such as `effects.Pause: uim.host.wait runs an effect that has no result,
+not app.Hits`.
 
 A test of the project checks one thing more, when it runs: no stack a window can hold is
 deeper than the machine's `max_depth` (section 3).

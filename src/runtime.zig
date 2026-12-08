@@ -3157,7 +3157,65 @@ pub fn Runtime(comptime M: type) type {
             ));
             rt.app.vtable.edit(rt.app.ptr, w.ref(), fields);
             rt.changed();
-            return rt.guard(rt.snapshot());
+            return rt.guard(rt.editActions(w, fields));
+        }
+
+        /// After an edit of `w` is applied: the actions its fields send (`on_edit`), each where
+        /// it is available, by the view nearest the top with the form, in the order of the
+        /// form's fields, then the event. While the app decides to quit, an edit takes none.
+        fn editActions(rt: *Self, w: *Window, fields: M.Fields) Broken!Event {
+            if (comptime M.edit_actions.len == 0) return rt.snapshot();
+            if (rt.status != .running) return rt.snapshot();
+            const form = std.meta.activeTag(fields);
+            const at = formPlace(w, form) orelse return rt.broken("an edit applied with no view of its form");
+            const view = w.stack.held[at].frame.view;
+            var event: ?Event = null;
+            inline for (M.edit_actions) |e| if (e.form == form and e.view == view) {
+                // An error at once of an action before may have closed the view or the window.
+                if (event != null) {
+                    if (rt.status != .running or rt.openWindow(w.id) == null) return event.?;
+                    if (formPlace(w, form) != at or w.stack.held[at].frame.view != view) return event.?;
+                }
+                if (M.editPayload(e, @field(fields, @tagName(e.form)))) |payload| {
+                    if (try rt.editAction(w, at, e.action, payload)) |ev| event = ev;
+                }
+            };
+            return event orelse rt.snapshot();
+        }
+
+        /// The name of the field at `field` among the fields of `form`.
+        fn fieldName(form: M.Form, field: m.Index) []const u8 {
+            if (comptime M.edit_actions.len == 0) unreachable; // only an action an edit sends names one
+            switch (form) {
+                inline else => |f| return @typeInfo(M.FieldsOf(f)).@"struct".field_names[field],
+            }
+        }
+
+        /// The place in the stack of `w` of the view nearest the top whose form is `form`.
+        fn formPlace(w: *const Window, form: M.Form) ?usize {
+            var i = w.stack.len;
+            while (i > 0) {
+                i -= 1;
+                if (M.formOf(w.stack.held[i].frame.view) == form) return i;
+            }
+            return null;
+        }
+
+        /// The action `action` an edit sends, taken by the view at `at` of the stack of `w` with
+        /// `payload`, the value edited, as a send takes it, but that nothing over the view closes:
+        /// the event it led to, or null where it is not available and nothing was taken.
+        fn editAction(rt: *Self, w: *Window, at: usize, action: M.Action, payload: M.Payload) Broken!?Event {
+            const frame = w.stack.held[at].frame;
+            const info = findAction(frame.view, action) orelse return rt.broken("an edit's action its view lacks");
+            Always.at(.edit_action_is_sent_by_an_edit, info.def.on_edit != null and !info.app);
+            if (rt.refusalAt(w, at, info, rt.liveState()) != null) return null;
+            var context = windowContext(w);
+            typed.merge(&context, frame.params);
+            rt.mergeGiven(&context, w, at, frame.view, info);
+            w.slot.clearError();
+            typed.merge(&context, M.actionConstants(.of(info), info.place));
+            typed.merge(&context, payload);
+            return try rt.resolveTarget(w, info.def.do, action, payload, context, info.def.then, null, null);
         }
 
         /// A message a driver could not read, as from the C ABI, sent to the
@@ -3616,6 +3674,12 @@ pub fn Runtime(comptime M: type) type {
             if (w.slot.busy(found) and !rt.quitAsksIn(w)) return reject(message, .busy, rt.waitingFor(&w.slot));
             const info = found orelse
                 return reject(message, .no_such_action, print(a, "{t} has no action {t}", .{ on_top.?.view, action }));
+            if (info.def.on_edit) |field| {
+                // The checks allow `on_edit` only on an action of a view with a form.
+                const form = M.formOf(w.stack.held[at.?].frame.view).?;
+                const detail = print(a, "an edit of {t}.{s} sends it", .{ form, fieldName(form, field) });
+                return reject(message, .not_available, detail);
+            }
             const refused = rt.refusalAt(w, at, info, rt.liveState());
             if (refused) |why| switch (why) {
                 .busy => return reject(message, .busy, rt.waitingFor(&w.slot)),
@@ -5488,7 +5552,8 @@ pub fn Runtime(comptime M: type) type {
                 if (!on_top or !rt.quitAsksIn(w)) return .{ .actions = &.{}, .withheld = &.{} };
                 const live = rt.liveState();
                 for (viewDef(frame.view).accepts) |*info| {
-                    if (info.app or quitsOrCloses(info) or rt.refusalAt(w, index, info, live) != null) continue;
+                    if (info.app or quitsOrCloses(info) or info.def.on_edit != null) continue;
+                    if (rt.refusalAt(w, index, info, live) != null) continue;
                     must(actions.append(a, toEnum(M.Action, info.def.action)));
                 }
                 return .{ .actions = actions.items, .withheld = &.{} };
@@ -5504,6 +5569,8 @@ pub fn Runtime(comptime M: type) type {
             }
             var held: std.ArrayList(Withheld) = .empty;
             for (viewDef(frame.view).accepts) |*info| {
+                // The shell never sends an action an edit sends: it is neither offered nor withheld.
+                if (info.def.on_edit != null) continue;
                 const action = toEnum(M.Action, info.def.action);
                 const refused = rt.refusalAt(w, index, info, live) orelse {
                     must(actions.append(a, action));
