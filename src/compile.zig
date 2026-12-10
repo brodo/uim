@@ -1552,7 +1552,8 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// param neither `view` holds nor the action is given, nor if it
             /// holds in `view` for no values of what it reads beside the view,
             /// where those have few values each (`valueCount`) and at most
-            /// `tried_values` combinations. The runtime never makes such an
+            /// `tried_values` combinations, or at most that many the facts of
+            /// the view leave (`related`). The runtime never makes such an
             /// action available there, and the simulator has no point for it.
             pub fn canHold(comptime view: View, comptime owner: Owner, comptime place: usize) bool {
                 const a = actionDef(owner, place);
@@ -1876,7 +1877,7 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// A condition without reasons is tried until a value holds; one with reasons with
             /// every value, to gather its reasons. In a machine with relations, the `when` of an
             /// action in a view is tried with the values the facts of the view that bear on it
-            /// leave (`related`), where they can be tried.
+            /// leave (`related`), where they can be tried, up to `tried_values` combinations left.
             fn trial(comptime name: def.Name, comptime place: Place, comptime view: ?View, comptime G: type) Trial {
                 const all: [d.relations.len]bool = @splat(true);
                 return trialUnder(name, place, view, G, &all);
@@ -1965,9 +1966,18 @@ pub fn Compiled(comptime d: def.Machine) type {
             /// The facts are the view's `requires` and each relation `allowed` flags that stands
             /// in the view, each read as the `requires` is (`factHolds`); one bears on it where it
             /// reads a variable the condition reads, or one another such fact reads. A variable
-            /// of a param the action is given is the action's, which no fact reads. Null where
-            /// no fact bears on it, or a variable has many values, or the combinations are more
-            /// than `tried_values`: the trial is then the plain one.
+            /// of a param the action is given is the action's, which no fact reads.
+            ///
+            /// The facts that read a variable in common are a group (`factGroups`), tried apart
+            /// from the condition: each combination of the group's variables in which its facts
+            /// hold leaves the values it holds of the condition's variables (`leftBy`). The
+            /// condition is then tried with each combination each group leaves, and each value of
+            /// a variable no group reads: the combinations the facts rule out are never counted,
+            /// so a condition of more than `tried_values` combinations is tried where the facts
+            /// leave at most that many. A group with a variable of many values, or more than
+            /// `tried_values` combinations, is left out. Null where no group is left, or a
+            /// variable of the condition has many values, or the combinations left are more than
+            /// `tried_values`: the trial is then the plain one.
             fn related(
                 comptime name: def.Name,
                 comptime place: Place,
@@ -1990,6 +2000,9 @@ pub fn Compiled(comptime d: def.Machine) type {
                     slot.* = vars.len;
                     vars = vars ++ .{TrialVariable{ .read = r, .T = Tried(r, P, place, view, G), .given = given }};
                 }
+                // The condition's own variables come first among `vars`, those only a fact reads
+                // after them.
+                const own_vars = vars.len;
                 // A `requires` that reads a param the view doesn't hold never holds, and the
                 // view is never open: it is no fact there.
                 var candidates: []const def.Name = &.{};
@@ -2021,27 +2034,49 @@ pub fn Compiled(comptime d: def.Machine) type {
                     }
                 }
                 if (facts.len == 0) return null;
-                var counts: [vars.len]usize = undefined;
+                const count = if (c.why) |W| @typeInfo(W).@"enum".field_names.len else 0;
+                const none: [count]bool = @splat(false);
+                var counts: [vars.len]?usize = undefined;
+                for (vars, &counts) |v, *n| n.* = valueCount(v.T);
+                for (counts[0..own_vars]) |n| if (n == null) return null;
+                const groups = factGroups(vars, facts);
+                // Each group leaves some combinations of the condition's variables it holds;
+                // those are tried, and every value of each variable no group holds.
+                var lefts: []const Left = &.{};
+                var bound: [vars.len]bool = @splat(false);
+                for (groups) |group| {
+                    const left = leftBy(view, vars, &counts, own_vars, group) orelse continue;
+                    if (left.keys.len == 0) return .{ .can_hold = false, .given = &none };
+                    for (left.tied) |i| bound[i] = true;
+                    lefts = lefts ++ .{left};
+                }
+                if (lefts.len == 0) return null;
                 var total: usize = 1;
-                for (vars, &counts) |v, *n| {
-                    n.* = valueCount(v.T) orelse return null;
-                    total *= n.*;
+                for (counts[0..own_vars], bound[0..own_vars]) |n, b| if (!b) {
+                    total *= n.?;
+                    if (total > tried_values) return null;
+                };
+                for (lefts) |left| {
+                    total *= left.keys.len;
                     if (total > tried_values) return null;
                 }
-                const count = if (c.why) |W| @typeInfo(W).@"enum".field_names.len else 0;
                 var can_hold = false;
                 var given: [count]bool = @splat(false);
                 for (0..total) |combination| {
-                    var at: [vars.len]usize = undefined;
+                    var at: [vars.len]usize = @splat(0);
                     var rest = combination;
-                    for (&at, counts) |*k, n| {
-                        k.* = rest % n;
-                        rest /= n;
+                    for (at[0..own_vars], counts[0..own_vars], bound[0..own_vars]) |*k, n, b| if (!b) {
+                        k.* = rest % n.?;
+                        rest /= n.?;
+                    };
+                    for (lefts) |left| {
+                        var key = left.keys[rest % left.keys.len];
+                        rest /= left.keys.len;
+                        for (left.tied) |i| {
+                            at[i] = key % counts[i].?;
+                            key /= counts[i].?;
+                        }
                     }
-                    const left = for (facts) |f| {
-                        if (!factHolds(f, view, vars, &at)) break false;
-                    } else true;
-                    if (!left) continue;
                     var args: Args(name, place, view, G) = undefined;
                     for (c.reads, slots, 0..) |r, k, i| {
                         args[i] = if (r.of == .view) view else valueAt(vars[k].T, at[k]);
@@ -2052,9 +2087,107 @@ pub fn Compiled(comptime d: def.Machine) type {
                         .no => |why| given[valueIndex(W, why)] = true,
                     } else if (said) can_hold = true;
                 }
-                const none: [count]bool = @splat(false);
                 const done = if (can_hold) given else none;
                 return .{ .can_hold = can_hold, .given = &done };
+            }
+
+            /// Facts that read the same variables, by one or through others, and the variables
+            /// they read, by their place among the variables of a trial.
+            const FactGroup = struct { facts: []const def.Name, members: []const usize };
+
+            /// The facts `facts` in groups: two facts that read a variable of `vars` in common
+            /// are of one group, and so are two that each share one with a third.
+            fn factGroups(comptime vars: []const TrialVariable, comptime facts: []const def.Name) []const FactGroup {
+                var label: [vars.len]usize = undefined;
+                for (&label, 0..) |*l, i| l.* = i;
+                for (facts) |f| {
+                    var first: ?usize = null;
+                    for (declOf(f).reads) |r| if (r.of != .view) {
+                        const l = label[varOf(vars, r).?];
+                        const to = first orelse {
+                            first = l;
+                            continue;
+                        };
+                        if (l != to) for (&label) |*x| if (x.* == l) {
+                            x.* = to;
+                        };
+                    };
+                }
+                var out: []const FactGroup = &.{};
+                var done: [vars.len]bool = @splat(false);
+                for (facts) |f| {
+                    const l = for (declOf(f).reads) |r| {
+                        if (r.of != .view) break label[varOf(vars, r).?];
+                    } else unreachable;
+                    if (done[l]) continue;
+                    done[l] = true;
+                    var group: FactGroup = .{ .facts = &.{}, .members = &.{} };
+                    for (facts) |g| for (declOf(g).reads) |r| if (r.of != .view) {
+                        if (label[varOf(vars, r).?] == l) group.facts = group.facts ++ .{g};
+                        break;
+                    };
+                    for (label, 0..) |x, i| if (x == l) {
+                        group.members = group.members ++ .{i};
+                    };
+                    out = out ++ .{group};
+                }
+                return out;
+            }
+
+            /// What the facts of a group leave of the condition's variables it reads, `tied`,
+            /// by their place among the variables of a trial: each combination of their values,
+            /// `keys`, that some values of the other variables of the group complete to one in
+            /// which each fact of the group holds. A key holds the place of the value of each
+            /// variable of `tied` in turn, the first the lowest.
+            const Left = struct { tied: []const usize, keys: []const usize };
+
+            /// What the facts of `group` leave of the condition's variables, the first `own` of
+            /// `vars`, each of whose values `counts` counts, null for many; null where a
+            /// variable of the group has many values, or the group's combinations are more
+            /// than `tried_values`, as its facts are then not tried.
+            fn leftBy(
+                comptime view: View,
+                comptime vars: []const TrialVariable,
+                comptime counts: []const ?usize,
+                comptime own: usize,
+                comptime group: FactGroup,
+            ) ?Left {
+                var total: usize = 1;
+                for (group.members) |i| {
+                    total *= counts[i] orelse return null;
+                    if (total > tried_values) return null;
+                }
+                var tied: []const usize = &.{};
+                var key_count: usize = 1;
+                for (group.members) |i| if (i < own) {
+                    tied = tied ++ .{i};
+                    key_count *= counts[i].?;
+                };
+                var seen: [key_count]bool = @splat(false);
+                for (0..total) |combination| {
+                    var at: [vars.len]usize = @splat(0);
+                    var rest = combination;
+                    for (group.members) |i| {
+                        at[i] = rest % counts[i].?;
+                        rest /= counts[i].?;
+                    }
+                    const holds_all = for (group.facts) |f| {
+                        if (!factHolds(f, view, vars, &at)) break false;
+                    } else true;
+                    if (!holds_all) continue;
+                    var key: usize = 0;
+                    var radix: usize = 1;
+                    for (tied) |i| {
+                        key += at[i] * radix;
+                        radix *= counts[i].?;
+                    }
+                    seen[key] = true;
+                }
+                var keys: []const usize = &.{};
+                for (seen, 0..) |s, k| if (s) {
+                    keys = keys ++ .{k};
+                };
+                return .{ .tied = tied, .keys = keys };
             }
 
             /// Does the fact `n`, a condition read as a `requires` is, hold in `view` where each

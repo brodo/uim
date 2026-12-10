@@ -9,7 +9,9 @@
 //! and a project names the two that no session reaches by hand; with the relation "a draft is a
 //! member's", they are no points, and a core that keeps a draft as the reader signs out fails a
 //! session at the state that breaks the relation. The same machine with the reader in a window's
-//! state leaves out the same points, and its relation is read from the window.
+//! state leaves out the same points, and its relation is read from the window. A condition that
+//! reads more combinations than the trial counts is tried where the facts leave fewer, and the
+//! relation rules out its reasons too.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -180,6 +182,73 @@ const Menus = uim.Compiled(.{
     .relations = &.{.{ .always = .editedNoteIsChange }},
 });
 
+/// A machine whose condition reads more values than the trial counts: three shelves of eight
+/// places each and the account, 1536 combinations. Publish is withheld from a guest, from one
+/// signed out, and where every shelf is at its first place. PublishView requires a draft, and
+/// with the relation "a draft is a member's" the facts leave 512 combinations there.
+pub const Place = enum { first, second, third, fourth, fifth, sixth, seventh, eighth };
+pub const PublishWithheld = enum { guest, signedOut, emptyShelves };
+
+pub const wide_conditions = struct {
+    pub fn canPublish(account: Account, top: Place, middle: Place, bottom: Place) uim.Holds(PublishWithheld) {
+        switch (account) {
+            .member => {},
+            .guest => return .{ .no = .guest },
+            .signedOut => return .{ .no = .signedOut },
+        }
+        if (top == .first and middle == .first and bottom == .first) return .{ .no = .emptyShelves };
+        return .yes;
+    }
+
+    pub const hasDraft = conditions.hasDraft;
+    pub const draftOfMember = conditions.draftOfMember;
+};
+
+fn wideMachine(comptime relations: []const uim.def.Relation) uim.Machine {
+    return .{
+        .start = .to(.Home),
+        .state = struct {
+            reader: struct { account: Account = .member, hasDraft: bool = false } = .{},
+            shelves: struct { top: Place = .first, middle: Place = .first, bottom: Place = .first } = .{},
+        },
+        .global = &.{.{ .name = .publish, .do = .stay, .when = .canPublish }},
+        .views = &.{
+            .{
+                .name = .Home,
+                .kind = .main,
+                .global = true,
+                .actions = &.{.{ .name = .showDraft, .do = .to(.PublishView), .when = .hasDraft }},
+            },
+            .{
+                .name = .PublishView,
+                .kind = .main,
+                .global = true,
+                .requires = .{ .holds = .hasDraft, .otherwise = .to(.Home) },
+                .actions = &.{.{ .name = .home, .do = .to(.Home) }},
+            },
+        },
+        .conditions = &.{
+            .{
+                .name = .canPublish,
+                .reads = &.{
+                    .state(.@"reader.account"),
+                    .state(.@"shelves.top"),
+                    .state(.@"shelves.middle"),
+                    .state(.@"shelves.bottom"),
+                },
+                .why = PublishWithheld,
+            },
+            .{ .name = .hasDraft, .reads = &.{.state(.@"reader.hasDraft")} },
+            .{ .name = .draftOfMember, .reads = &.{ .state(.@"reader.hasDraft"), .state(.@"reader.account") } },
+        },
+        .holds = wide_conditions,
+        .relations = relations,
+    };
+}
+
+const WidePlain = uim.Compiled(wideMachine(&.{}));
+const WideRelated = uim.Compiled(wideMachine(&of_member));
+
 /// The app core and the world of the machine `M`, whose reader is in the live state. The world
 /// switches the account through every value in turn. A core that keeps its draft as the reader
 /// stops being a member breaks the relation.
@@ -313,6 +382,28 @@ test "a relation of a projection and the state leaves out a reason the menu's re
         "the relation editedNoteIsChange, with the requires of NoteMenu",
         comptime S.whyNoPoint(no_changes).?,
     );
+}
+
+/// Is the reason `reason` of publish in `view` a point of the simulation of `M`?
+fn isPublishPoint(comptime M: type, view: M.View, reason: PublishWithheld) bool {
+    const S = uim.sim.Simulation(M);
+    const point: S.Point = .{ .reason = .{ .view = view, .reason = .{ .canPublish = reason } } };
+    for (S.points) |p| if (std.meta.eql(p, point)) return true;
+    return false;
+}
+
+test "a relation rules out a reason of a condition that reads more combinations than the trial counts" {
+    try expect(3 * 8 * 8 * 8 > uim.compile.tried_values);
+    for (std.enums.values(PublishWithheld)) |reason| {
+        try expect(isPublishPoint(WidePlain, .Home, reason));
+        try expect(isPublishPoint(WidePlain, .PublishView, reason));
+        try expect(isPublishPoint(WideRelated, .Home, reason));
+    }
+    try expect(isPublishPoint(WideRelated, .PublishView, .emptyShelves));
+    try expect(!isPublishPoint(WideRelated, .PublishView, .guest));
+    try expect(!isPublishPoint(WideRelated, .PublishView, .signedOut));
+    const why = comptime WideRelated.conditions.ruledOut(.PublishView, .global, 0, .{ .canPublish = .guest });
+    try expectEqualStrings("the relation draftOfMember, with the requires of PublishView", why.?);
 }
 
 test "a reason that is no point is named with what rules it out" {

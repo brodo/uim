@@ -1460,7 +1460,7 @@ gives one of `holds` and `holds_of`.
   each value of its answer, of `?A` where the view holds the param as a `?T` and the function
   takes a `?A`. A condition with another variable, or more combinations, is taken as able to
   hold. In a machine with relations, the `when` of an action is tried with the values the facts
-  of its view leave (section 6.2).
+  of its view leave, and the combinations they rule out are not counted (section 6.2).
 - **A condition that holds for no values with a param null proves the param there.** In the
   `when` of an action, a param the action is given as a `?T`, or the top view holds as one, is
   tried null, with each projection of it, beside every combination of the values of the other
@@ -1636,9 +1636,15 @@ there for `signedOut`, and that reason is no point of the simulation in the view
   combination of their values in which a fact doesn't hold is left out. A reason no combination
   left gives is no reason of the condition in the view (`reasonsIn`), so no point of the
   simulation; where no combination left holds, the action is not available there, as for any
-  condition that can't hold in a view. A condition whose variables, with the facts', have many
-  values or more than `tried_values` combinations is tried without the facts. In a machine that
-  names no relation, the trial reads no fact, a `requires` neither.
+  condition that can't hold in a view. The facts that read a variable in common are tried as a
+  group, apart from the condition, and leave the combinations of the condition's variables they
+  read in which they can all hold; the condition is tried with those alone, beside every value of
+  a variable no fact reads. What the facts rule out is never counted, so a condition of more than
+  `tried_values` combinations is tried in a view whose facts leave at most that many. A group of
+  facts with a variable of many values, or more than `tried_values` combinations, is left out of
+  the trial; a condition with a variable of many values, or more than `tried_values` combinations
+  left, is tried without the facts. In a machine that names no relation, the trial reads no fact,
+  a `requires` neither.
 - **What rules a reason out is named.** `M.conditions.ruledOut(view, owner, place, reason)` says
   which facts rule out a reason the condition could give by what it reads alone, such as `the
   relation syncedSignedIn, with the requires of SyncLog`, and null for another; the simulation's

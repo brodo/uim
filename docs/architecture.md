@@ -609,7 +609,8 @@ window (`Runtime(M).One`).
     `test/open_with_test.zig` (the windows calls in no window found, opened or brought forward
     and gone on in),
     `test/relations_test.zig` (the reasons a relation rules out, of the state, a window's and a
-    projection, no points and named so, and a core that breaks one failing a session), and on a
+    projection, and of a condition of more combinations than the trial counts, no points and
+    named so, and a core that breaks one failing a session), and on a
     machine of two kinds `test/windows_sim_test.zig`: two windows of one kind and of two kinds,
     `.openEach`, `.openAt` and `.reopen`, the app's actions, a close while calls run, a quit
     that leaves a closing window as it is, the points of each kind, an invariant that names its
