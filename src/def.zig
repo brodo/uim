@@ -201,6 +201,7 @@ pub const Target = struct {
         quit,
         open,
         open_at,
+        over,
         open_each,
         open_with,
         reopen,
@@ -215,7 +216,8 @@ pub const Target = struct {
     name: ?Name = null,
     /// Close the top view unless it is a main view, then continue with `name`.
     replaces: bool = false,
-    /// Where `.openAt` and `.openWith` go on in the window, and where `.cancelOf` goes on.
+    /// Where `.openAt` and `.openWith` go on in the window, where `.over` goes on over its view,
+    /// and where `.cancelOf` goes on.
     at: ?*const Target = null,
 
     /// Close the top view. The bottom main view is never closed.
@@ -256,6 +258,14 @@ pub const Target = struct {
     pub fn openAt(kind: Name, comptime at: Target) Target {
         const held = at;
         return .{ .where = .open_at, .name = kind, .at = &held };
+    }
+
+    /// The view `view`, shown as `.to(view)` shows it, and then on at `at` in the same window and
+    /// the same message, with the same context, `view` on top: a view opened over it, a route, an
+    /// operation or `.stay`.
+    pub fn over(view: Name, comptime at: Target) Target {
+        const held = at;
+        return .{ .where = .over, .name = view, .at = &held };
     }
 
     /// Cancel each call of the operation `op` made where the action is sent, in

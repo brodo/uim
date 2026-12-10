@@ -4731,6 +4731,16 @@ pub fn Runtime(comptime M: type) type {
                         try rt.show(w, toEnum(M.View, v), context);
                         return rt.snapshot();
                     },
+                    // The view is shown as `.view` shows it, then the machine goes on at the target
+                    // in the same window and message, with the same context, the view on top.
+                    .over => |o| {
+                        const w = in orelse return rt.broken(
+                            print(a, "an .over of {t} with no window", .{toEnum(M.View, o.view)}),
+                        );
+                        try rt.show(w, toEnum(M.View, o.view), context);
+                        target = o.target.*;
+                        continue;
+                    },
                     .open => |k| {
                         const opened = try rt.openKind(in, toEnum(M.WindowKind, k), context, true);
                         if (opened.new) return rt.beginWindow(opened.w);

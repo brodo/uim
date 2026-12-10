@@ -57,7 +57,11 @@
 //!    `.openAt` opens a kind whose `start` takes no slot before a view, one
 //!    global action closes a window at most, and a condition reads of a
 //!    window what its place has, a relation what each kind of each view it
-//!    stands in has (`places`, `windowReadsOf`).
+//!    stands in has (`places`, `windowReadsOf`). What an `.over` goes on at
+//!    keeps the view it shows: it reaches no `.back`, `.home`, `.replace`,
+//!    `.quit`, `.close`, target of the windows, main view or view whose kind
+//!    closes the first, through its routes and its operations' `then`
+//!    (`overs`).
 //! 3. A detached operation doesn't continue with a blocking or detached one,
 //!    and its error routes, and the fallbacks it takes where its call follows
 //!    its routes, don't close a view.
@@ -312,6 +316,7 @@ pub fn problem(comptime types: Types, comptime d: def.Machine, comptime tables: 
     if (c.modelOpens()) |p| return p;
     if (c.reachability()) |p| return p;
     if (c.windows()) |p| return p;
+    if (c.overs()) |p| return p;
     if (c.appError()) |p| return p;
     if (c.detached()) |p| return p;
     return c.params();
@@ -1617,6 +1622,7 @@ fn Checker(comptime compiled: Types) type {
                 const goes = x.target.goes();
                 const needs: ?[]const u8 = switch (goes) {
                     .view => |v| "the view " ++ t.views[v].name,
+                    .over => |o| "an .over of the view " ++ t.views[o.view].name,
                     .back, .home, .replace, .reopen, .close => "." ++ @tagName(goes),
                     .reopen_with => ".reopenWith",
                     else => null,
@@ -1628,6 +1634,70 @@ fn Checker(comptime compiled: Types) type {
                 );
             }
             return c.windowReads(reached);
+        }
+
+        /// What an `.over` goes on at keeps the view it shows: it reaches no `.back`, `.home`,
+        /// `.replace`, `.quit`, `.close`, target of the windows or main view, nor a view whose
+        /// kind closes the first as it opens, through the cases and the `otherwise` of its routes
+        /// and the `then` of its operations of every mode. The error routes of those operations
+        /// are not followed: one may undo the view. An action whose `do` is an `.over` has no
+        /// `then` of its own, which needs a `do` that is an operation.
+        fn overs(comptime c: Self) ?[]const u8 {
+            const t = c.t;
+            for (c.allTargets()) |x| if (x.target == .over) {
+                const o = x.target.over;
+                if (overUndoes(t, o.view, o.target.*, &.{})) |what| return say(
+                    x.at,
+                    "the target it goes on at over {s} reaches {s}, which undoes the view it shows",
+                    .{ t.views[o.view].name, what },
+                );
+            };
+            return null;
+        }
+
+        /// What `target`, followed over the view `first`, reaches that undoes it, by its name;
+        /// null where it reaches none. `seen` are the routes and the operations on the way, by node.
+        fn overUndoes(
+            comptime t: *const m.Tables,
+            comptime first: m.Index,
+            comptime target: m.Target,
+            comptime seen: []const usize,
+        ) ?[]const u8 {
+            const rank = t.views[first].kind.rank();
+            return switch (target) {
+                .stay => null,
+                .back, .home, .quit, .close => "." ++ @tagName(target),
+                .replace => ".replace",
+                .open, .open_at, .open_each, .open_with, .reopen, .reopen_with => "a target of the windows",
+                .cancel_of => ".cancelOf",
+                .view => |v| viewUndoes(t, rank, v),
+                .over => |o| viewUndoes(t, rank, o.view) orelse overUndoes(t, o.view, o.target.*, seen),
+                .route => |r| blk: {
+                    const n = t.views.len + r;
+                    if (std.mem.indexOfScalar(usize, seen, n) != null) break :blk null;
+                    for (t.routes[r].cases ++ .{t.routes[r].otherwise}) |to| {
+                        if (overUndoes(t, first, to, seen ++ .{n})) |what| break :blk what;
+                    }
+                    break :blk null;
+                },
+                .operation => |i| blk: {
+                    const n = t.views.len + t.routes.len + i;
+                    if (std.mem.indexOfScalar(usize, seen, n) != null) break :blk null;
+                    break :blk overUndoes(t, first, t.operations[i].then, seen ++ .{n});
+                },
+            };
+        }
+
+        /// The name of the view `v` where it closes a view of `rank` as it opens over it: a main
+        /// view, a dialog over a transient view, a transient view over one of its rank or higher.
+        fn viewUndoes(comptime t: *const m.Tables, comptime rank: u2, comptime v: m.Index) ?[]const u8 {
+            const kind = t.views[v].kind;
+            const closed = switch (kind) {
+                .main => true,
+                .dialog => rank != 0,
+                .foldout, .popover, .menu => rank != 0 and kind.rank() <= rank,
+            };
+            return if (closed) "the " ++ @tagName(kind) ++ " view " ++ t.views[v].name else null;
         }
 
         /// A `.reopenWith` is the `then` of a blocking operation, its own or that of an action
@@ -1659,6 +1729,7 @@ fn Checker(comptime compiled: Types) type {
                     .open_at, .open_with => |o| others = others ++ .{
                         m.Placed{ .place = x.place, .target = o.target.* },
                     },
+                    .over => |o| others = others ++ .{m.Placed{ .place = x.place, .target = o.target.* }},
                     else => {},
                 }
             }
@@ -1697,6 +1768,7 @@ fn Checker(comptime compiled: Types) type {
             return switch (target) {
                 .reopen => true,
                 .replace => |inner| reachesReopen(t, inner.*, seen),
+                .over => |o| reachesReopen(t, o.target.*, seen),
                 .cancel_of => |x| reachesReopen(t, x.target.*, seen),
                 .route => |ri| {
                     if (std.mem.indexOfScalar(usize, seen, ri) != null) return false;
@@ -1958,6 +2030,15 @@ fn Checker(comptime compiled: Types) type {
                 // A `.cancelOf` goes on at its target with what it was given.
                 if (next.target == .cancel_of) {
                     todo = todo ++ .{Way{ .target = next.target.cancel_of.target.*, .given = given }};
+                    continue;
+                }
+                // `.over` shows its view and goes on at its target, each with the one context.
+                if (next.target == .over) {
+                    const o = next.target.over;
+                    todo = todo ++ .{
+                        Way{ .target = .{ .view = o.view }, .given = given },
+                        Way{ .target = o.target.*, .given = given },
+                    };
                     continue;
                 }
                 // `.openWith` takes its params from the app core's `reopens`, and goes on in the
@@ -2239,6 +2320,8 @@ fn nodeOf(comptime t: *const m.Tables, comptime target: m.Target) ?usize {
         .operation => |i| t.views.len + t.routes.len + i,
         .replace => |inner| nodeOf(t, inner.*),
         .cancel_of => |x| nodeOf(t, x.target.*),
+        // An `.over`'s view and what it goes on at are followed apart.
+        .over => null,
         .back, .home, .stay, .quit, .open, .open_at, .open_each, .open_with, .reopen, .reopen_with, .close => null,
     };
 }
@@ -2415,6 +2498,10 @@ fn placesWalked(comptime t: *const m.Tables) Walked {
             .open_at, .open_with => |o| todo = todo ++ .{
                 Hop{ .target = t.windows[o.kind].start, .kind = o.kind },
                 Hop{ .target = o.target.*, .kind = o.kind },
+            },
+            .over => |o| todo = todo ++ .{
+                Hop{ .target = .{ .view = o.view }, .kind = hop.kind },
+                Hop{ .target = o.target.*, .kind = hop.kind },
             },
             .quit => if (t.at_quit) |q| {
                 todo = todo ++ .{Hop{ .target = .{ .operation = q }, .kind = hop.kind }};
@@ -2646,6 +2733,8 @@ fn reachesExclusive(
     comptime seen: []bool,
 ) bool {
     if (target == .cancel_of) return reachesExclusive(t, target.cancel_of.target.*, then_override, seen);
+    // The view is shown, but what goes on over it in the same message may take the slot.
+    if (target == .over) return reachesExclusive(t, target.over.target.*, then_override, seen);
     if (target == .reopen or target == .reopen_with) return true;
     const n = nodeOf(t, target) orelse return false;
     if (seen[n]) return false;
@@ -2754,6 +2843,10 @@ fn operationsReached(
         switch (step.target) {
             .open_at, .open_with => |o| {
                 todo = todo ++ .{Step{ .target = o.target.*, .then = step.then, .kind = o.kind }};
+                continue;
+            },
+            .over => |o| {
+                todo = todo ++ .{Step{ .target = o.target.*, .then = step.then, .kind = step.kind }};
                 continue;
             },
             else => {},
@@ -2888,6 +2981,7 @@ fn viewsOpened(comptime t: *const m.Tables, comptime target: m.Target, comptime 
         .replace => |inner| viewsOpened(t, inner.*, seen),
         .open_at, .open_with => |o| viewsOpened(t, o.target.*, seen),
         .cancel_of => |x| viewsOpened(t, x.target.*, seen),
+        .over => |o| &[_]usize{o.view} ++ viewsOpened(t, o.target.*, seen),
         .route => |r| blk: {
             for (seen) |s| if (s == r) break :blk &.{};
             var out: []const usize = &.{};

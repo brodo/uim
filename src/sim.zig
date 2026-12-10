@@ -1381,6 +1381,12 @@ pub fn Simulation(comptime M: type) type {
                         out.reach.add(inner.reach);
                         out.nodes = out.nodes ++ inner.nodes;
                     },
+                    .over => |x| {
+                        out.reach.views.set(x.view);
+                        const inner = partsOf(x.target.*);
+                        out.reach.add(inner.reach);
+                        out.nodes = out.nodes ++ inner.nodes;
+                    },
                 }
                 return out;
             }

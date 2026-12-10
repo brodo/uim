@@ -44,6 +44,8 @@
 //!   happens while it asks but the end of its question.
 //! - The target of each `.openAt` and `.openWith` of the kind, wherever it
 //!   stands in the machine, is followed from every state whose slot is free.
+//! - An `.over` shows its view, and its target is followed in the same
+//!   message over the stack that makes.
 //! - Each dialog the model opens in the kind (`opens`) opens over every
 //!   stack between two messages that holds no such dialog, where the slot
 //!   holds no blocking call that asks nothing and no question is on top; its
@@ -83,6 +85,8 @@ pub const Sizes = struct {
     open_ats: usize = 64,
     /// The most calls that wait to go on at once in one message.
     resumes: usize = 4,
+    /// The most stacks the `.over`s reached from one state show.
+    overs: usize = 64,
 };
 
 /// The most kinds of windows a machine names.
@@ -163,12 +167,18 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
         /// Does an effect take a turn, and a blocking or detached operation write a subject?
         /// Then a call may begin, and end, inside the message of another.
         waiting: bool,
-        /// The state being followed: its resumes and its stack.
+        /// The state being followed: its resumes and its stack, or the stack an `.over` showed
+        /// while its target is followed.
         resumes: [sizes.resumes]Call,
         stack: [max_depth]u16,
+        /// The stacks the `.over`s reached from the state at hand showed, each once: an `At`
+        /// names one by its place and one.
+        overs: [sizes.overs][max_depth]u16,
+        over_lens: [sizes.overs]u16,
+        over_count: usize,
         /// The routes and operations followed from the state at hand, each with where it was
         /// reached, so that none is followed twice: exact, by their place in `seen_at`.
-        seen: [sizes.followed][8]u16,
+        seen: [sizes.followed][9]u16,
         seen_count: usize,
         seen_at: [2 * sizes.followed]u32,
         /// An entry of `seen_at` is of the state at hand where its stamp is `stamp`.
@@ -190,8 +200,9 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
 
         /// Where a target is followed: in a window of `kind` whose slot `slot` holds, with
         /// the first `resumes` of the state's resumes left and the first `len` views of
-        /// its stack open.
-        const At = struct { kind: u16, slot: Call, resumes: usize, len: usize };
+        /// its stack open: the state's own for `over` 0, else the one the `.over` at
+        /// `over - 1` among `overs` showed.
+        const At = struct { kind: u16, slot: Call, resumes: usize, len: usize, over: u16 = 0 };
 
         /// An empty listing of the machine of `t`.
         pub fn init(e: *Self, t: *const m.Tables) void {
@@ -203,6 +214,7 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
             e.open_at_count = 0;
             @memset(&e.seen_stamp, 0);
             e.seen_count = 0;
+            e.over_count = 0;
             e.stamp = 0;
             e.said_len = 0;
             var turns = false;
@@ -313,6 +325,7 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
             switch (target) {
                 .replace => |inner| e.note(inner.*),
                 .cancel_of => |x| e.note(x.target.*),
+                .over => |x| e.note(x.target.*),
                 // Of an `.openWith`, whose target is followed once the window shows a view, as an
                 // `.openAt`'s is.
                 .open_at, .open_with => |o| {
@@ -345,6 +358,7 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
                 .open_at => |x| x.kind == b.open_at.kind and same(x.target.*, b.open_at.target.*),
                 .open_with => |x| x.kind == b.open_with.kind and same(x.target.*, b.open_with.target.*),
                 .cancel_of => |x| x.operation == b.cancel_of.operation and same(x.target.*, b.cancel_of.target.*),
+                .over => |x| x.view == b.over.view and same(x.target.*, b.over.target.*),
                 .back, .home, .stay, .quit, .close => true,
             };
         }
@@ -426,6 +440,7 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
             const at: At = .{ .kind = row[0], .slot = slot, .resumes = resumes, .len = views.len };
             e.stamp += 1;
             e.seen_count = 0;
+            e.over_count = 0;
 
             // A window that begins: at its kind's `start`.
             if (at.len == 0 and slot.op == none and resumes == 0)
@@ -527,9 +542,10 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
         /// Was the route or operation `node` followed from the state at hand, at `at`, with
         /// `then` to replace an operation's and `via` the operation before it? It is now.
         fn followed(e: *Self, at: At, node: usize, then: u16, via: u16) bool {
-            const key = [8]u16{
+            const key = [9]u16{
                 at.kind,          at.slot.op,     at.slot.then, @intCast(at.resumes),
                 @intCast(at.len), @intCast(node), then,         via,
+                at.over,
             };
             var slot: usize = @intCast(hash(&key) % e.seen_at.len);
             while (e.seen_stamp[slot] == e.stamp) : (slot = (slot + 1) % e.seen_at.len) {
@@ -544,6 +560,22 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
             e.seen_stamp[slot] = e.stamp;
             e.seen_count += 1;
             return false;
+        }
+
+        /// The stack `views`, which an `.over` reached from the state at hand showed, by its place
+        /// among `overs` and one; null where the listing has no room for it.
+        fn overOf(e: *Self, views: []const u16) ?u16 {
+            for (e.overs[0..e.over_count], e.over_lens[0..e.over_count], 1..) |*held, len, i| {
+                if (std.mem.eql(u16, held[0..len], views)) return @intCast(i);
+            }
+            if (e.over_count == sizes.overs) {
+                e.tooLarge("more than ", sizes.overs, " stacks `.over`s show from one state", "overs");
+                return null;
+            }
+            @memcpy(e.overs[e.over_count][0..views.len], views);
+            e.over_lens[e.over_count] = @intCast(views.len);
+            e.over_count += 1;
+            return @intCast(e.over_count);
         }
 
         /// Goes to `target` at `at` and on from there, as the runtime resolves a target, every
@@ -588,6 +620,19 @@ pub fn Listing(comptime max_depth: usize, comptime sizes: Sizes) type {
                 },
                 // The calls it cancels end later, by their own routes: it changes no stack.
                 .cancel_of => |x| e.go(at, x.target.*, then, via),
+                // The view is shown, and its target followed over the stack that makes.
+                .over => |x| {
+                    var open: [max_depth + 1]u16 = undefined;
+                    const n = e.opened(stack, x.view, &open);
+                    if (n > max_depth) return e.tooDeep(at.kind, open[0..n]);
+                    var over = at;
+                    over.len = n;
+                    over.over = e.overOf(open[0..n]) orelse return;
+                    const kept = e.stack;
+                    @memcpy(e.stack[0..n], open[0..n]);
+                    e.go(over, x.target.*, then, via);
+                    e.stack = kept;
+                },
                 // The session ends or the window closes; what is left of a message goes on.
                 .quit, .close => if (at.resumes != 0) e.arrive(at, stack, null),
                 .open, .open_each => e.arrive(at, stack, null),

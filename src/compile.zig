@@ -2580,6 +2580,12 @@ pub fn Compiled(comptime d: def.Machine) type {
                         return walk(o.target.*, in_window, path);
                     },
                     .cancel_of => |c| return walk(c.target.*, from, path),
+                    // Over the view it shows, which is then on top.
+                    .over => |o| {
+                        var on = from;
+                        on.view = @fromBackingInt(o.view);
+                        return walk(o.target.*, on, path);
+                    },
                     .route => |ri| {
                         if (std.mem.indexOfScalar(usize, path, ri) != null) return everyWay(to, &.{});
                         const route: Route = @fromBackingInt(ri);
@@ -2603,6 +2609,7 @@ pub fn Compiled(comptime d: def.Machine) type {
                 switch (to) {
                     .replace => |inner| return everyWay(inner.*, seen),
                     .open_at, .open_with => |o| return everyWay(o.target.*, seen),
+                    .over => |o| return everyWay(o.target.*, seen),
                     .cancel_of => |c| return everyWay(c.target.*, seen),
                     .route => |ri| {
                         if (std.mem.indexOfScalar(usize, seen, ri) != null) return &.{};
@@ -3257,6 +3264,14 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .open_with => {
                     const inner = target(t.at.?.*, at);
                     return .{ .open_with = .{ .kind = kindIndex(t.name.?, at), .target = &inner } };
+                },
+                .over => {
+                    const inner = target(t.at.?.*, at ++ " (over " ++ @tagName(t.name.?) ++ ")");
+                    const node = node_index.get(@tagName(t.name.?)) orelse
+                        @compileError(at ++ ": \"" ++ @tagName(t.name.?) ++ "\" is not a view of the machine");
+                    if (node != .view)
+                        @compileError(at ++ ": \"" ++ @tagName(t.name.?) ++ "\" is not a view: .over shows a view");
+                    return .{ .over = .{ .view = node.view, .target = &inner } };
                 },
                 .cancel_of => {
                     const inner = target(t.at.?.*, at);
