@@ -172,7 +172,9 @@ beside the word:
    to the app with no window for an item of the menu bar that needs none.
 2. The runtime checks it (is the action available, does the payload match) and resolves the
    machine's targets. Most actions end at a view, and the runtime returns
-   `Shown(stack, actions, …)`: an entry for each open view, with its view model.
+   `Shown(stack, actions, …)`: an entry for each open view, with its view model. A target that
+   shows a view and goes on over it (`.over`) places the view as a view target does and resolves
+   its second target in the same loop, the view on top, so one `Shown` carries both.
 3. If the machine reaches an **operation**, the runtime makes a **call** of it, and the app core
    makes the call's **request** from the model once (`App.prepare`): what the call is to do, with
    every value it needs. `prepare` only reads: what the call changes when it starts, its first
@@ -458,8 +460,8 @@ window (`Runtime(M).One`).
     The library's own tests hold the list to machines it refuses and accepts: two dialogs that
     open each other, a chain at the bound and one over it, a dialog that takes the place of
     another, the error route of a detached operation over what is shown by then, the target of
-    an `.openAt` and of an `.openWith`, a call that waited for its turn and ends inside the
-    message of another, a
+    an `.openAt` and of an `.openWith`, the stacks an `.over` makes, a call that waited for its
+    turn and ends inside the message of another, a
     dialog the model opens over a dialog, a list at compile time and a machine too large for
     one; and to the runtime, which reaches
     the stacks they name and fails the machine at a view past the bound, as the simulator
@@ -561,7 +563,7 @@ window (`Runtime(M).One`).
     `test/asks_cancelling_test.zig`, `test/fallbacks_test.zig`, `test/view_error_test.zig`,
     `test/app_error_test.zig`, `test/task_errors_test.zig`, `test/time_test.zig`,
     `test/late_types_test.zig`, `test/cancel_of_test.zig`, `test/model_opens_test.zig`,
-    `test/payload_names_test.zig`, `test/under_test.zig`
+    `test/payload_names_test.zig`, `test/under_test.zig`, `test/over_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -607,7 +609,7 @@ window (`Runtime(M).One`).
     `test/hosted_once_more_test.zig` (a task that runs once more, through a host),
     `test/app_given_sim_test.zig` (the condition of an app action, answered in no window),
     `test/open_with_test.zig` (the windows calls in no window found, opened or brought forward
-    and gone on in),
+    and gone on in), `test/over_test.zig` (what the target of an `.over` shows over its view),
     `test/relations_test.zig` (the reasons a relation rules out, of the state, a window's and a
     projection, and of a condition of more combinations than the trial counts, no points and
     named so, and a core that breaks one failing a session), and on a

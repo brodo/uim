@@ -307,6 +307,8 @@ A **target** says where to go next. It can be any of these:
   `.reopen(.Kind)`, `.reopenWith(.Kind)` and `.close`: Open a window, bring it to the front, go
   on in it, go on in the window of what a call found, give the window the machine is in other
   params, of the context or of what a call found, and close it (section 3.5)
+- `.over(.View, target)`: Show the view as `.to(.View)` shows it, then go on at `target` in the
+  same window and message, with the same context, the view now on top (section 3)
 - `.answer` and `.cancel`: Only as the `do` of an action of a view an operation asks with
   (section 5):
   hand the call that asked the answer, or cancel it, and close the view
@@ -320,8 +322,9 @@ A **target** says where to go next. It can be any of these:
   `target` is no `.answer`, `.cancel` or `.cancelOf` (section 9). The progress's Cancel of a
   shell stays the driver's `cancel` by the call's id
 
-`.back`, `.home`, `.stay`, `.replace` and a view act in the window the machine is in. What runs
-in no window, the start, the app's actions and tasks and what they lead to, goes on only to
+`.back`, `.home`, `.stay`, `.replace`, `.over` and a view act in the window the machine is in.
+What runs in no window, the start, the app's actions and tasks and what they lead to, goes on
+only to
 `.open`, `.openAt`, `.openEach`, `.openWith`, `.quit`, `.stay`, which shows the windows again, a
 route or an operation; a `.cancelOf` goes on as its target does.
 
@@ -374,6 +377,46 @@ always a main view. Showing a view changes the stack according to its kind:
 - `foldout` (rank 1), `popover` (rank 2), `menu` (rank 3): Transient views. Closes transient views
   on top whose rank is the same or higher, then opens on top. So a menu can open over a foldout,
   while a second foldout replaces the first
+
+**A view and what opens over it, in one step** (`.over`, section 2). A command that shows a view
+and opens another over it, as a Search given anywhere in a reader shows the library with the
+search over it, is one target:
+
+```zig
+// Search, given in a book: the library, with the search over it where the library holds a book.
+.{ .name = .@"library.search", .do = .over(.LibraryView, .to(.@"Search.Route")) },
+// …
+.{ .name = .@"Search.Route", .cases = &.{
+    .{ .when = .libraryHasBooks, .do = .to(.SearchPopover) },
+}, .otherwise = .stay },
+```
+
+- **The order.** The view is shown as `.to(.View)` shows it, by its kind: from a book, the book's
+  view closes and the library opens. Then the second target is resolved in the same message and
+  window, with the same context, the view now on top: a route's cases read it as the view on top,
+  and a view opens over it by its own kind's rules. The shell sees one `Shown` with both. After
+  the message, every open view's `requires` is checked as after any (section 3.3), the one opened
+  over too.
+- **What the second target may be:** a view opened over the first, a route, an operation or
+  `.stay`, which shows the first alone; a route whose cases don't hold goes on at its `otherwise`,
+  and `.stay` there leaves the view shown alone. It is no target that undoes the first in the same
+  message (section 9): `.back`, `.home`, `.replace`, `.quit`, `.close`, a target of the windows, a
+  main view, or a view whose kind closes the first as it opens, a dialog over a transient view or
+  a transient view over one of its rank or higher; nor a route or an operation that reaches one
+  through the cases and `otherwise` of its routes and the `then` of its operations, of every
+  mode, a blocking one's once its call ends.
+- **Where it stands:** wherever a target that acts in a window stands: an action's `do`, the
+  `then` of an action whose `do` is an operation, a route's case and `otherwise`, an operation's
+  `then` and its error routes, and the target of an `.openAt` or of another `.over`. As the `then`
+  of a concurrent operation both views show when the call is made; of a blocking one, when the
+  call ends, and not where it fails. An action whose `do` is an `.over` has no `then`, which needs
+  a `do` that is an operation (section 3.1).
+- **Params.** Each view takes its declared params from the one context (section 3.2), and every
+  way to either supplies those it requires.
+- **Errors.** As an error route, both views hold the error, and the `Shown` carries it. An
+  operation the second target runs routes its own errors as any call in the window does, with
+  the first view under them. Those error routes are not followed by the check above: one that goes
+  `.back` or `.home` closes the view the `.over` showed, as it would close any view.
 
 **A view an operation asks with** (an operation's `asks`, section 5) is a dialog that only a
 question of a call of that operation opens: no target names it. It opens over the call's window,
@@ -2060,6 +2103,13 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   (`operations.Op.Sync: a .cancelOf is the do of an action alone, and holds no other`), or goes
   on at `.answer` or `.cancel`. In a view an operation asks with, it is refused as any target
   that does more than stay, quit or close.
+- What an `.over` goes on at undoes the view it shows (section 3): it is, or reaches through the
+  cases and `otherwise` of its routes and the `then` of its operations, `.back`, `.home`,
+  `.replace`, `.quit`, `.close`, a target of the windows, a main view or a view whose kind closes
+  the first, such as `views.Home.actions.go: the target it goes on at over Library reaches .home,
+  which undoes the view it shows`. The error routes of those operations are not followed. A
+  name in `.over` that is no view of the machine doesn't compile, nor does one that is a route or
+  an operation.
 - A view the model opens (section 3) is not a dialog (`views.ChangedOnDisk: a view the model
   opens is a dialog`), has a `requires` (`a view the model opens has no requires: its condition
   is that`), or is one an operation asks with (`a view an operation asks with is opened by its
@@ -2108,7 +2158,8 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   another kind than another of it; a `.openWith` is so too, such as `views.Home.actions.go: a
   .openWith is the then of an operation alone: it opens a window with what the call that ended
   found`, and a `.reopenWith` and a `.openWith` of one operation name two kinds; what runs in no
-  window goes on to a view, `.back`, `.home`, `.replace`, `.reopen`, `.reopenWith` or `.close`, such as
+  window goes on to a view, an `.over`, `.back`, `.home`, `.replace`, `.reopen`, `.reopenWith` or
+  `.close`, such as
   `app.actions.home: it goes on to the view Home where it runs in no window: from the start, an
   app action or an app task`, a route of the machine's that an operation reached there leaves an
   error to among them, named with the operation, such as `errors.any (from operations.Op.Page):
@@ -2249,6 +2300,8 @@ every way what the tables don't say:
   begin at the
   `start` of the kind they name, or leave the window as it is, where another window has the
   params or a call holds the slot.
+- **An `.over`.** Its view is shown, and its target followed in the same message over the stack
+  that makes.
 - **A call that waited for its turn.** A blocking or detached call that waits for the turn of
   its subject (section 5) begins, and may end, inside the message that freed the turn: when a
   concurrent operation replaces a call of its own whose step waited for the turn of an effect,
