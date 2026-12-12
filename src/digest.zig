@@ -15,7 +15,8 @@
 //! model, and the depth of a window's stack where the machine names one other than the
 //! default, so that a log of a machine with a deeper stack is refused at its start, and the
 //! conditions the machine names as relations where it names any, which change which actions
-//! can be available; the types
+//! can be available, and the tasks an action or an operation starts and stops where it names
+//! any; the types
 //! all the way down: the kind of each type, the names of its
 //! fields and cases in their order and the type of each, the width of a
 //! number and the length of an array. A type that holds itself is hashed
@@ -28,6 +29,7 @@
 
 const std = @import("std");
 const def = @import("def.zig");
+const m = @import("machine.zig");
 
 /// The digest of the compiled machine `M`.
 pub fn of(comptime M: type) u64 {
@@ -78,6 +80,13 @@ fn typesOf(comptime M: type) []const type {
     };
 }
 
+/// Is the field `name` of the type of the tables `T` a list of the tasks an action or an operation
+/// starts or stops, which is hashed where it names any?
+fn beside(comptime T: type, comptime name: []const u8) bool {
+    if (T != m.Action and T != m.Operation) return false;
+    return std.mem.eql(u8, name, "starts") or std.mem.eql(u8, name, "stops");
+}
+
 const Digest = struct {
     h: u64 = 0xcbf29ce484222325,
     /// The types hashed so far that can hold themselves, in the order they were.
@@ -117,7 +126,15 @@ const Digest = struct {
                 .one => d.value(x.*),
                 else => @compileError("no digest of a " ++ @typeName(T)),
             },
-            .@"struct" => |s| inline for (s.field_names) |name| d.value(@field(x, name)),
+            .@"struct" => |s| inline for (s.field_names) |name| {
+                if (comptime beside(T, name)) {
+                    // The tasks a way starts and stops, by the name of the list, where it names any.
+                    if (@field(x, name).len != 0) {
+                        d.bytes(name);
+                        d.value(@field(x, name));
+                    }
+                } else d.value(@field(x, name));
+            },
             .@"union" => switch (x) {
                 inline else => |case, tag| {
                     d.int(@backingInt(tag));

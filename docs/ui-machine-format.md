@@ -105,8 +105,8 @@ pub const M = uim.Compiled(machine);
   subjects touch for one step; of the effects that take one turn, one is in flight at a time
   (section 5)
 - `routes` (optional): Decision points without side effects (section 4)
-- `tasks` (optional): Background tasks, which a source starts, or a driver with `start_task`
-  (section 5.1)
+- `tasks` (optional): Background tasks, which a source starts, an action or an operation beside
+  its target, or a driver with `start_task` (section 5.1)
 - `sources` (optional): Where the messages come from that arrive without being asked for, such
   as a watched folder or an interval, each with the kinds it posts and the tasks it starts
   (section 7.3)
@@ -505,6 +505,9 @@ the params of its view (section 8).
   operation's `then` for this action, e.g. a link in Settings that opens a browser but keeps Settings open
 - `on_edit`: A field of the view's form whose edit sends the action (below). The shell never
   sends it
+- `starts`: The tasks the action starts beside its target, where it is taken (section 5.1)
+- `stops`: The tasks whose calls the action cancels where it is taken (section 5.1). It changes
+  nothing of whether the action is offered
 
 **An action an edit sends.** A read that starts as a field is edited, such as a search that
 searches the book open as it is typed, is an action of the view with the form that names the
@@ -1082,6 +1085,9 @@ last step.
 - `effects`: The names of the effects its `step` may ask for, each once
 - `asks`: The views a call of it may ask the person with, each once (below). Only a blocking or
   a detached operation that is `cancellable` names any
+- `starts`: The tasks a call of it starts beside it, where the call is made (section 5.1). The
+  operation of a task and the one a quit runs first name none
+- `stops`: The tasks whose calls a call of it cancels where it is made (section 5.1)
 
 **The fields of an effect:**
 
@@ -1265,8 +1271,10 @@ ask with in `asks` (section 3):
 ```
 
 - **Starting.** A run of the source that names the task starts it, `post_task(run, name)`, such
-  as an interval each time it is due (section 7.3); a task no source names is started with
-  `start_task(window, name)`, and one a source names is refused so. The task runs its operation
+  as an interval each time it is due (section 7.3); an action or an operation that names it in
+  its `starts` starts it beside its target (below); any other task is started with
+  `start_task(window, name)`, and one a source or a way names is refused so, as
+  `wrong_source`. The task runs its operation
   as a **concurrent** call (section 5.2), whatever the operation's `mode`. It is rejected if its
   `when` doesn't hold (`when` may read the live state, the top view and the window's state, and
   no param).
@@ -1288,8 +1296,53 @@ ask with in `asks` (section 3):
     close of its window or a quit stops. A read asked for while a read runs, which may have begun before
     what it is asked for, is such a task: the call that runs once more begins after it.
 
+  A start while the call is **cancelling**, by the driver's `cancel`, a `.cancelOf` or a way's
+  `stops`, is a start the cancel did not cover: it marks the call whatever the task's
+  `while_running`, and the mark holds however the call ends, `Cancelled` or with a late result.
+  So the new call begins in the message that ends the old, never beside it, where `when` holds
+  then. A mark made before the cancel goes with the cancelled call, as above.
+
   Whatever became of a start, the run or the driver that sent it hears nothing more than the
   event: a runner reports a fact from outside, and what the core does with it is the machine's.
+- **Beside a target.** An action and an operation name the tasks they start, `starts`, and those
+  they stop, `stops`: work beside the target that shows nothing and leads nowhere, such as the
+  index of a book built beside its pages.
+
+  ```zig
+  .{
+      .name = .@"Op.OpenBook",
+      .then = .to(.BookView),
+      .mode = .concurrent,
+      .effects = &.{.@"Book.Read"},
+      .stops = &.{.IndexBook},
+      .starts = &.{.IndexBook},
+  },
+  .{ .name = .@"book.close", .do = .back, .stops = &.{.IndexBook} },
+  ```
+
+  - *When.* In the message that reaches them, once it has resolved its target: the action's
+    when it is taken, then those of each operation whose call the message made, by an action, a
+    route, a `then` or an error route, in every mode, in the order the calls were made. An
+    operation's are not done where `prepare` failed its call or the call failed with `Busy`.
+    Each does its `stops`, then its `starts`, so "stop the old and start the new" is one way. A
+    task starts once per message. Its `when` reads the view now on top, and its `prepare` the
+    model as the target's first step left it; its first effect is handed out with the message's.
+  - *A start* is a start as any: where `when` doesn't hold nothing starts and nothing says so;
+    while a call of it runs it does what `while_running` says, and marks a call that is
+    cancelling (above). The call takes the window's params alone, not the action's, and is not
+    replaced by a newer call of the operation that started it (latest wins, section 5.2).
+  - *A stop* cancels the call of the task, in the window the action is taken or the call made
+    in, or in none for a task of the app, that is in flight and not cancelling, as the driver's
+    `cancel` does (section 10): it is marked as cancelling and its executor told after the
+    message, and one whose step waits for the turn of its effect ends `Cancelled` at once. The
+    call ends later, by `Cancelled` or with a late result, which go to `step` alone. Where no such
+    call runs, the stop does nothing. `stops` never changes whether an action is offered; a Stop
+    offered only while a call runs is a `.cancelOf` (section 2), which also cancels a task's call
+    of the operation it names.
+  - *Where.* A task of a kind is named by an action of a view of that kind, and by an operation
+    every call of which is made in a window of that kind; the app's tasks by any. A task in
+    `stops` runs an operation that is `cancellable`. The operation of a task, and the one a quit
+    runs first, name neither list (section 9).
 - **Never navigates.** The outcome of each step goes to the app core's `step` only. The
   operation's `then` and `errors` aren't used, and the top view is shown again. Nor does it ask:
   `step` sees `call.task` and asks nothing, and a question of a task's call fails it with
@@ -2103,6 +2156,19 @@ such as `views.Home.actions.open: reaches Item without its required params: id`:
   (`operations.Op.Sync: a .cancelOf is the do of an action alone, and holds no other`), or goes
   on at `.answer` or `.cancel`. In a view an operation asks with, it is refused as any target
   that does more than stay, quit or close.
+- A name in the `starts` or the `stops` of an action or an operation is no task
+  (`views.BookView.actions.book.close.stops.Indexing: the machine has no such task`), or is
+  listed twice (`the task is already listed`). A task of a kind is named by an action taken
+  elsewhere (`views.ReadView.actions.read.stops.Count: Count is a task of Shelf, and the action is
+  taken in a window of Reader: an action starts and stops the tasks of the kind of window it is
+  taken in, and the app's`), or by an operation a call of which is made elsewhere
+  (`operations.Op.Fetch.starts.Index: Index is a task of Reader, and a call of the operation is
+  made in a window of Shelf: an operation starts and stops the tasks of the kind every call of it
+  is made in, and the app's`). A task in `stops` runs an operation that is not `cancellable`
+  (`… .stops.Peek: a call of Op.Look can't be cancelled, so nothing stops it`). The operation of
+  a task names either list (`operations.Op.Look.starts: the task Peek runs it, and a task's call
+  starts and stops no task`), or the one a quit runs first does (`operations.Op.SaveAll.stops: a
+  quit runs it first, and stops every call: it starts and stops no task`).
 - What an `.over` goes on at undoes the view it shows (section 3): it is, or reaches through the
   cases and `otherwise` of its routes and the `then` of its operations, `.back`, `.home`,
   `.replace`, `.quit`, `.close`, a target of the windows, a main view or a view whose kind closes
@@ -2415,7 +2481,8 @@ These are the events the runtime produces:
   - `unreadable`: a value the C ABI can't read, or an id the machine doesn't have
   - `run_off`: a message of a run of a source that is off
   - `wrong_source`: a message of a run of a kind or a task its source doesn't name, or a
-    `notify` or a `start_task` of one a source names
+    `notify` or a `start_task` of one a source names, and a `start_task` of a task an action or
+    an operation starts (section 5.1)
 - `Finished`: `quit` was reached with no call in flight, or the call a quit runs first ended
   without `Cancelled` with none, or the last call a quit waited for ended
 - `Failed(error, cause)`: The machine is broken: an error with no route, a view opened with a param
@@ -2471,8 +2538,9 @@ notification an interval posts (section 7.3).
 - `availableActions(window)` and `isAvailable(window, action)` report what can be done in a
   window, or with none, and `withheld(window)` the actions withheld there for a reason, with
   their words, as `Shown` lists them.
-- `startTask(window, task)` starts a background task no source starts, in a window of its kind,
-  or with none for a task of the app.
+- `startTask(window, task)` starts a background task no source, action or operation starts, in a
+  window of its kind, or with none for a task of the app. One whose call is cancelling marks
+  it, whatever its `while_running` (section 5.1).
 - `progress(request_id, step, data)` reports progress for the effect at `step` of a call, the
   step it waits at. Data of another effect is refused (section 5).
 - `cancel(request_id)` marks a cancellable call as cancelling and shows the top view again;

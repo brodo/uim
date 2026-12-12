@@ -318,6 +318,10 @@ pub const Action = struct {
     /// The field of its view's form whose edit sends it, by its place among the fields: an action
     /// the shell never sends.
     on_edit: ?Index = null,
+    /// The tasks it starts beside its target (`def.Action.starts`): values of the `Task` enum.
+    starts: []const Index = &.{},
+    /// The tasks whose calls it cancels (`def.Action.stops`): values of the `Task` enum.
+    stops: []const Index = &.{},
 };
 
 /// How an action of a view a call asks with ends the question.
@@ -349,6 +353,11 @@ pub const Operation = struct {
     reads: bool = false,
     /// The views a call of it may ask with: values of the `View` enum.
     asks: []const Index = &.{},
+    /// The tasks a call of it starts beside it (`def.Operation.starts`): values of the `Task` enum.
+    starts: []const Index = &.{},
+    /// The tasks whose calls a call of it cancels (`def.Operation.stops`): values of the `Task`
+    /// enum.
+    stops: []const Index = &.{},
 };
 
 pub const Effect = struct {

@@ -1686,6 +1686,9 @@ pub fn Runtime(comptime M: type) type {
             /// A call of a task that runs once more (`m.WhileRunning`): it was started while
             /// this call ran, and starts again when the call ends, but cancelled.
             once_more: bool = false,
+            /// A call of a task that a start marked while it was cancelling, whatever the task's
+            /// `while_running`: the task starts again when the call ends, however it ends.
+            again: bool = false,
             /// The id of the window it was made in, null for no window.
             window: ?u64 = null,
             /// Its window closes, or the app quits: `StepCall(op).stopping`.
@@ -1807,6 +1810,13 @@ pub fn Runtime(comptime M: type) type {
             /// A start of the task that runs once more was taken while a call of it ran: the
             /// call is marked.
             while_running: M.Task,
+            /// A start of the task marked its call `id`, in the window `window` or in none: as a
+            /// task that runs once more, or, `again`, while the call was cancelling, which holds
+            /// however the call ends.
+            marked: struct { task: M.Task, id: u64, window: ?u64, again: bool },
+            /// An action or a call that names the task of the call `id` in its `stops` cancelled
+            /// that call, as the driver's `cancel` does.
+            stopped: u64,
             /// A marked call of the task ended, and a call of it began in its place.
             once_more: M.Task,
             /// A quit was reached while calls ran: the runtime waits for them.
@@ -2011,6 +2021,13 @@ pub fn Runtime(comptime M: type) type {
         broken_cause: []const u8 = "",
         /// Steps the current message has taken in `resolveTarget`.
         steps: usize = 0,
+        /// The tasks the actions taken and the calls made in the current message stop and start,
+        /// in the order they were taken and made, in `scratch`: stopped and started once the
+        /// message has resolved its target (`besideTarget`).
+        beside: std.ArrayList(Beside) = .empty,
+        /// The tasks the current message started so, each with its window, in `scratch`: a way
+        /// starts a task once per message.
+        beside_started: std.ArrayList(Beside.Started) = .empty,
         /// Did the current message begin (`begin`)? One refused before changed nothing, and the
         /// runs of the sources stay as they are after it.
         begun: bool = false,
@@ -2787,12 +2804,15 @@ pub fn Runtime(comptime M: type) type {
         }
 
         /// Starts a background task that no source starts. A task a source
-        /// starts comes with a run of it (`postTask`): `start_task` of one is
+        /// starts comes with a run of it (`postTask`), and one an action or an
+        /// operation starts is the machine's: `start_task` of either is
         /// refused as `wrong_source`. While a call of the task runs, a start
         /// is refused as `already_running`, but one of a task that runs once
         /// more (`while_running = .once_more`), which marks the call: once it
         /// ends, but cancelled, a call of the task begins in the message that
-        /// ended it, where its condition holds then. A task of a kind starts
+        /// ended it, where its condition holds then. A start while the call is
+        /// cancelling marks it whatever the task's `while_running`, and the
+        /// task begins again however the call ends. A task of a kind starts
         /// in the window `window` of that kind, once per window at most, and
         /// one of the app with `window` null: a start with a window for a
         /// task of the app, or with none or one of another kind for a task
@@ -2806,6 +2826,11 @@ pub fn Runtime(comptime M: type) type {
                 rt.scratch.allocator(),
                 "{t} starts {t}: it comes with a run of it",
                 .{ source, task },
+            )));
+            if (M.wayStarts(task)) return rt.after(reject(message, .wrong_source, print(
+                rt.scratch.allocator(),
+                "{t} is started by the actions and the operations that name it",
+                .{task},
             )));
             const kind = M.kindOfTask(task);
             const id = window orelse {
@@ -3215,6 +3240,7 @@ pub fn Runtime(comptime M: type) type {
             w.slot.clearError();
             typed.merge(&context, M.actionConstants(.of(info), info.place));
             typed.merge(&context, payload);
+            rt.besideOf(w.id, info.def.stops, info.def.starts);
             return try rt.resolveTarget(w, info.def.do, action, payload, context, info.def.then, null, null);
         }
 
@@ -3635,6 +3661,8 @@ pub fn Runtime(comptime M: type) type {
             rt.retired.clearRetainingCapacity();
             _ = rt.scratch.reset(.retain_capacity);
             rt.steps = 0;
+            rt.beside = .empty;
+            rt.beside_started = .empty;
             rt.begun = true;
             rt.changed();
         }
@@ -3644,9 +3672,87 @@ pub fn Runtime(comptime M: type) type {
             if (rt.probe) |p| p.took(p.ptr, way);
         }
 
-        /// What is broken fails the machine.
+        /// What is broken fails the machine. The tasks the message's actions and calls stop and
+        /// start are stopped and started once it has resolved its target (`besideTarget`).
         fn guard(rt: *Self, result: Broken!Event) Event {
-            return result catch rt.fail(.internal, rt.broken_cause);
+            const ev = result catch return rt.fail(.internal, rt.broken_cause);
+            return rt.besideTarget(ev) catch rt.fail(.internal, rt.broken_cause);
+        }
+
+        /// The tasks an action taken or a call made stops and starts (`m.Action.stops`,
+        /// `m.Action.starts`, `m.Operation.stops`, `m.Operation.starts`), where it was taken or
+        /// made: in the window `window`, or in none for null.
+        const Beside = struct {
+            window: ?u64,
+            stops: []const m.Index,
+            starts: []const m.Index,
+
+            /// A task a way started in the message, in the window or in none.
+            const Started = struct { task: M.Task, window: ?u64 };
+        };
+
+        /// An action taken in the window `window` or in none, or a call made there, stops `stops`
+        /// and starts `starts`: that is done once the message has resolved its target.
+        fn besideOf(rt: *Self, window: ?u64, stops: []const m.Index, starts: []const m.Index) void {
+            if (stops.len + starts.len == 0) return;
+            must(rt.beside.append(rt.scratch.allocator(), .{ .window = window, .stops = stops, .starts = starts }));
+        }
+
+        /// The message led to `ev`, its target resolved: where it shows the windows, each action
+        /// taken and each call made in it, in their order, has the tasks it names in its `stops`
+        /// stopped and then those in its `starts` started, and the windows are shown again. A
+        /// call so made in the meantime, by a call a stop ended, adds its own. Where the message
+        /// was refused or the session is not running, nothing is stopped or started.
+        fn besideTarget(rt: *Self, ev: Event) Broken!Event {
+            if (rt.beside.items.len == 0) return ev;
+            defer rt.beside = .empty;
+            defer rt.beside_started = .empty;
+            if (ev != .shown) return ev;
+            var i: usize = 0;
+            while (i < rt.beside.items.len) : (i += 1) {
+                // The list may grow while the tasks are stopped: the way is copied out of it.
+                const way = rt.beside.items[i];
+                for (way.stops) |task| {
+                    if (rt.status != .running) return rt.snapshot();
+                    if (try rt.stopTask(way.window, toEnum(M.Task, task))) |end| if (over(end)) return end;
+                }
+                for (way.starts) |task| {
+                    if (rt.status != .running) return rt.snapshot();
+                    try rt.startBeside(way.window, toEnum(M.Task, task));
+                }
+            }
+            return rt.snapshot();
+        }
+
+        /// A way taken or made in the window `window`, or in none for null, stops `task`: the call
+        /// of it there, in its window or in none for a task of the app, that is in flight and not
+        /// cancelling, is cancelled as `cancel` cancels it (`cancelBox`). Null, or the event a call
+        /// that ended so led to.
+        fn stopTask(rt: *Self, window: ?u64, task: M.Task) Broken!?Event {
+            const id: ?u64 = if (M.kindOfTask(task) == null) null else window orelse return null;
+            for (rt.background.values()) |box| {
+                if (box.request.call.task != task or box.window != id) continue;
+                // The checks name only tasks whose operation can be cancelled.
+                Always.at(.stopped_task_can_be_cancelled, box.request.cancellable);
+                if (box.turn == .draining or box.cancelling or rt.closingCall(box)) return null;
+                rt.probed(.{ .stopped = box.request.call.id });
+                return try rt.cancelBox(box);
+            }
+            return null;
+        }
+
+        /// A way taken or made in the window `window`, or in none for null, starts `task`, in its
+        /// window or in none for a task of the app, as `start_task` starts one (`startIn`), once
+        /// per message. A start that is not taken says nothing.
+        fn startBeside(rt: *Self, window: ?u64, task: M.Task) Broken!void {
+            const kind = M.kindOfTask(task);
+            const in: ?*Window = if (kind == null) null else rt.openWindow(window orelse return) orelse return;
+            // The checks name a task of a kind only where the way is in a window of it.
+            if (in) |w| Always.at(.task_beside_in_its_kind, w.kind() == kind.?);
+            const id: ?u64 = if (in) |w| w.id else null;
+            for (rt.beside_started.items) |s| if (s.task == task and s.window == id) return;
+            must(rt.beside_started.append(rt.scratch.allocator(), .{ .task = task, .window = id }));
+            _ = try rt.startIn(in, task);
         }
 
         /// An action sent to the window `w`: one of its own, of its top view
@@ -3711,6 +3817,7 @@ pub fn Runtime(comptime M: type) type {
                 if (viewDef(frame.?.view).form) |index| toEnum(M.Form, index) else null
             else
                 null;
+            rt.besideOf(w.id, info.def.stops, info.def.starts);
             // The form of an answer that needs a valid one is the view's, which `step` reads.
             if (info.def.question) |end| return rt.questionEnded(w, end, action, payload);
             return rt.resolveTarget(w, info.def.do, action, payload, context, info.def.then, form, null);
@@ -3827,6 +3934,8 @@ pub fn Runtime(comptime M: type) type {
             rt.mergeGiven(&context, null, 0, null, info);
             typed.merge(&context, M.actionConstants(.app, info.place));
             typed.merge(&context, payload);
+            // An action of the app acts in no window.
+            rt.besideOf(null, info.def.stops, info.def.starts);
             if (info.def.do == .quit) return rt.quit(to);
             return rt.resolveTarget(null, info.def.do, action, payload, context, info.def.then, null, null);
         }
@@ -3842,34 +3951,72 @@ pub fn Runtime(comptime M: type) type {
         /// `post_task` of a run. While a call of it runs there, a task that runs once more marks
         /// that call, and any other is refused.
         fn startTaskInner(rt: *Self, in: ?*Window, task: M.Task, message: Message) Broken!Event {
-            const id: ?u64 = if (in) |w| w.id else null;
-            // A task of a kind starts in a window of that kind, one of the app in none.
-            Always.at(.task_in_a_window_of_its_kind, M.kindOfTask(task) == if (in) |w| w.kind() else null);
-            if (in) |w| {
-                if (w.closing) return reject(message, .busy, "the window is closing");
-                if (w.top() == null) return reject(message, .busy, "no view is open yet");
-            }
-            for (rt.background.values()) |b| {
-                if (b.request.call.task != task or b.window != id) continue;
-                if (taskDef(task).while_running == .refused) return reject(message, .already_running, "");
-                // A call of a window a close waits for is not marked: the start was refused above.
-                Always.at(.marked_task_call_runs_on, b.request.call.mode == .concurrent and !b.stopping);
-                b.once_more = true;
-                rt.probed(.{ .while_running = task });
-                return rt.snapshot();
-            }
-            return switch (try rt.beginTask(in, task)) {
-                .begun => rt.snapshot(),
+            return switch (try rt.startIn(in, task)) {
+                .begun, .marked => rt.snapshot(),
+                .closing => reject(message, .busy, "the window is closing"),
+                .no_view => reject(message, .busy, "no view is open yet"),
+                .already_running => reject(message, .already_running, ""),
                 .not_available => reject(message, .not_available, "not available in the current state"),
             };
         }
 
+        /// What a start of a task did (`startIn`).
+        const TaskStart = enum {
+            /// A call of it began.
+            begun,
+            /// A call of it runs there, and was marked.
+            marked,
+            /// Its window is closing.
+            closing,
+            /// Its window shows no view.
+            no_view,
+            /// A call of it runs there, and the task is refused while it runs.
+            already_running,
+            /// Its condition doesn't hold.
+            not_available,
+        };
+
+        /// Starts `task` in `in`, or in no window for null, by whatever starts it: `start_task`, a
+        /// run's `post_task`, or an action or a call that names it in its `starts`. While a call of
+        /// it runs there, a start marks that call where the call is cancelling, whatever the task's
+        /// `while_running`, and the mark holds however the call ends; otherwise a task that runs
+        /// once more marks it, and any other is refused.
+        fn startIn(rt: *Self, in: ?*Window, task: M.Task) Broken!TaskStart {
+            const id: ?u64 = if (in) |w| w.id else null;
+            // A task of a kind starts in a window of that kind, one of the app in none.
+            Always.at(.task_in_a_window_of_its_kind, M.kindOfTask(task) == if (in) |w| w.kind() else null);
+            if (in) |w| {
+                if (w.closing) return .closing;
+                if (w.top() == null) return .no_view;
+            }
+            for (rt.background.values()) |b| {
+                if (b.request.call.task != task or b.window != id) continue;
+                // A call of a window a close waits for is not marked: the start was refused above.
+                Always.at(.marked_task_call_runs_on, b.request.call.mode == .concurrent and !b.stopping);
+                if (b.cancelling) {
+                    // A start the cancel did not cover: it holds past the cancel.
+                    b.again = true;
+                } else {
+                    if (taskDef(task).while_running == .refused) return .already_running;
+                    b.once_more = true;
+                }
+                rt.probed(.{ .while_running = task });
+                rt.probed(.{ .marked = .{ .task = task, .id = b.request.call.id, .window = id, .again = b.again } });
+                return .marked;
+            }
+            return switch (try rt.beginTask(in, task)) {
+                .begun => .begun,
+                .not_available => .not_available,
+            };
+        }
+
         /// The call of a task that ended, taken out of the table: one that was marked starts its
-        /// task again, in its window or in none, unless it ended `cancelled`. Where the task's
+        /// task again, in its window or in none, unless it ended `cancelled` and was marked only
+        /// before it was cancelling. Where the task's
         /// condition no longer holds, or its window shows no view or a close waits there, the
         /// mark goes, and nothing tells of it, as it does while the app decides to quit.
         fn endedTask(rt: *Self, box: *const Box, cancelled: bool) Broken!void {
-            if (!box.once_more or cancelled or rt.status != .running) return;
+            if (!(box.again or (box.once_more and !cancelled)) or rt.status != .running) return;
             // Only a call of a task is marked, and one that stops is not.
             Always.at(.marked_call_of_a_task, box.request.background() and !box.stopping);
             const task = box.request.call.task.?;
@@ -4038,6 +4185,7 @@ pub fn Runtime(comptime M: type) type {
             for (must(a.dupe(*Box, rt.held.items))) |box| {
                 if (of) |id| if (box.window != id) continue;
                 box.once_more = false;
+                box.again = false;
                 box.stopping = true;
                 if (box.turn == .waiting) {
                     // It waits for its subject: no step of it was asked for, and no effect.
@@ -5036,6 +5184,8 @@ pub fn Runtime(comptime M: type) type {
                 },
                 .request => |request_of| {
                     rt.fillRequest(box, request_of);
+                    // The call is made: what it stops and starts is done once the target is resolved.
+                    rt.besideOf(if (in) |w| w.id else null, opDef(op).stops, opDef(op).starts);
                     if (mode == .concurrent) {
                         // The calls that waited for the subject of one replaced begin first, as
                         // they were made before this one; where one of them ends, what it leads

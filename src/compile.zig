@@ -15,7 +15,8 @@
 //! - `SourceRequest`, the request of a run of each source,
 //!   `SourceRequestsOf(source)`, what the app core's `sources` gives for one, and
 //!   `sourceOfKind` and `sourceOfTask`, the source whose runs post a kind or
-//!   start a task
+//!   start a task, and `wayStarts`, whether an action or an operation starts
+//!   a task
 //! - `Context`, with a `?T` field for every param and payload field name
 //! - `Payload`, a union with a case for every type an action names as its
 //!   payload, and `none`; a case is named as its type without its namespace,
@@ -785,6 +786,31 @@ pub fn Compiled(comptime d: def.Machine) type {
             if (comptime d.sources.len == 0 or d.tasks.len == 0) return null;
             return sourceOf("starts", @backingInt(task));
         }
+
+        /// Does an action or an operation name `task` among those it starts (`def.Action.starts`,
+        /// `def.Operation.starts`)? Such a task is the machine's: `start_task` refuses it.
+        pub fn wayStarts(task: Task) bool {
+            if (comptime d.tasks.len == 0) return false;
+            return way_started[@backingInt(task)];
+        }
+
+        /// Whether an action or an operation starts each task, by its place.
+        const way_started: [d.tasks.len]bool = blk: {
+            var out: [d.tasks.len]bool = @splat(false);
+            for (machine.operations) |o| for (o.starts) |i| {
+                out[i] = true;
+            };
+            for (machine.global) |a| for (a.starts) |i| {
+                out[i] = true;
+            };
+            for (machine.app) |info| for (info.def.starts) |i| {
+                out[i] = true;
+            };
+            for (machine.views) |v| for (v.actions) |a| for (a.starts) |i| {
+                out[i] = true;
+            };
+            break :blk out;
+        };
 
         /// Does `source` name the kind `kind` among those it posts?
         pub fn sourcePosts(source: Source, kind: NotificationKind) bool {
@@ -3002,6 +3028,8 @@ pub fn Compiled(comptime d: def.Machine) type {
                 .subject = o.subject,
                 .reads = o.reads,
                 .asks = indicesOf(namesOf(d.views), o.asks),
+                .starts = indicesOf(namesOf(d.tasks), o.starts),
+                .stops = indicesOf(namesOf(d.tasks), o.stops),
             };
             var tasks: [d.tasks.len]m.Task = undefined;
             for (&tasks, d.tasks) |*out, t| out.* = .{
@@ -3200,6 +3228,8 @@ pub fn Compiled(comptime d: def.Machine) type {
                 };
                 action.* = .{
                     .on_edit = on_edit,
+                    .starts = indicesOf(namesOf(d.tasks), a.starts),
+                    .stops = indicesOf(namesOf(d.tasks), a.stops),
                     .action = action_index.get(@tagName(a.name)).?,
                     .do = target(a.do, here),
                     .then = if (a.then) |t| target(t, here) else null,

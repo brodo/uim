@@ -477,6 +477,15 @@ pub const Action = struct {
     /// sends it. Its `do` leads to no view: `.stay`, a concurrent operation whose `then` stays,
     /// or a route whose ways do.
     on_edit: ?Name = null,
+    /// The tasks the action starts where it is taken, beside its target: once the message has
+    /// resolved its target, after its `stops`, each where its `when` holds, as a start of the
+    /// driver's does while a call of it runs. A task of its window's kind, or the app's.
+    starts: []const Name = &.{},
+    /// The tasks whose calls the action cancels where it is taken, once the message has resolved
+    /// its target and before its `starts`: a call of each that is in flight and not cancelling,
+    /// as the driver's `cancel` cancels one. It changes nothing of whether the action is
+    /// offered. Each runs an operation that is `cancellable`.
+    stops: []const Name = &.{},
 };
 
 /// The constant params of an action, or of a case or the `otherwise` of a route: a struct
@@ -554,6 +563,15 @@ pub const Operation = struct {
     /// (`.answer`) or cancels (`.cancel`). Only a blocking or a detached,
     /// cancellable operation names any.
     asks: []const Name = &.{},
+    /// The tasks a call of it starts beside it, where the call is made, by an action, a route,
+    /// a `then` or an error route, and not where `prepare` failed it or it failed with `Busy`:
+    /// once the message has resolved its target, after its `stops`, as `Action.starts`. A task
+    /// of the kind every call of it is made in, or the app's. The operation of a task, and the
+    /// one a quit runs first, name none.
+    starts: []const Name = &.{},
+    /// The tasks whose calls a call of it cancels where it is made, before its `starts`, as
+    /// `Action.stops`.
+    stops: []const Name = &.{},
 };
 
 /// One piece of IO, such as one command: what the app core's `step` asks

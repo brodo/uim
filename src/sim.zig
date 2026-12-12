@@ -561,12 +561,12 @@ pub fn Simulation(comptime M: type) type {
         const can_decide = M.at_quit != null and M.quit_action != null;
         const can_withdraw = can_decide and tables.operations[tables.at_quit.?].asks.len != 0;
 
-        /// The tasks no source starts: those a `start_task` starts.
+        /// The tasks no source and no action or operation starts: those a `start_task` starts.
         const free_tasks: []const M.Task = blk: {
             var out: []const M.Task = &.{};
             for (tables.tasks, 0..) |_, i| {
                 const task: M.Task = @fromBackingInt(i);
-                if (M.sourceOfTask(task) == null) out = out ++ .{task};
+                if (M.sourceOfTask(task) == null and !M.wayStarts(task)) out = out ++ .{task};
             }
             break :blk out;
         };
@@ -1779,7 +1779,7 @@ pub fn Simulation(comptime M: type) type {
                 .answered => |x| .{ .answered = x },
                 .question_cancelled => |x| .{ .question_cancelled = x },
                 .sometimes => |s| .{ .sometimes = s },
-                .made, .stepping, .released, .unrouted_error => null,
+                .made, .stepping, .released, .unrouted_error, .marked, .stopped => null,
             };
         }
 
@@ -2615,15 +2615,17 @@ pub fn Simulation(comptime M: type) type {
             outcome: Outcome,
         };
 
-        /// A call of a task that runs once more, which a start of the task taken while it ran
-        /// marked, and the window it runs in, null for a task of the app. `cancelled` says
-        /// whether the last message that could end it ended it cancelled: a report of its effect
-        /// with `Cancelled`, or a cancel, which ends a step that waits for the turn of its effect.
+        /// A call of a task, which a start of the task taken while it ran marked, and the window it
+        /// runs in, null for a task of the app. `cancelled` says whether the last message that
+        /// could end it ended it cancelled: a report of its effect with `Cancelled`, or a cancel,
+        /// which ends a step that waits for the turn of its effect. `again` says a start marked
+        /// it while it was cancelling, which holds however it ends.
         const Marked = Maybe(struct {
             task: M.Task,
             id: u64,
             window: ?u64,
             cancelled: bool = false,
+            again: bool = false,
         }, has_any_tasks);
 
         /// An open window and the revision of its views.
@@ -2906,17 +2908,14 @@ pub fn Simulation(comptime M: type) type {
             }
         };
 
-        /// The tasks the runtime's probe told of: a start of which it took while a call ran, in
-        /// the message it handles last, and which it ran once more, in the messages since the
+        /// The tasks the runtime's probe told of that it ran once more, in the messages since the
         /// marks were last held against the runtime (`endedMarked`).
         const Told = struct {
-            while_running: [tables.tasks.len]bool = @splat(false),
             once_more: [tables.tasks.len]bool = @splat(false),
 
             fn note(t: *Told, way: Rt.Way) void {
                 if (comptime !has_any_tasks) return;
                 switch (way) {
-                    .while_running => |task| t.while_running[@backingInt(task)] = true,
                     .once_more => |task| t.once_more[@backingInt(task)] = true,
                     else => {},
                 }
@@ -2964,6 +2963,9 @@ pub fn Simulation(comptime M: type) type {
             /// The calls of the tasks that run once more that were running when a start of their
             /// task was taken there, until each ends.
             marked: std.ArrayList(Marked) = .empty,
+            /// The calls the probe told a start marked in the message heard last, until they are
+            /// held against the runtime (`shownHosted`).
+            marks_told: std.ArrayList(Marked) = .empty,
             /// How the message heard last may end marked calls, until it led to an event
             /// (`mayEnd`); `ending_lost` where there was no memory to keep one.
             ending: std.ArrayList(struct { id: u64, cancelled: bool }) = .empty,
@@ -3072,6 +3074,7 @@ pub fn Simulation(comptime M: type) type {
                 if (has_effects) for (sim.passed.items) |p| sim.freePassed(p);
                 sim.passed.deinit(sim.gpa);
                 sim.marked.deinit(sim.gpa);
+                sim.marks_told.deinit(sim.gpa);
                 sim.ending.deinit(sim.gpa);
                 sim.tally.deinit(sim.gpa);
                 sim.resolved.deinit(sim.gpa);
@@ -3549,6 +3552,14 @@ pub fn Simulation(comptime M: type) type {
                     .machine_error => |x| sim.endedWith(x.@"error"),
                     // A call that follows no route: the probe tells its error apart.
                     .unrouted_error => |x| sim.endedWith(x.@"error"),
+                    // A call a way stopped may end as one the driver cancels (`mayEnd`).
+                    .stopped => |id| sim.mayEnd(id, true),
+                    .marked => |x| if (comptime has_any_tasks) {
+                        const mark: Marked = .{ .task = x.task, .id = x.id, .window = x.window, .again = x.again };
+                        sim.marks_told.append(sim.gpa, mark) catch {
+                            sim.ending_lost = true;
+                        };
+                    },
                     else => {},
                 }
                 sim.told.note(way);
@@ -3966,7 +3977,7 @@ pub fn Simulation(comptime M: type) type {
             /// `last`, what the last shown event showed. The tasks run once more are kept until
             /// the marks are held against the runtime.
             fn hear(sim: *Simulator, input: Rt.Input, last: ?*const Shown) void {
-                sim.told.while_running = @splat(false);
+                sim.marks_told.clearRetainingCapacity();
                 sim.ending.clearRetainingCapacity();
                 sim.tally.heard(sim.rt, input, last);
                 switch (sim.tally.message) {
@@ -4003,8 +4014,9 @@ pub fn Simulation(comptime M: type) type {
             }
 
             /// After a message that ended a call, whatever ended it: a resolve of its effect, a
-            /// newer call, its first step, a close or a quit that stopped it, or a cancel. A
-            /// marked call that ended starts its task again, unless it ended cancelled. Where the
+            /// newer call, its first step, a close or a quit that stopped it, a cancel or a way's
+            /// stop. A marked call that ended starts its task again, unless it ended cancelled and
+            /// no start marked it while it was cancelling. Where the
             /// task's condition holds after the message, in its window with a view open and no
             /// close waiting, or in no window for a task of the app, a call of it began: it runs,
             /// or it ended at its first step, and the runtime told of it (`begun`). A call that a
@@ -4018,7 +4030,7 @@ pub fn Simulation(comptime M: type) type {
                         kept += 1;
                         continue;
                     }
-                    if (mark.cancelled) continue;
+                    if (mark.cancelled and !mark.again) continue;
                     // No task starts again while a quit is on its way.
                     if (ev == .finished or ev == .failed or sim.rt.quitPhase() != .none) continue;
                     const top: ?Rt.Frame = if (mark.window) |w| sim.rt.top(w) orelse continue else null;
@@ -4632,11 +4644,15 @@ pub fn Simulation(comptime M: type) type {
                 return sim.session.?.queue(input, .{ .expect = .any, .what = what });
             }
 
-            /// The call `id` of `which`, in the window `window` or in none, was marked.
-            fn markCall(sim: *Simulator, which: M.Task, id: u64, window: ?u64) Allocator.Error!void {
+            /// A start marked the call of `mark`: a mark while it was cancelling holds however
+            /// the call ends, whatever marked it before.
+            fn markCall(sim: *Simulator, mark: Marked) Allocator.Error!void {
                 if (comptime !has_any_tasks) unreachable;
-                for (sim.marked.items) |x| if (x.id == id) return;
-                try sim.marked.append(sim.gpa, .{ .task = which, .id = id, .window = window });
+                for (sim.marked.items) |*x| if (x.id == mark.id) {
+                    x.again = x.again or mark.again;
+                    return;
+                };
+                try sim.marked.append(sim.gpa, mark);
             }
 
             /// In a session, or its replay: the message the tally heard last led to `ev`, and
@@ -4807,26 +4823,18 @@ pub fn Simulation(comptime M: type) type {
                 sim.ended_here.set(endIndex(source, err));
             }
 
-            /// In a hosted session, or its replay: the message `told` names showed `ev`, the last
-            /// of those the runtime handled since the last event. A start the probe told was taken
-            /// while a call of its task ran marks that call; the marks are then held against the
-            /// runtime as where the simulator sends a message (`endedMarked`), with the tasks the
-            /// probe told were run once more since the last event.
+            /// In a hosted session, or its replay: the message heard last showed `ev`, the last of
+            /// those the runtime handled since the last event. Each call the probe told a start
+            /// marked in it, by `start_task`, a run or a way that starts its task, is marked here
+            /// too while it runs; the marks are then held against the runtime as where the
+            /// simulator sends a message (`endedMarked`), with the tasks the probe told were run
+            /// once more since the last event.
             fn shownHosted(sim: *Simulator, ev: Event) Allocator.Error!void {
                 if (comptime !has_any_tasks) return;
                 defer sim.told.once_more = @splat(false);
+                defer sim.marks_told.clearRetainingCapacity();
                 if (ev != .shown) return;
-                switch (sim.tally.message) {
-                    .start => |s| if (sim.told.while_running[@backingInt(s.task)]) mark: {
-                        // A task of a kind starts in the window the message names, or in that of
-                        // the run that posted it.
-                        const window: ?u64 = if (M.kindOfTask(s.task) == null)
-                            null
-                        else if (s.run) |of_run| (sim.rt.runOf(of_run) orelse break :mark).window else s.window;
-                        if (sim.callOfTask(s.task, window)) |id| try sim.markCall(s.task, id, window);
-                    },
-                    else => {},
-                }
+                for (sim.marks_told.items) |mark| if (sim.inFlight(mark.id)) try sim.markCall(mark);
                 sim.endedMarked(ev, &sim.told.once_more);
             }
 

@@ -103,7 +103,9 @@ The API of each part is described at the top of its file and on its declarations
   of an operation in its window, offered while one is there to cancel (`.cancelOf`), a dialog
   the model opens over whatever a window shows where its condition holds, and closes once it
   stops holding (`opens`), a view shown and a target gone on at over it in one message
-  (`.over`), the calls of one
+  (`.over`), the tasks an action and an operation start and stop beside their target, the new
+  call of a task whose call is stopping beginning once that one ends (`starts`, `stops`), the
+  calls of one
   subject one after the other, a newer call of a concurrent operation replacing an older one of
   its subject only, the effects of one turn one at a time, in the order their steps
   asked for them (`turns`, `Effect.turn`), the runs of the sources, turned on and off after

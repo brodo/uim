@@ -40,6 +40,11 @@
 //!    alone, and goes on at no `.answer`, `.cancel` or `.cancelOf`; the operation it names is
 //!    cancellable and made where the action is taken; and where a call of it holds the slot,
 //!    the target after it starts no blocking or detached operation.
+//!    The tasks a way starts and stops fit (`beside`): each name in an action's or an
+//!    operation's `starts` and `stops` is a task, once in its list; a task of a kind is named by
+//!    an action of a view of that kind alone, and by an operation every call of which is made
+//!    in a window of that kind, the app's from anywhere; a task stopped runs a cancellable
+//!    operation; and the operation of a task and the one a quit runs first name none.
 //!    The dialogs the model opens fit (`modelOpens`): a view that names `opens` is a dialog
 //!    without `requires` that no operation asks with, whose condition reads no param, params,
 //!    projection or error; `in` names its kinds where the machine names windows; no target
@@ -313,6 +318,7 @@ pub fn problem(comptime types: Types, comptime d: def.Machine, comptime tables: 
     if (c.asking()) |p| return p;
     if (c.quits()) |p| return p;
     if (c.cancelling()) |p| return p;
+    if (c.beside()) |p| return p;
     if (c.modelOpens()) |p| return p;
     if (c.reachability()) |p| return p;
     if (c.windows()) |p| return p;
@@ -1320,6 +1326,119 @@ fn Checker(comptime compiled: Types) type {
                 );
             }
             return null;
+        }
+
+        // ---- 1c. the tasks a way starts and stops ----
+
+        /// Each name in the `starts` and the `stops` of an action or an operation is a task, once
+        /// in its list. A task of a kind is started and stopped by an action of a view of that
+        /// kind, and by an operation every call of which is made in a window of that kind
+        /// (`places`); the app's tasks from anywhere. A task in `stops` runs a cancellable
+        /// operation. The operation a task runs, and the one a quit runs first, name neither
+        /// list: no task starts or stops a task, and a quit stops every call.
+        fn beside(comptime c: Self) ?[]const u8 {
+            const d = c.d;
+            const t = c.t;
+            for (t.tasks) |task| {
+                const o = t.operations[task.operation];
+                if (o.starts.len + o.stops.len != 0) return say(
+                    "operations." ++ o.name ++ if (o.starts.len != 0) ".starts" else ".stops",
+                    "the task {s} runs it, and a task's call starts and stops no task",
+                    .{task.name},
+                );
+            }
+            if (t.at_quit) |q| {
+                const o = t.operations[q];
+                if (o.starts.len + o.stops.len != 0) return say(
+                    "operations." ++ o.name ++ if (o.starts.len != 0) ".starts" else ".stops",
+                    "a quit runs it first, and stops every call: it starts and stops no task",
+                    .{},
+                );
+            }
+            const reached = places(t);
+            for (d.operations, 0..) |o, oi| {
+                const made = reached[t.views.len + t.routes.len + oi];
+                const at = "operations." ++ @tagName(o.name);
+                const lists: Beside = .{ .at = at, .starts = o.starts, .stops = o.stops };
+                if (c.besideOf(lists, made, made_in, made_rule)) |p| return p;
+            }
+            for (d.views, t.views) |v, tv| for (v.actions) |a| {
+                const lists: Beside = .{
+                    .at = "views." ++ @tagName(v.name) ++ ".actions." ++ @tagName(a.name),
+                    .starts = a.starts,
+                    .stops = a.stops,
+                };
+                if (c.besideOf(lists, kindsOf(tv.kinds), taken_in, taken_rule)) |p| return p;
+            };
+            for (d.global, t.global) |a, g| {
+                var kinds: Places = .{};
+                for (t.views) |v| if (inherits(v, g)) for (v.kinds) |k| {
+                    kinds.kinds |= Places.of(k).kinds;
+                };
+                const at = "global.actions." ++ @tagName(a.name);
+                const lists: Beside = .{ .at = at, .starts = a.starts, .stops = a.stops };
+                if (c.besideOf(lists, kinds, taken_in, taken_rule)) |p| return p;
+            }
+            for (d.app) |a| {
+                const at = "app.actions." ++ @tagName(a.name);
+                const lists: Beside = .{ .at = at, .starts = a.starts, .stops = a.stops };
+                if (c.besideOf(lists, .of(null), taken_in, taken_rule)) |p| return p;
+            }
+            return null;
+        }
+
+        const made_in = "a call of the operation is made in";
+        const made_rule = "an operation starts and stops the tasks of the kind every call of it is made in";
+        const taken_in = "the action is taken in";
+        const taken_rule = "an action starts and stops the tasks of the kind of window it is taken in";
+
+        /// The lists of the tasks a way starts and stops, and where they stand.
+        const Beside = struct { at: []const u8, starts: []const def.Name, stops: []const def.Name };
+
+        /// The problem of the lists of a way that runs in the places `in`, null for none: `where`
+        /// says where it runs, and `rule` what it starts and stops.
+        fn besideOf(
+            comptime c: Self,
+            comptime lists: Beside,
+            comptime in: Places,
+            comptime where: []const u8,
+            comptime rule: []const u8,
+        ) ?[]const u8 {
+            const t = c.t;
+            for ([_][]const def.Name{ lists.starts, lists.stops }, [_][]const u8{ "starts", "stops" }) |list, field| {
+                var named: []const []const u8 = &.{};
+                for (list) |name| {
+                    const here = lists.at ++ "." ++ field ++ "." ++ @tagName(name);
+                    const ti = indexOfName(namesOf(c.d.tasks), @tagName(name)) orelse
+                        return say(here, "the machine has no such task", .{});
+                    if (contains(named, @tagName(name))) return say(here, "the task is already listed", .{});
+                    named = named ++ .{@tagName(name)};
+                    const task = t.tasks[ti];
+                    if (task.window) |k| {
+                        const other: ?[]const u8 = if (in.none)
+                            "no window"
+                        else for (0..t.windows.len) |o| {
+                            if (o != k and in.has(o)) break "a window of " ++ t.windows[o].name;
+                        } else null;
+                        if (other) |place| return say(
+                            here,
+                            "{s} is a task of {s}, and {s} {s}: {s}, and the app's",
+                            .{ task.name, t.windows[k].name, where, place, rule },
+                        );
+                    }
+                    const op = t.operations[task.operation];
+                    if (std.mem.eql(u8, field, "stops") and !op.cancellable)
+                        return say(here, "a call of {s} can't be cancelled, so nothing stops it", .{op.name});
+                }
+            }
+            return null;
+        }
+
+        /// The places of a view shown in the kinds `kinds`.
+        fn kindsOf(comptime kinds: []const m.Index) Places {
+            var out: Places = .{};
+            for (kinds) |k| out.kinds |= Places.of(k).kinds;
+            return out;
         }
 
         // ---- 1d. the dialogs the model opens ----

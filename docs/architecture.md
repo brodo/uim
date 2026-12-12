@@ -563,7 +563,8 @@ window (`Runtime(M).One`).
     `test/asks_cancelling_test.zig`, `test/fallbacks_test.zig`, `test/view_error_test.zig`,
     `test/app_error_test.zig`, `test/task_errors_test.zig`, `test/time_test.zig`,
     `test/late_types_test.zig`, `test/cancel_of_test.zig`, `test/model_opens_test.zig`,
-    `test/payload_names_test.zig`, `test/under_test.zig`, `test/over_test.zig`
+    `test/payload_names_test.zig`, `test/under_test.zig`, `test/over_test.zig`,
+    `test/beside_test.zig`
 - App core
   - What: **Journeys**: send an action, check each effect its call asks for, resolve it with a
     prepared result, check the view, view model and state
@@ -749,7 +750,8 @@ notebook, or a menu-bar action used while a context menu is open.
   `end_run` as any message, with its error and data.
 - **Tasks that run once more.** A start of a task that runs once more is never refused as
   `already_running`, from a run or with `start_task`; after a message that ended a call of it a
-  start marked, not cancelled, a call of the task began in that message where a view is open
+  start marked, not cancelled, or marked while it was cancelling, by `start_task`, a run or a
+  way's `starts`, a call of the task began in that message where a view is open
   and its `when` holds: it runs, or the runtime's probe told of it (`once_more`), as it does of
   a call that ended at its first step. Either is a violation otherwise. The marks are held
   against the runtime after every event, whatever ended the call: a report of its effect, a
@@ -757,8 +759,10 @@ notebook, or a menu-bar action used while a context menu is open.
   the turn of its effect; a message the runtime refuses, a cancel among them, decides nothing
   of how a call ended. A session holds both, from what the runtime tells its
   recorder of each message, the refusals the host drops among it, and from what it tells the
-  probe: a start taken while a call of the task ran (`while_running`) marks that call, and the
-  task run once more (`once_more`) in the messages since the last event.
+  probe: a start taken while a call of the task ran (`while_running`) and the call it marked
+  (`marked`), a call a way's `stops` cancelled (`stopped`), and the task run once more
+  (`once_more`) in the messages since the last event. An exploration's `start_task` starts no
+  task a way starts.
 - **A quit that waits.** A session sends the action that quits once in `quit_weight` sends of an
   action, and an exploration as any other it never sent in its view, with calls in flight or
   none. While a quit waits, it goes on answering the effects of the shell's it holds, failing
@@ -2814,11 +2818,17 @@ It says what the machine does while its call runs, whatever steps the call takes
   `.{ .name = .AutoSync, .op = .@"Op.Sync", .when = .signedIn }`. A source starts one, such as
   an interval, `.{ .name = .@"Sync.Due", .starts = &.{.AutoSync}, .when = .signedIn, .request =
   uim.Every }`, which the host runs with `uim.host.every`, because time is IO: the run starts
-  the task each time the interval has passed, with `post_task(run, name)`. A task no source
-  starts is started with `start_task(window, name)`. A task runs its operation as a concurrent call,
+  the task each time the interval has passed, with `post_task(run, name)`. An action or an
+  operation starts and stops tasks beside its target, `.starts` and `.stops`, once the message
+  resolved it: the action's, then each operation's whose call the message made, each its stops
+  before its starts, so opening a book stops the index of the one before and starts its own. A
+  stop cancels the call as `cancel` does. Any other task is started with
+  `start_task(window, name)`. A task runs its operation as a concurrent call,
   only while its `when` holds, and never twice at once. A start while it runs is refused, or,
   for a task with `while_running = .once_more`, marks the call that runs, which starts the task
-  again in the message that ends it, unless it ended cancelled.
+  again in the message that ends it, unless it ended cancelled. A start while the call is
+  cancelling marks it whatever the task's `while_running`, and the task starts again however
+  the call ends, so its new call never runs beside the old.
 - **No navigation without the user.** The outcome of a concurrent call or a task goes to the
   app core's `step`, and the top view is shown again. Errors become a *notice* in the view
   model (for example "Couldn't sync: offline"), not a dialog, so an open dialog and its input
